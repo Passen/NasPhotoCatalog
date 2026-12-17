@@ -43,11 +43,11 @@ async def catalog_access(request, call_next):
                           "http://localhost:5173", "http://127.0.0.1:5173"}:
             return JSONResponse({"detail": "请从本机应用页面发起操作"}, status_code=403)
     path = request.url.path.rstrip("/")
-    # Picker and file-reveal actions never mutate catalog state and must not wait on background scans.
+    # Local search may fill its private cache but never modifies shared catalog data.
     if (
         request.method in ("GET", "HEAD", "OPTIONS")
         or path.startswith("/api/system/jobs/")
-        or (request.method == "POST" and path == "/api/system/pick-folder")
+        or (request.method == "POST" and path in {"/api/system/pick-folder", "/api/photos/similar"})
         or (request.method == "POST" and re.fullmatch(r"/api/photos/[^/]+/reveal", path))
     ):
         return await call_next(request)

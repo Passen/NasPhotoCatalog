@@ -91,7 +91,7 @@ def verify(archive, work):
     probe = """import importlib.util,sys
 assert sys.maxsize > 2**32 and sys.version_info[:2] == (3,11)
 assert all(importlib.util.find_spec(p) is None for p in ('sklearn','scipy','onnxruntime'))
-import uvicorn
+import uvicorn, python_multipart
 from app.main import app
 from app.config import config_manager
 assert config_manager.settings.catalog_role == 'reader'
@@ -110,7 +110,8 @@ def main():
     args = parser.parse_args()
     files = list(app_files(ROOT))
     names = {name for _, name in files}
-    if not {"frontend/dist/index.html", "backend/app/main.py", "frontend/dist/fonts/Inter-LICENSE.txt"} <= names:
+    if not {"frontend/dist/index.html", "frontend/dist/fonts/Inter-LICENSE.txt",
+            "backend/app/main.py", "backend/app/services/visual_search.py"} <= names:
         parser.error("缺少应用、前端入口或字体许可文件")
     for asset in re.findall(r'(?:href|src)="/([^"]+)"', (ROOT / "frontend/dist/index.html").read_text("utf8")):
         if "frontend/dist/" + asset not in names:

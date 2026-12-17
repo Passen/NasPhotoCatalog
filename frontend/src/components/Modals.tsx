@@ -3,7 +3,7 @@ import { Check, Cpu, Loader2, Sliders, X } from 'lucide-react'
 import { api } from '../api'
 import type { JobState, PersonOut, PhotoSummary, SystemInfo } from '../types'
 
-function Sheet({ onClose, children }: { onClose: () => void; children: React.ReactNode }) {
+export function Sheet({ onClose, children }: { onClose: () => void; children: React.ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     const node = ref.current!
@@ -64,9 +64,9 @@ function BrowseButton({ picking, browse, label = '浏览…' }: {
 
 interface ExportModalProps {
   single?: PhotoSummary | null
+  resultIds?: string[]
   folder?: string
   query?: string
-  activeBatch: string
   selectedPersonIds: string[]
   persons: PersonOut[]
   onClose: () => void
@@ -75,9 +75,9 @@ interface ExportModalProps {
 
 export const ExportModal: React.FC<ExportModalProps> = ({
   single,
+  resultIds,
   folder = '',
   query = '',
-  activeBatch,
   selectedPersonIds,
   persons,
   onClose,
@@ -89,21 +89,20 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const picker = useFolderPicker('选择原片导出目录', setOutputDir, setErr)
   const scope = [
     folder && `目录「${folder}」`,
-    activeBatch && `活动「${activeBatch}」`,
     selectedPersonIds.length > 0 && `人物：${persons.filter((p) => selectedPersonIds.includes(p.id)).map((p) => p.name).join(' + ')}`,
     query && `搜索「${query}」`,
   ].filter(Boolean).join(' · ')
 
   const submit = async () => {
     setErr('')
+    if (!single && resultIds?.length === 0) return setErr('没有匹配的照片可以导出')
     if (!outputDir.trim()) return setErr('请输入导出目录路径')
     try {
       const job = await api.startExport({
         output_dir: outputDir.trim(),
         folder: single ? '' : folder,
         q: single ? '' : query,
-        photo_ids: single ? [single.id] : [],
-        batch_name: single ? '' : activeBatch,
+        photo_ids: single ? [single.id] : resultIds ?? [],
         person_ids: single ? [] : selectedPersonIds,
         group_by_person: groupByPerson,
       })
@@ -127,6 +126,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           <div className="bg-gray-100 rounded-lg px-3 py-2 text-xs text-gray-700">
             {single
               ? `当前照片：${single.file_name}（导出原始 JPG / RAW 文件，不重新压缩）`
+              : resultIds ? `本次搜图结果 · ${resultIds.length} 张原片（需连接 NAS）`
               : `范围：${scope || '全部照片'}（按原字节复制 JPG 与同名 RAW，需连接 NAS）`}
           </div>
 

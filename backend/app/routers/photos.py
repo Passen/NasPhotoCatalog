@@ -3,19 +3,25 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
 import threading
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import cv2
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, Response
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
+from starlette.requests import Request
 
 from ..config import config_manager
 from ..database import add_search_filter, now_iso
 from ..models import ExportRequest, ImportRequest
 from ..runtime import runtime
-from ..services import nas_folders
+from ..services import nas_folders, visual_search
 from ..services.catalog import indexed_source, signature
 from ..services.exporter import export_photos, resolve_source_path
 from ..services.face_engine import FaceModelUnavailable
@@ -192,6 +198,7 @@ def _index_nas_pair_fast(
     if photo_id != digest:
         record["variant_digest"] = digest
     db.upsert_photo(record, replace_index_path=True)
+    visual_search.index_thumb(db, photo_id, thumb_rel, thumb)
     return photo_id, True, True
 
 
@@ -286,6 +293,100 @@ def list_photos(
     fmap = db.get_faces_for_photos([r["id"] for r in rows], include_bg=False)
     items = [_photo_summary_dict(r, fmap.get(r["id"], [])) for r in rows]
     return {"total": total, "items": items}
+
+
+_MAX_FILE = 25 * 1024 * 1024
+_TOO_LARGE = "参考图片不能超过 25 MB"
+
+
+class _ReferenceForm(MultiPartParser):
+    # Starlette normally spools uploads >1 MiB to disk. Keep this route in memory
+    # and reject oversize data before UploadFile.write, even for chunked requests.
+    spool_max_size = max_file_size = _MAX_FILE + 1
+    received = 0
+
+    def on_part_data(self, data: bytes, start: int, end: int) -> None:
+        if self._current_part.file is not None:
+            self.received += end - start
+            if self.received > _MAX_FILE:
+                raise MultiPartException(_TOO_LARGE)
+        super().on_part_data(data, start, end)
+
+
+async def _bounded_body(request: Request):
+    received = 0
+    async for block in request.stream():
+        received += len(block)
+        if received > _MAX_FILE + 64 * 1024:
+            raise MultiPartException(_TOO_LARGE)
+        for i in range(0, len(block), 256 * 1024):
+            yield block[i:i + 256 * 1024]
+
+
+def _similar(file: UploadFile, limit: int, minimum: float, folder: str, people: str):
+    start = perf_counter()
+    db = runtime.db
+    settings = config_manager.settings
+    if db.library_dir != settings.active_dir:
+        raise HTTPException(409, "图库已切换，请重试")
+    try:
+        indexed, matches = visual_search.search(
+            db, settings.catalog_role == "reader", file.file, limit=limit,
+            min_score=minimum, folder=folder, person_ids=people,
+        )
+        items = []
+        if matches:
+            ids = [pid for pid, _ in matches]
+            placeholders = ",".join("?" for _ in ids)
+            rows = db.fetchall(f"SELECT * FROM visible_photos WHERE id IN ({placeholders})", tuple(ids))
+            by_id = {row["id"]: row for row in rows}
+            faces = db.get_faces_for_photos(ids, include_bg=False)
+            for pid, score in matches:
+                if pid in by_id:
+                    label = "疑似原图" if score >= .88 else "高度相似" if score >= .72 else "相似画面"
+                    items.append({**_photo_summary_dict(by_id[pid], faces.get(pid)),
+                                  "similarity": score, "match_label": label})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except sqlite3.ProgrammingError as exc:
+        if db is not runtime.db:
+            raise HTTPException(409, "图库已切换，请重试") from exc
+        raise
+    if db is not runtime.db:
+        raise HTTPException(409, "图库已切换，请重试")
+    return dict(total=len(items), indexed_count=indexed, elapsed_ms=round((perf_counter() - start) * 1000, 1), items=items)
+
+
+@router.post("/similar", openapi_extra={"requestBody": {"required": True, "content": {
+    "multipart/form-data": {"schema": {"type": "object", "required": ["file"],
+                                      "properties": {"file": {"type": "string", "format": "binary"}}}}
+}}})
+async def similar_photos(request: Request, limit: int = Query(30, ge=1, le=100),
+                         min_score: float = Query(.45, ge=0, le=1), folder: str = "", person_ids: str = ""):
+    if not request.headers.get("content-type", "").lower().startswith("multipart/form-data"):
+        raise HTTPException(400, visual_search.INVALID_IMAGE)
+    try:
+        form = await _ReferenceForm(request.headers, _bounded_body(request), max_files=1, max_fields=4).parse()
+    except MultiPartException as exc:
+        raise HTTPException(413 if exc.message == _TOO_LARGE else 400, exc.message) from exc
+    except ValueError as exc:
+        raise HTTPException(400, visual_search.INVALID_IMAGE) from exc
+    try:
+        file = form.get("file")
+        if not isinstance(file, UploadFile) or not file.size:
+            raise HTTPException(400, visual_search.INVALID_IMAGE)
+        try:
+            limit = int(form.get("limit", limit))
+            min_score = float(form.get("min_score", min_score))
+            folder = str(form.get("folder", folder))
+            person_ids = str(form.get("person_ids", person_ids))
+            if not 1 <= limit <= 100 or not 0 <= min_score <= 1 or person_ids.count(",") > 99:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise HTTPException(400, "请检查搜索范围、数量和相似度")
+        return await run_in_threadpool(_similar, file, limit, min_score, folder, person_ids)
+    finally:
+        await form.close()
 
 
 @router.post("/analyze-pending")

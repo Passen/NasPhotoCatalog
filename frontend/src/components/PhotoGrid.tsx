@@ -39,6 +39,9 @@ export function PhotoGrid({ photos, onOpen, onReveal }: GridProps) {
                   </button>
                 </div>
               )}
+              {photo.similarity != null && <span className="match-badge">
+                {Math.round(photo.similarity * 100)}% {photo.match_label}
+              </span>}
               {photo.has_raw && <div className="tile-info"><span>RAW</span></div>}
             </div>
             <div className="photo-caption" title={detail}>

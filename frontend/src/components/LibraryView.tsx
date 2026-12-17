@@ -1,7 +1,7 @@
 import React from 'react'
 import { FolderPlus, Sparkles, X } from 'lucide-react'
 import { EmptyAlbum, PhotoGrid } from './PhotoGrid'
-import type { BatchInfo, PersonOut, PhotoSummary } from '../types'
+import type { PersonOut, PhotoSummary } from '../types'
 
 interface LibraryViewProps {
   reader: boolean
@@ -10,8 +10,9 @@ interface LibraryViewProps {
   loadingMore: boolean
   onMore: () => void
   photos: PhotoSummary[]
-  batches: BatchInfo[]
-  activeBatch: string
+  hasPhotos: boolean
+  banner?: React.ReactNode
+  activeFolder: string
   selectedPersons?: PersonOut[]
   pendingAnalysisCount?: number
   jobBusy?: boolean
@@ -29,8 +30,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   loadingMore,
   onMore,
   photos,
-  batches,
-  activeBatch,
+  hasPhotos,
+  banner,
+  activeFolder,
   selectedPersons = [],
   pendingAnalysisCount = 0,
   jobBusy = false,
@@ -40,7 +42,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onOpenReview,
   onOpenImport,
 }) => {
-  if (!batches.length && !photos.length) {
+  if (!banner && !hasPhotos && !photos.length) {
     return (
       <EmptyAlbum
         title={reader ? '同步 NAS 人物索引' : '建立 NAS 人物索引'}
@@ -60,12 +62,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   }
 
   const heading = selectedPersons.length > 0
-    ? selectedPersons.map((p) => p.name).join(' + ') + (activeBatch ? ` · ${activeBatch}` : '')
-    : (activeBatch || '所有照片')
+    ? selectedPersons.map((p) => p.name).join(' + ') + (activeFolder ? ` · ${activeFolder}` : '')
+    : (activeFolder || '所有照片')
 
   return (
-    <main className="album-scroll" key={activeBatch + selectedPersons.map((p) => p.id).join(',')}>
-      <div className="page-heading">
+    <main className="album-scroll" key={banner ? "visual" : JSON.stringify([activeFolder, selectedPersons.map(p => p.id)])}>
+      {banner ?? <div className="page-heading">
         <div className="min-w-0">
           <h1 title={heading}>{heading}</h1>
           <div className="page-meta">
@@ -88,9 +90,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             </button>
           )}
         </div>
-      </div>
+      </div>}
 
-      {photos.length === 0 ? (
+      {photos.length === 0 ? banner ? (
+        <EmptyAlbum title="没有找到相似的照片" hint="可尝试更完整的参考图，或切换到全部照片。" />
+      ) : (
         <EmptyAlbum title="没有符合条件的照片" hint="尝试切换文件夹，或清除人物筛选和搜索词。" />
       ) : (
         <>

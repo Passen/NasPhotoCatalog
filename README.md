@@ -13,6 +13,14 @@
 - **主动学习人物归类**：支持多原型特征 + 误判硬负样本边界收紧 + 同图多人冲突保护，万张图库下人物单查与多选交集均为毫秒级响应。
 - **原生文件定位**：任意照片、人物核对或预览界面一键调用 Win32 `SHOpenFolderAndSelectItems`，直接打开 NAS 文件夹并高亮选中对应原图。
 
+## 按文件夹和参考图找照片
+
+- 左侧文件夹树默认折叠。点击箭头展开，点目录名查看该目录和全部下级照片。筛选文件夹会自动展开匹配路径，清空后恢复之前的展开状态。维护端悬停或聚焦目录可刷新或移出索引，原片保留。
+- 点「以图搜图」选择或拖入图片，也可以在图库页按 `Ctrl+V` 粘贴。支持 JPG、PNG、WebP，最大 25 MB、6400 万像素且单边不超过 32768 像素。参考图只在本机内存中处理。
+- 默认搜索全部照片，已选目录时可切到「仅当前文件夹」。结果按相似度降序显示，默认最多 30 张。「疑似原图」表示视觉近似，仍需核对连拍细节。工具栏导出当前搜图结果，大图页可单张导出。退出后恢复之前的浏览筛选。
+- 维护端和查阅端都能离线搜索。本机使用缩略图计算特征，旧库或同步后的第一次搜索可能需要等待补齐缓存。视觉签名只存于本机 SQLite，不改变共享索引 v2。查看原片大图、定位和导出需要连接 NAS。
+- 从旧版源码升级时，维护端重新运行 `setup.bat`，查阅端运行 `setup.bat --reader-only`，以安装上传解析依赖 `python-multipart`。重启应用后生效。
+
 ## 目录结构
 
 ```text
@@ -90,6 +98,7 @@ backend\.venv\Scripts\python.exe scripts\build_reader.py --embed-zip python-embe
 ```bat
 backend\.venv\Scripts\python.exe -m pytest -v backend\tests
 backend\.venv\Scripts\python.exe backend\scripts\benchmark_nas.py --sync
+backend\.venv\Scripts\python.exe backend\scripts\benchmark_visual.py
 cd frontend
 npm ci
 npx tsc --noEmit

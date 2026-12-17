@@ -5,6 +5,7 @@ description = "NasPhotoCatalog - NAS multi-folder people photo catalog with acti
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
+    "python-multipart>=0.0.20",
     "uvicorn[standard]>=0.32.0",
     "pydantic>=2.9.0",
     "pillow>=10.4.0",

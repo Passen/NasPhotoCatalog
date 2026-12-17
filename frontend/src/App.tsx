@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react'
 import {
   CheckCircle2,
-  Folder,
+  ScanSearch,
   FolderOpen,
   Images,
   Loader2,
@@ -14,6 +14,8 @@ import {
   X,
 } from 'lucide-react'
 import { api } from './api'
+import { FolderTree } from './components/FolderTree'
+import { ReferenceDialog, VisualBanner, useVisualSearch } from './components/VisualSearch'
 import { LibraryView } from './components/LibraryView'
 import {
   AddSourceFolder,
@@ -26,7 +28,6 @@ import {
 import { NasPhotoViewer } from './components/NasPhotoViewer'
 import { PeopleStudio } from './components/PeopleStudio'
 import type {
-  BatchInfo,
   JobState,
   PeopleStats,
   PersonOut,
@@ -50,11 +51,9 @@ export default function App() {
   const [view, setView] = useState<'library' | 'people'>('library')
 
   const [photos, setPhotos] = useState<PhotoSummary[]>([])
-  const [batches, setBatches] = useState<BatchInfo[]>([])
   const [persons, setPersons] = useState<PersonOut[]>([])
   const [peopleStats, setPeopleStats] = useState<PeopleStats>(EMPTY_STATS)
 
-  const [activeBatch, setActiveBatch] = useState('')
   const [activeFolder, setActiveFolder] = useState('')
   const [folders, setFolders] = useState<Awaited<ReturnType<typeof api.listFolders>>>([])
   const [addFolder, setAddFolder] = useState(false)
@@ -86,8 +85,16 @@ export default function App() {
   const [total, setTotal] = useState(0)
   const [loadingMore, setLoadingMore] = useState(false)
   const [viewerId, setViewerId] = useState('')
-  const viewerIndex = viewerId ? photos.findIndex((p) => p.id === viewerId) : -1
-  const changeViewer = (i: number) => setViewerId(photos[i]?.id ?? '')
+  const allowPaste = view === 'library' && !viewerId && !showExport && !showSettings && !addFolder
+    && !estimate && !removeFolder && !setup
+  const showResults = useCallback(() => {
+    setView('library')
+    setViewerId('')
+  }, [])
+  const visual = useVisualSearch(allowPaste, showResults)
+  const shown = visual.result?.items ?? photos
+  const viewerIndex = viewerId ? shown.findIndex((p) => p.id === viewerId) : -1
+  const changeViewer = (i: number) => setViewerId(shown[i]?.id ?? '')
   useEffect(() => {
     if (viewerId && (viewerIndex < 0 || view !== 'library')) setViewerId('')
   }, [viewerId, viewerIndex, view])
@@ -129,13 +136,6 @@ export default function App() {
     setSelectedPersonIds((prev) => (prev.every((id) => ids.has(id)) ? prev : prev.filter((id) => ids.has(id))))
   }, [])
 
-  const batchSeq = React.useRef(0)
-  const loadBatches = useCallback(async () => {
-    const version = ++batchSeq.current
-    const next = await api.listBatches()
-    if (version === batchSeq.current) setBatches(next)
-  }, [])
-
   const [revision, refreshView] = React.useReducer((n: number) => n + 1, 0)
   const loadedLimit = React.useRef(120)
 
@@ -146,7 +146,7 @@ export default function App() {
     setViewerId('')
     setPhotos([])
     setTotal(0)
-  }, [activeBatch, activeFolder, selectedPersonIds, searchQuery])
+  }, [activeFolder, selectedPersonIds, searchQuery])
 
   const loadPhotos = useCallback(async (offset = 0) => {
     const version = ++listVersion.current
@@ -158,7 +158,6 @@ export default function App() {
     try {
       const p = await api.listPhotos(
         {
-          batch: activeBatch,
           folder: activeFolder,
           personIds: selectedPersonIds,
           q: searchQuery,
@@ -175,11 +174,11 @@ export default function App() {
       if (err?.name === 'AbortError') return
       throw err
     }
-  }, [activeBatch, activeFolder, selectedPersonIds, searchQuery])
+  }, [activeFolder, selectedPersonIds, searchQuery])
 
   useEffect(() => {
-    Promise.all([loadSystem(), loadPeople(), loadBatches()]).catch((e) => showToast(e.message))
-  }, [loadSystem, loadPeople, loadBatches, showToast])
+    Promise.all([loadSystem(), loadPeople()]).catch((e) => showToast(e.message))
+  }, [loadSystem, loadPeople, showToast])
 
   useEffect(() => {
     if (!role || view !== 'library') return
@@ -196,7 +195,7 @@ export default function App() {
     if (add) {
       setFolderQuery('')
       setActiveFolder('')
-      setActiveBatch('')
+      visual.exit()
       setView('library')
       await loadSystem()
     }
@@ -209,10 +208,10 @@ export default function App() {
       const result = await api.removeFolder(removeFolder)
       setFolderQuery('')
       if (activeFolder === removeFolder || activeFolder.startsWith(removeFolder + '/')) setActiveFolder('')
-      setActiveBatch('')
+      visual.exit()
       setSelectedPersonIds([])
       refreshView()
-      await Promise.all([loadSystem(), loadBatches(), loadPeople()])
+      await Promise.all([loadSystem(), loadPeople()])
       showToast(`已移出 ${result.removed_photos} 张照片的索引。原片已保留，保存到 NAS 后可同步`)
     } catch (e: any) {
       showToast(e.message)
@@ -235,11 +234,11 @@ export default function App() {
       if (reader) {
         setActiveFolder('')
         refreshView()
-        setActiveBatch('')
+        visual.exit()
         setSelectedPersonIds([])
         setSearchInput('')
         setSearchQuery('')
-        await Promise.all([loadSystem(), loadPeople(), loadBatches()])
+        await Promise.all([loadSystem(), loadPeople()])
       }
       showToast(`已${reader ? '同步' : '保存'}索引 · ${result.photos} 张 · ${result.persons} 人 · ${result.published_at.replace('T', ' ')}`)
     } catch (e: any) {
@@ -283,19 +282,19 @@ export default function App() {
           if (now - lastLiveRefresh.current >= 1800) {
             lastLiveRefresh.current = now
             refreshView()
-            void Promise.all([loadSystem(), loadBatches(), latest.result?.phase === 'analyzing' && loadPeople()])
+            void Promise.all([loadSystem(), latest.result?.phase === 'analyzing' && loadPeople()])
               .catch((e) => showToast(e.message))
           }
         }
         if (latest.status === 'cancelled' && publisher && ['import', 'analyze'].includes(latest.kind)) {
           refreshView()
-          await Promise.all([loadPeople(), loadSystem(), loadBatches()])
+          await Promise.all([loadPeople(), loadSystem()])
           showToast('已暂停后台任务，已导入的照片可直接浏览，稍后可继续识别剩余人脸')
           setActiveJob(null)
         } else if (latest.status === 'done') {
           if (latest.kind !== 'export') {
             refreshView()
-            await Promise.all([loadPeople(), loadSystem(), ['import', 'analyze'].includes(latest.kind) && loadBatches()])
+            await Promise.all([loadPeople(), loadSystem()])
           }
           showToast(
             latest.result?.errors?.[0]
@@ -307,7 +306,7 @@ export default function App() {
         } else if (latest.status === 'failed') {
           if (publisher) {
             refreshView()
-            await Promise.all([loadSystem(), loadBatches(), loadPeople()])
+            await Promise.all([loadSystem(), loadPeople()])
           }
           showToast(`任务失败：${latest.error || latest.message}`)
         }
@@ -321,7 +320,7 @@ export default function App() {
       stopped = true
       window.clearInterval(timer)
     }
-  }, [activeJob, loadBatches, loadPeople, loadSystem, showToast, publisher])
+  }, [activeJob, loadPeople, loadSystem, showToast, publisher])
 
   const handleRevealPhoto = useCallback(async (photoId: string, fileName?: string) => {
     try {
@@ -341,15 +340,10 @@ export default function App() {
     }
   }, [showToast])
 
-  const albums = React.useMemo(() => {
-    const paths = new Set(folders.map((f) => f.path.toLowerCase()))
-    return batches.filter((b) => !paths.has(b.batch_name.split('\\').join('/').toLowerCase()))
-  }, [batches, folders])
-
-  const selectBatch = (batch: string) => {
-    setActiveBatch(batch)
-    setActiveFolder('')
-    if (view === 'people') setView('library')
+  const selectFolder = (path: string) => {
+    visual.exit()
+    setActiveFolder(path)
+    setView('library')
   }
 
   const brand = (
@@ -370,10 +364,10 @@ export default function App() {
       <aside className="sidebar">
         {brand}
         <nav aria-label="工作区">
-          <button aria-current={view === 'library' ? 'page' : undefined} onClick={() => setView('library')}>
+          <button aria-current={view === 'library' ? 'page' : undefined} onClick={() => { visual.exit(); setView('library') }}>
             <Images />NAS 图库
           </button>
-          <button aria-current={view === 'people' ? 'page' : undefined} onClick={() => setView('people')}>
+          <button aria-current={view === 'people' ? 'page' : undefined} onClick={() => { visual.exit(); setView('people') }}>
             <Users />人物
             {publisher && !!(peopleStats.pending_faces + peopleStats.cluster_count) && (
               <small title="待确认的人脸与待命名的组数">
@@ -402,7 +396,7 @@ export default function App() {
                   ＋ 添加文件夹
                 </button>
               )}
-              {(folders.length > 10 || folderQuery) && (
+              {(folders.length > 0 || folderQuery) && (
                 <input
                   type="search"
                   className="folder-filter"
@@ -413,43 +407,20 @@ export default function App() {
                 />
               )}
               <div className="rail-list">
-                <button aria-pressed={!activeFolder && !activeBatch && view === 'library'} onClick={() => selectBatch('')}>
+                <button aria-pressed={!(visual.result?.folder ?? activeFolder) && view === 'library'} onClick={() => selectFolder('')}>
                   <Images /><span>全部文件夹</span><small>{sysInfo?.library_stats.photo_count ?? 0}</small>
                 </button>
-                {folders
-                  .filter((f) => f.path.toLowerCase().includes(folderQuery.trim().toLowerCase()))
-                  .map((f) => (
-                    <div className="source-row" key={f.path}>
-                      <button
-                        title={f.path}
-                        aria-label={'查看目录 ' + f.path}
-                        aria-pressed={activeFolder === f.path && view === 'library'}
-                        onClick={() => { setActiveBatch(''); setActiveFolder(f.path); setView('library') }}
-                      >
-                        <FolderOpen /><span>{f.path}</span><small>{f.count}</small>
-                      </button>
-                      {publisher && (
-                        <div className="scope-actions">
-                          <button
-                            title="刷新扫描"
-                            aria-label={'刷新扫描 ' + f.path}
-                            disabled={jobBusy || deleting}
-                            onClick={() => startScan(f.path).catch((e) => showToast(e.message))}
-                          >
-                            <RefreshCw />
-                          </button>
-                          <button
-                            title="移出图库，保留原片"
-                            aria-label={'移出图库 ' + f.path}
-                            disabled={jobBusy || deleting || transfer}
-                            onClick={() => setRemoveFolder(f.path)}
-                          >
-                            <X />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  ))}
+                <FolderTree
+                  key={sysInfo?.library_stats.library_dir}
+                  folders={folders}
+                  query={folderQuery}
+                  active={view === 'library' ? visual.result?.folder ?? activeFolder : ''}
+                  busy={jobBusy || deleting || transfer}
+                  publisher={publisher}
+                  select={selectFolder}
+                  scan={path => startScan(path).catch(e => showToast(e.message))}
+                  remove={setRemoveFolder}
+                />
                 {publisher && !!excluded.length && (
                   <details className="ignored-folders">
                     <summary>已跳过的文件夹 · {excluded.length}</summary>
@@ -469,30 +440,12 @@ export default function App() {
               </div>
             </section>
           )}
-          {!!albums.length && (
-            <section className="rail-group">
-              <h2>活动相簿</h2>
-              <div className="rail-list">
-                {albums.map((b) => (
-                  <div className="album-row" key={b.batch_name}>
-                    <button
-                      title={b.batch_name}
-                      aria-pressed={activeBatch === b.batch_name && view !== 'people'}
-                      onClick={() => selectBatch(b.batch_name)}
-                    >
-                      <Folder /><span>{b.batch_name || '未命名活动'}</span><small>{b.count}</small>
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </section>
-          )}
           {view !== 'people' && (
             <section className="rail-group rail-people">
               <h2>
                 按人物查找
                 {selectedPersonIds.length
-                  ? <button onClick={() => setSelectedPersonIds([])}>清除</button>
+                  ? <button onClick={() => { visual.exit(); setSelectedPersonIds([]) }}>清除</button>
                   : <span>可多选</span>}
               </h2>
               <div className="rail-list">
@@ -500,8 +453,11 @@ export default function App() {
                   <button
                     key={p.id}
                     title={p.name + (p.role_tag ? ' · ' + p.role_tag : '')}
-                    aria-pressed={selectedPersonIds.includes(p.id)}
-                    onClick={() => setSelectedPersonIds((prev) => (prev.includes(p.id) ? prev.filter((id) => id !== p.id) : [...prev, p.id]))}
+                    aria-pressed={!visual.result && selectedPersonIds.includes(p.id)}
+                    onClick={() => {
+                      visual.exit()
+                      setSelectedPersonIds(prev => prev.includes(p.id) ? prev.filter(id => id !== p.id) : [...prev, p.id])
+                    }}
                   >
                     {p.cover_url ? <img src={p.cover_url} loading="lazy" alt="" /> : <i>{p.name[0]}</i>}
                     <span>{p.name}</span><small>{p.photo_count}</small>
@@ -524,6 +480,7 @@ export default function App() {
           <form
             onSubmit={(e) => {
               e.preventDefault()
+              visual.exit()
               setSearchQuery(searchInput.trim())
               setView('library')
             }}
@@ -542,6 +499,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => {
+                  visual.exit()
                   setSearchInput('')
                   setSearchQuery('')
                 }}
@@ -552,6 +510,9 @@ export default function App() {
             )}
           </form>
 
+          <button className="control visual-entry" disabled={!role || setup} onClick={visual.choose}>
+            <ScanSearch size={17} />以图搜图
+          </button>
           <div className="toolbar-actions">
             <button
               disabled={transfer || jobBusy || deleting || (setup && !allowEmptySave)}
@@ -562,6 +523,7 @@ export default function App() {
               {transfer ? (publisher && !estimate ? '估算中…' : '传输中…') : reader ? '同步索引' : '保存到 NAS'}
             </button>
             <button
+              disabled={visual.result?.total === 0}
               onClick={() => {
                 setExportTarget(null)
                 setShowExport(true)
@@ -585,7 +547,7 @@ export default function App() {
           <NasSetup
             settings={sysInfo.settings}
             busy={jobBusy}
-            onSaved={async () => { await Promise.all([loadSystem(), loadBatches(), loadPeople()]); refreshView() }}
+            onSaved={async () => { await Promise.all([loadSystem(), loadPeople()]); refreshView() }}
             onJobStarted={trackJob}
           />
         )}
@@ -593,7 +555,7 @@ export default function App() {
           <LibraryView
             publisher={publisher}
             reader={reader}
-            total={total}
+            total={visual.result?.total ?? total}
             loadingMore={loadingMore}
             onMore={async () => {
               setLoadingMore(true)
@@ -601,9 +563,10 @@ export default function App() {
               catch (e: any) { showToast(e.message) }
               finally { setLoadingMore(false) }
             }}
-            photos={photos}
-            batches={batches}
-            activeBatch={activeFolder || activeBatch}
+            photos={shown}
+            hasPhotos={Boolean(sysInfo?.library_stats.photo_count)}
+            banner={visual.result && <VisualBanner search={visual} folder={activeFolder} />}
+            activeFolder={activeFolder}
             selectedPersons={persons.filter((p) => selectedPersonIds.includes(p.id))}
             pendingAnalysisCount={sysInfo?.library_stats.pending_analysis_count ?? 0}
             jobBusy={jobBusy}
@@ -623,7 +586,7 @@ export default function App() {
             onRefresh={async () => { await Promise.all([loadPeople(), loadSystem()]); refreshView() }}
             onViewPersonPhotos={(pid) => {
               setActiveFolder('')
-              setActiveBatch('')
+              visual.exit()
               setSearchInput('')
               setSearchQuery('')
               setSelectedPersonIds([pid])
@@ -638,7 +601,7 @@ export default function App() {
           <NasPhotoViewer
             key={viewerId}
             readOnly={jobBusy}
-            photos={photos}
+            photos={shown}
             index={viewerIndex}
             publisher={publisher}
             persons={persons}
@@ -648,6 +611,7 @@ export default function App() {
             onReveal={(photo) => void handleRevealPhoto(photo.id, photo.file_name)}
             onExport={(photo) => { setExportTarget(photo); setShowExport(true) }}
             onPhotoUpdated={(updated) => {
+              visual.update(updated)
               setPhotos((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
             }}
             onRefreshPeople={async () => {
@@ -707,6 +671,7 @@ export default function App() {
         </footer>
       </div>
 
+      {visual.open && <ReferenceDialog search={visual} />}
       {addFolder && publisher && sysInfo && (
         <AddSourceFolder
           root={sysInfo.settings.photo_root}
@@ -732,11 +697,11 @@ export default function App() {
       )}
       {showExport && (
         <ExportModal
-          folder={view === 'library' ? activeFolder : ''}
+          folder={view === 'library' && !visual.result ? activeFolder : ''}
           single={exportTarget}
-          query={view === 'library' ? searchQuery : ''}
-          activeBatch={view === 'people' ? '' : activeBatch}
-          selectedPersonIds={view === 'library' ? selectedPersonIds : []}
+          resultIds={visual.result?.items.map(p => p.id)}
+          query={view === 'library' && !visual.result ? searchQuery : ''}
+          selectedPersonIds={view === 'library' && !visual.result ? selectedPersonIds : []}
           persons={persons}
           onClose={() => { setShowExport(false); setExportTarget(null) }}
           onJobStarted={trackJob}
@@ -747,8 +712,9 @@ export default function App() {
           sysInfo={sysInfo}
           onClose={() => setShowSettings(false)}
           onSaved={async () => {
+            visual.exit()
             refreshView()
-            await Promise.all([loadSystem(), loadPeople(), loadBatches()])
+            await Promise.all([loadSystem(), loadPeople()])
             showToast('设置已保存')
           }}
         />

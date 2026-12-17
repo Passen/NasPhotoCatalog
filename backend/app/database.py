@@ -101,6 +101,14 @@ CREATE TABLE IF NOT EXISTS face_feedback (
 CREATE INDEX IF NOT EXISTS idx_feedback_person ON face_feedback(person_id);
 CREATE INDEX IF NOT EXISTS idx_feedback_face ON face_feedback(face_id);
 
+CREATE TABLE IF NOT EXISTS photo_visual_sigs (
+    photo_id TEXT PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    thumb_sig TEXT NOT NULL,
+    phash BLOB NOT NULL,
+    dhash BLOB NOT NULL,
+    vec BLOB NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS catalog_pending (
     key TEXT PRIMARY KEY,
     data BLOB NOT NULL
@@ -110,6 +118,13 @@ CREATE TABLE IF NOT EXISTS catalog_media (
     key TEXT PRIMARY KEY,
     data BLOB NOT NULL
 );
+
+-- Reader thumbnails are local SQLite blobs, not files. Invalidate in-place updates too.
+CREATE TRIGGER IF NOT EXISTS visual_media_changed AFTER UPDATE OF data ON catalog_media
+WHEN NEW.key LIKE 'thumb-%'
+BEGIN
+    DELETE FROM photo_visual_sigs WHERE photo_id=substr(NEW.key,7);
+END;
 """
 
 
@@ -157,6 +172,7 @@ class Database:
         (self.library_dir / "cache" / "faces").mkdir(parents=True, exist_ok=True)
         self.db_path = self.library_dir / "library.db"
         self._lock = threading.RLock()
+        self.visual_lock = threading.Lock()
         self.cluster_labels: dict[tuple, np.ndarray] = {}
         self.media_hashes: dict[Path, tuple[tuple[int, ...], list]] = {}
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)

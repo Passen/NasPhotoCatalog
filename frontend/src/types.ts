@@ -25,6 +25,8 @@ export interface FaceBox {
 }
 
 export interface PhotoSummary {
+  similarity?: number
+  match_label?: string
   id: string
   file_name: string
   has_raw: boolean

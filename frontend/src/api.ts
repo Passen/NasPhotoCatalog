@@ -26,6 +26,14 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  similar: (file: File, folder: string, signal: AbortSignal) => {
+    const body = new FormData()
+    body.set('file', file)
+    if (folder) body.set('folder', folder)
+    return request<{ total: number; indexed_count: number; elapsed_ms: number; items: PhotoSummary[] }>(
+      '/api/photos/similar', { method: 'POST', body, signal },
+    )
+  },
   getSystemInfo: (loadEngines = false) =>
     request<SystemInfo>(loadEngines ? '/api/system/info' : '/api/system/info?load_engines=false'),
   previewCatalog: () => request<{
