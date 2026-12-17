@@ -1,0 +1,639 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import threading
+from pathlib import Path
+from typing import Any
+
+import cv2
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import FileResponse, Response
+
+from ..config import config_manager
+from ..database import add_search_filter, now_iso
+from ..models import ExportRequest, ImportRequest
+from ..runtime import runtime
+from ..services import nas_folders
+from ..services.catalog import indexed_source, signature
+from ..services.exporter import export_photos, resolve_source_path
+from ..services.face_engine import FaceModelUnavailable
+from ..services.face_learning import ActiveFaceLearner
+from ..services.folder_picker import reveal_in_explorer
+from ..services.jobs import job_manager
+from ..services.library import (
+    compute_dhash,
+    decode_fast_thumb_bgr,
+    decode_image_bgr,
+    extract_capture_time,
+    parse_event_folder,
+    preview_cache,
+    resize_limit,
+    save_webp,
+    scan_folder_pairs,
+    sha256_file,
+)
+
+router = APIRouter(prefix="/api/photos", tags=["photos"])
+
+
+def _face_dict_fast(r: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": r["id"],
+        "photo_id": r["photo_id"],
+        "x": r["x"],
+        "y": r["y"],
+        "w": r["w"],
+        "h": r["h"],
+        "det_score": r.get("det_score", 0.0),
+        "sharpness": r.get("sharpness", 0.0),
+        "salience_score": r.get("salience_score", 0.0),
+        "yaw": r.get("yaw"),
+        "pitch": r.get("pitch"),
+        "is_background": bool(r.get("is_background")),
+        "crop_url": f"/api/people/faces/{r['id']}/crop" if r.get("crop_rel_path") else "",
+        "person_id": r.get("person_id"),
+        "person_name": r.get("person_name"),
+        "suggested_person_id": r.get("suggested_person_id"),
+        "suggested_person_name": r.get("suggested_person_name"),
+        "cluster_id": r.get("cluster_id"),
+        "assignment_source": r.get("assignment_source", "unassigned"),
+        "confidence": r.get("confidence", 0.0),
+    }
+
+
+def _photo_summary_dict(row: dict[str, Any], faces: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    f_list = faces or []
+    person_names = sorted({f["person_name"] for f in f_list if f.get("person_name") and not f.get("is_background")})
+    return {
+        "id": row["id"],
+        "file_name": row["file_name"],
+        "has_raw": bool(row.get("raw_rel_path")),
+        "use_raw": bool(row.get("use_raw")),
+        "batch_name": row.get("batch_name", ""),
+        "stage": row.get("stage", ""),
+        "tags": row.get("tags", ""),
+        "captured_at": row.get("captured_at", ""),
+        "width": int(row.get("width", 0)),
+        "height": int(row.get("height", 0)),
+        "scanned": bool(row.get("scanned", 0)),
+        "thumb_url": f"/api/photos/{row['id']}/thumb",
+        "person_names": person_names,
+        "face_count": sum(1 for f in f_list if not f.get("is_background")),
+        "faces": [_face_dict_fast(f) for f in f_list],
+    }
+
+
+def _index_nas_pair_fast(
+    jpg_path: Path | None,
+    raw_path: Path | None,
+    batch_name: str,
+    changed: set[str] | None = None,
+    scope: Path | None = None,
+) -> tuple[str, bool, bool]:
+    """Phase 1: fast index + thumbnail with zero AI inference."""
+    primary = jpg_path if jpg_path is not None else raw_path
+    assert primary is not None
+    db = runtime.db
+    settings = config_manager.settings
+    lib_dir = runtime.library_dir
+    root = Path(settings.photo_root)
+
+    jpg_rel = jpg_path.relative_to(root).as_posix() if jpg_path else ""
+    raw_rel = raw_path.relative_to(root).as_posix() if raw_path else ""
+    stamp = signature(jpg_path, raw_path)
+    known = db.fetchone(
+        "SELECT id, scanned FROM visible_photos WHERE jpg_rel_path=? AND raw_rel_path=? AND source_signature=?",
+        (jpg_rel, raw_rel, stamp),
+    )
+    if known:
+        return known["id"], False, not bool(known["scanned"])
+
+    digest = sha256_file(primary)
+    if stamp != signature(jpg_path, raw_path):
+        raise ValueError("原片在扫描期间发生变化，请重新扫描")
+
+    matches = db.fetchall(
+        """SELECT id, scanned, jpg_rel_path, raw_rel_path, archived FROM photos
+           WHERE id=? OR id IN (SELECT photo_id FROM nas_variants WHERE digest=?)
+           ORDER BY archived, id""",
+        (digest, digest),
+    )
+    relative = Path(jpg_rel or raw_rel)
+
+    def old_path(row: dict[str, Any]) -> Path:
+        return Path(row["jpg_rel_path"] or row["raw_rel_path"])
+
+    previous = next((r for r in matches if old_path(r) == relative), None)
+    if not previous:
+        for candidate in matches:
+            old = old_path(candidate)
+            if old.is_absolute() or ".." in old.parts or not (root / old).is_relative_to(scope or root):
+                continue
+            if settings.nas_source_folders and not any(old.is_relative_to(Path(d)) for d in settings.nas_source_folders):
+                continue
+            if not (root / old).is_file():
+                previous = candidate
+                break
+
+    photo_id = previous["id"] if previous else digest
+    if not previous and matches:
+        photo_id = hashlib.sha256(f"{digest}:{relative.as_posix().casefold()}".encode()).hexdigest()
+        if any(r["id"] == photo_id for r in matches):
+            photo_id = hashlib.sha256(os.urandom(32)).hexdigest()
+    if changed is not None:
+        changed.add(photo_id)
+    if previous:
+        db.update_photo_fields(
+            photo_id,
+            {
+                "jpg_rel_path": jpg_rel,
+                "raw_rel_path": raw_rel,
+                "source_signature": stamp,
+                "use_raw": int(not jpg_rel),
+                "archived": 0,
+                "file_name": primary.name,
+                "batch_name": batch_name,
+            },
+            replace_index_path=True,
+        )
+        return photo_id, False, not bool(previous["scanned"])
+
+    cap_dt = extract_capture_time(primary)
+    use_raw = not jpg_rel
+    decode_path = raw_path if use_raw else jpg_path
+    assert decode_path is not None
+    thumb, w, h = decode_fast_thumb_bgr(decode_path, 420)
+    gray_thumb = cv2.cvtColor(thumb, cv2.COLOR_BGR2GRAY)
+    dhash = compute_dhash(gray_thumb)
+    thumb_rel = f"cache/thumbs/{photo_id[:16]}.webp"
+    save_webp(thumb, lib_dir / thumb_rel, quality=84)
+
+    if stamp != signature(jpg_path, raw_path):
+        raise ValueError("原片在扫描期间发生变化，请重新扫描")
+
+    record: dict[str, Any] = {
+        "id": photo_id,
+        "file_name": primary.name,
+        "jpg_rel_path": jpg_rel,
+        "raw_rel_path": raw_rel,
+        "source_signature": stamp,
+        "thumb_rel_path": thumb_rel,
+        "batch_name": batch_name,
+        "captured_at": cap_dt.isoformat(timespec="seconds"),
+        "width": w,
+        "height": h,
+        "dhash": dhash,
+        "scanned": 0,
+        "use_raw": 1 if use_raw else 0,
+        "created_at": now_iso(),
+    }
+    if photo_id != digest:
+        record["variant_digest"] = digest
+    db.upsert_photo(record, replace_index_path=True)
+    return photo_id, True, True
+
+
+def _analyze_nas_photo(photo_id: str) -> int:
+    """Phase 2: face detection + 512d ArcFace embedding extraction only."""
+    db = runtime.db
+    settings = config_manager.settings
+    lib_dir = runtime.library_dir
+    row = db.fetchone("SELECT * FROM visible_photos WHERE id=?", (photo_id,))
+    if not row or row.get("scanned"):
+        return 0
+    src = indexed_source(Path(settings.photo_root), row)
+    img_bgr = decode_image_bgr(src, use_raw_half=True)
+    det_img = resize_limit(img_bgr, 1600)
+    faces = runtime.face_engine.detect_and_analyze(det_img, photo_id, lib_dir, settings)
+    try:
+        if indexed_source(Path(settings.photo_root), row) != src:
+            raise FileNotFoundError("原片在识别期间发生变化，请重新扫描")
+        db.insert_faces(photo_id, faces, scanned=True)
+    except Exception:
+        for face in faces:
+            crop = Path(face.get("crop_rel_path", ""))
+            if crop.parent == Path("cache/faces") and crop.suffix == ".webp":
+                target = lib_dir.resolve() / crop
+                if (
+                    target.resolve() == target
+                    and not db.fetchone("SELECT 1 FROM faces WHERE crop_rel_path=?", (crop.as_posix(),))
+                ):
+                    target.unlink(missing_ok=True)
+        raise
+    return len(faces)
+
+
+@router.get("/batches")
+def list_batches() -> list[dict[str, Any]]:
+    return runtime.db.list_batches()
+
+
+@router.get("")
+def list_photos(
+    batch: str = "",
+    person_ids: str = "",
+    folder: str = "",
+    q: str = "",
+    date_from: str = "",
+    date_to: str = "",
+    limit: int = Query(500, ge=1, le=5000),
+    offset: int = Query(0, ge=0),
+) -> dict[str, Any]:
+    db = runtime.db
+    conds = ["1=1"]
+    params: list[Any] = []
+
+    if batch:
+        conds.append("p.batch_name=?")
+        params.append(batch)
+    if date_from:
+        conds.append("p.captured_at >= ?")
+        params.append(date_from)
+    if date_to:
+        conds.append("p.captured_at <= ?")
+        params.append(date_to + "T23:59:59")
+    if folder:
+        try:
+            nas_folders.folder_filter(folder, conds, params)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    pids = list(dict.fromkeys(s.strip() for s in person_ids.split(",") if s.strip()))
+    for pid in pids:
+        conds.append("p.id IN (SELECT f.photo_id FROM faces f WHERE f.person_id=? AND f.is_background=0)")
+        params.append(pid)
+
+    add_search_filter(q, conds, params)
+    base_where = " AND ".join(conds)
+
+    total_row = db.fetchone(f"SELECT COUNT(*) AS c FROM photos p WHERE p.archived=0 AND {base_where}", tuple(params))
+    total = int(total_row["c"]) if total_row else 0
+    if offset >= total:
+        return {"total": total, "items": []}
+    rows = db.fetchall(
+        f"""
+        SELECT p.id, p.file_name, p.raw_rel_path, p.use_raw, p.batch_name, p.stage, p.tags,
+               p.captured_at, p.width, p.height, p.scanned
+        FROM photos p
+        WHERE p.archived=0 AND {base_where}
+        ORDER BY p.captured_at ASC, p.file_name ASC, p.id
+        LIMIT ? OFFSET ?
+        """,
+        tuple(params + [limit, offset]),
+    )
+    fmap = db.get_faces_for_photos([r["id"] for r in rows], include_bg=False)
+    items = [_photo_summary_dict(r, fmap.get(r["id"], [])) for r in rows]
+    return {"total": total, "items": items}
+
+
+@router.post("/analyze-pending")
+def start_analyze_pending() -> dict[str, Any]:
+    """Resume Phase-2 background face analysis for unanalyzed NAS photos."""
+    settings = config_manager.settings
+    if settings.catalog_role != "publisher":
+        raise HTTPException(403, "仅 NAS 维护端支持后台人脸分析")
+
+    def work(job: Any, cancel_ev: threading.Event) -> dict[str, Any]:
+        rows = runtime.db.fetchall(
+            "SELECT id, file_name FROM visible_photos WHERE scanned=0 ORDER BY captured_at ASC, file_name ASC"
+        )
+        total = len(rows)
+        if total == 0:
+            job_manager.update(
+                job,
+                0,
+                0,
+                "所有照片已完成人脸分析",
+                result={"phase": "done", "analyzed": 0, "pending_analysis": 0},
+            )
+            return {"phase": "done", "analyzed": 0, "failed": 0, "pending_analysis": 0, "errors": []}
+        analyzed = 0
+        faces_found = 0
+        errors: list[str] = []
+        for idx, row in enumerate(rows, start=1):
+            if cancel_ev.is_set():
+                break
+            job_manager.update(
+                job,
+                idx - 1,
+                total,
+                f"后台人脸识别 ({idx}/{total}) · {row['file_name']}",
+                result={"phase": "analyzing", "analyzed": analyzed, "pending_analysis": total - analyzed},
+            )
+            try:
+                faces_found += _analyze_nas_photo(row["id"])
+                analyzed += 1
+            except FaceModelUnavailable as exc:
+                errors.append(str(exc))
+                break
+            except Exception as exc:
+                errors.append(f"{row['file_name']}: {exc}")
+        learning_stats: dict[str, Any] = {}
+        if analyzed > 0:
+            job_manager.update(
+                job,
+                analyzed,
+                total,
+                "正在自动归类与分组人物…",
+                result={"phase": "classifying", "analyzed": analyzed, "pending_analysis": max(0, total - analyzed)},
+            )
+            learning_stats = ActiveFaceLearner(runtime.db, config_manager.settings).retrain_and_reclassify()
+        remaining = max(0, total - analyzed)
+        job_manager.update(
+            job,
+            analyzed,
+            total,
+            f"后台人脸分析完成：已识别 {analyzed} 张，检测到 {faces_found} 张人脸",
+            result={"phase": "done", "analyzed": analyzed, "pending_analysis": remaining},
+        )
+        return {
+            "phase": "done",
+            "analyzed": analyzed,
+            "faces_found": faces_found,
+            "failed": len(errors),
+            "pending_analysis": remaining,
+            "errors": errors[:10],
+            "learning": learning_stats,
+        }
+
+    job = job_manager.start("analyze", work, "准备开始后台人脸识别…")
+    return job.model_dump()
+
+
+@router.get("/{photo_id}")
+def get_photo(photo_id: str, include_bg: bool = False) -> dict[str, Any]:
+    db = runtime.db
+    row = db.fetchone("SELECT * FROM visible_photos WHERE id=?", (photo_id,))
+    if not row:
+        raise HTTPException(404, "照片不存在")
+    fmap = db.get_faces_for_photos([photo_id], include_bg=include_bg)
+    return _photo_summary_dict(row, fmap.get(photo_id, []))
+
+
+@router.post("/{photo_id}/reveal")
+def reveal_photo_in_folder(photo_id: str) -> dict[str, Any]:
+    """Open Windows Explorer directly to the photo's NAS folder with the original file selected."""
+    settings = config_manager.settings
+    db = runtime.db
+    row = db.fetchone("SELECT * FROM visible_photos WHERE id=?", (photo_id,))
+    if not row or db.library_dir != settings.active_dir:
+        raise HTTPException(404, "照片不存在")
+    try:
+        src = indexed_source(Path(settings.photo_root), row)
+    except (ValueError, KeyError, TypeError, IndexError) as exc:
+        raise HTTPException(403, "原片路径或索引签名无效") from exc
+    except OSError as exc:
+        raise HTTPException(404, f"原片暂时不可用，请检查 NAS 连接或原片位置：{exc}") from exc
+    if settings is not config_manager.settings or not src.is_file():
+        raise HTTPException(404, "找不到原片文件，请检查 NAS 连接或原片是否已移动")
+    try:
+        reveal_in_explorer(src)
+    except OSError as exc:
+        raise HTTPException(500, f"无法打开文件资源管理器：{exc}") from exc
+    return {"revealed": str(src), "folder": str(src.parent), "file_name": src.name}
+
+
+@router.get("/{photo_id}/thumb")
+def get_thumb(photo_id: str) -> Response:
+    if config_manager.settings.catalog_role == "reader":
+        media = runtime.db.fetchone("SELECT data FROM catalog_media WHERE key=?", ("thumb-" + photo_id,))
+        if not media:
+            raise HTTPException(404, "无缩略图")
+        return Response(media["data"], media_type="image/webp", headers={"Cache-Control": "no-cache"})
+    row = runtime.db.fetchone("SELECT thumb_rel_path FROM visible_photos WHERE id=?", (photo_id,))
+    if not row or not row.get("thumb_rel_path"):
+        raise HTTPException(404, "缩略图不存在")
+    path = runtime.library_dir / row["thumb_rel_path"]
+    if not path.exists():
+        raise HTTPException(404, "缩略图文件缺失")
+    return FileResponse(str(path), media_type="image/webp", headers={"Cache-Control": "public, max-age=3600"})
+
+
+@router.get("/{photo_id}/preview")
+def get_preview(
+    photo_id: str,
+    max_side: int = Query(1800, ge=320, le=3200),
+) -> Response:
+    db = runtime.db
+    row = db.fetchone("SELECT * FROM visible_photos WHERE id=?", (photo_id,))
+    if not row:
+        raise HTTPException(404, "照片不存在")
+    src = resolve_source_path(row)
+    cache_key = f"{photo_id}:{'raw' if row.get('use_raw') else 'jpg'}"
+    img = preview_cache.get_or_load(cache_key, src, max_side=max_side)
+    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    if not ok:
+        raise HTTPException(500, "预览生成失败")
+    return Response(content=buf.tobytes(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@router.post("/import")
+def start_import_folder(req: ImportRequest) -> dict[str, Any]:
+    settings = config_manager.settings
+    if settings.catalog_role != "publisher":
+        raise HTTPException(403, "仅 NAS 维护端可建立索引")
+    if req.import_mode not in (None, "index"):
+        raise HTTPException(400, "维护端只建立索引，不能复制或移动原片")
+    folder = Path(req.folder_path)
+    root = Path(settings.photo_root)
+    try:
+        scope = nas_folders.read_scope(runtime.db)
+        targets = nas_folders.scan_paths(settings, folder, scope)
+        ignored = {root / f for f in scope.get("excluded", [])}
+    except (OSError, ValueError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not folder.exists() or not folder.is_dir():
+        raise HTTPException(400, f"目录不存在: {req.folder_path}")
+
+    parsed_name, _ = parse_event_folder(str(folder))
+    batch_name = req.batch_name.strip() or parsed_name
+
+    def work(job: Any, cancel_ev: threading.Event) -> dict[str, Any]:
+        job_manager.update(job, 0, 0, f"正在扫描目录 {folder.name}...")
+        stamps: dict[Path, tuple[int, int]] = {}
+        pairs = [
+            pair
+            for target in targets
+            for pair in scan_folder_pairs(
+                target,
+                recursive=req.recursive,
+                excluded=Path(settings.index_share),
+                cancel=cancel_ev,
+                ignored=ignored,
+                stamps=stamps,
+            )
+        ]
+        total = len(pairs)
+        imported = 0
+        skipped = 0
+        errors: list[str] = []
+        touched: set[str] = set()
+        seen: set[str] = set()
+        changed: set[str] = set()
+        pending_scan: list[tuple[str, str]] = []
+        hidden = 0
+
+        previous = {
+            (r["jpg_rel_path"], r["raw_rel_path"]): r
+            for r in runtime.db.fetchall(
+                "SELECT id,jpg_rel_path,raw_rel_path,source_signature,scanned,batch_name FROM visible_photos"
+            )
+        }
+        for idx, (jpg_p, raw_p) in enumerate(pairs, start=1):
+            if cancel_ev.is_set():
+                break
+            fname = (jpg_p or raw_p).name  # type: ignore
+            paths = (jpg_p, raw_p)
+            known = previous.get(tuple(p.relative_to(root).as_posix() if p else "" for p in paths))
+            if known and known["source_signature"] == json.dumps([stamps.get(p) for p in paths], separators=(",", ":")):
+                seen.add(known["id"])
+                touched.add(known["batch_name"])
+                skipped += 1
+                if not known["scanned"]:
+                    pending_scan.append((known["id"], fname))
+                if idx % 512 == 0:
+                    job_manager.update(job, idx, total, f"阶段 1/2 核对目录 ({idx}/{total})")
+                continue
+            job_manager.update(
+                job,
+                idx - 1,
+                total,
+                f"阶段 1/2 导入与缩略图 ({idx}/{total}) · {fname}",
+                result={
+                    "phase": "indexing",
+                    "indexed": imported,
+                    "skipped": skipped,
+                    "total_pairs": total,
+                    "analyzed": 0,
+                    "pending_analysis": len(pending_scan),
+                },
+            )
+            try:
+                event = batch_name
+                if not req.batch_name.strip():
+                    relative = (jpg_p or raw_p).parent.relative_to(root)  # type: ignore
+                    event = relative.as_posix() if relative.parts else (root.name or root.drive.split("\\")[-1] or "图库根目录")
+                photo_id, is_new, needs_scan = _index_nas_pair_fast(jpg_p, raw_p, event, changed, folder)
+                touched.add(event)
+                seen.add(photo_id)
+                if is_new:
+                    imported += 1
+                else:
+                    skipped += 1
+                if needs_scan:
+                    pending_scan.append((photo_id, fname))
+            except Exception as exc:
+                errors.append(f"{fname}: {exc}")
+
+        if req.recursive and not errors and not cancel_ev.is_set():
+            for target in targets:
+                nas_folders.check_directory(root, Path(settings.index_share), target)
+            hidden = nas_folders.archive_missing(runtime.db, targets, root, seen, cancel_ev)
+        if seen:
+            runtime.db.execute("DELETE FROM nas_state WHERE key='empty_removal'")
+
+        analyzed = 0
+        if req.run_face_scan and not cancel_ev.is_set():
+            analyze_list = list(dict(pending_scan).items())
+            need = len(analyze_list)
+            for idx, (pid, fname) in enumerate(analyze_list, start=1):
+                if cancel_ev.is_set():
+                    break
+                job_manager.update(
+                    job,
+                    idx - 1,
+                    need,
+                    f"阶段 2/2 后台人脸识别 ({idx}/{need}) · {fname}",
+                    result={
+                        "phase": "analyzing",
+                        "indexed": imported,
+                        "skipped": skipped,
+                        "total_pairs": total,
+                        "analyzed": analyzed,
+                        "pending_analysis": max(0, need - analyzed),
+                    },
+                )
+                try:
+                    _analyze_nas_photo(pid)
+                    analyzed += 1
+                    changed.add(pid)
+                except FaceModelUnavailable as exc:
+                    errors.append(str(exc))
+                    break
+                except Exception as exc:
+                    errors.append(f"{fname}: {exc}")
+
+        learning_stats: dict[str, Any] = {}
+        if hidden or analyzed or (changed and req.run_face_scan and not cancel_ev.is_set()):
+            job_manager.update(
+                job,
+                total,
+                total,
+                "正在自动归类与分组人物…",
+                result={"phase": "classifying", "indexed": imported, "analyzed": analyzed},
+            )
+            learning_stats = ActiveFaceLearner(runtime.db, config_manager.settings).retrain_and_reclassify()
+
+        remaining = int((runtime.db.fetchone("SELECT COUNT(*) AS c FROM photos WHERE archived=0 AND scanned=0") or {"c": 0})["c"])
+        job_manager.update(
+            job,
+            total,
+            total,
+            f"完成：新增 {imported} 张，复用 {skipped} 张，已识别人脸 {analyzed} 张",
+            result={"phase": "done", "indexed": imported, "analyzed": analyzed, "pending_analysis": remaining},
+        )
+        return {
+            "phase": "done",
+            "imported": imported,
+            "skipped": skipped,
+            "analyzed": analyzed,
+            "archived": hidden,
+            "pending_analysis": remaining,
+            "failed": len(errors),
+            "errors": errors[:10],
+            "batch_name": next(iter(touched)) if len(touched) == 1 else "",
+            "learning": learning_stats,
+        }
+
+    job = job_manager.start("import", work, f"开始扫描 {batch_name}")
+    return job.model_dump()
+
+
+@router.post("/export")
+def start_export(req: ExportRequest) -> dict[str, Any]:
+    if req.folder:
+        try:
+            nas_folders.relative_folder(Path(), req.folder)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    if not req.output_dir.strip():
+        raise HTTPException(400, "请指定导出目录")
+
+    photo_root = Path(config_manager.settings.photo_root)
+    output = Path(req.output_dir)
+    share = Path(config_manager.settings.index_share)
+    if not photo_root.is_absolute() or not share.is_absolute():
+        raise HTTPException(400, "请先配置共享目录")
+    if not output.is_absolute() or ".." in output.parts:
+        raise HTTPException(400, "请指定完整导出路径")
+    if any(output.is_relative_to(p) or output.resolve().is_relative_to(p.resolve()) for p in (photo_root, share)):
+        raise HTTPException(400, "请在 NAS 图库以外选择导出目录")
+
+    def work(job: Any, cancel_ev: threading.Event) -> dict[str, Any]:
+        return export_photos(
+            runtime.db,
+            req,
+            cancel=cancel_ev,
+            progress_cb=lambda c, t, m: job_manager.update(job, c, t, m),
+        )
+
+    job = job_manager.start("export", work, "准备导出原片...")
+    return job.model_dump()
+
+
+@router.delete("/{photo_id}")
+def delete_photo(photo_id: str) -> dict[str, Any]:
+    runtime.db.delete_photo(photo_id)
+    return {"deleted": photo_id}

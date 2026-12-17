@@ -1,0 +1,37 @@
+# Private configuration and credentials
+config.json
+config.*.json
+reader.json
+.env
+.env.*
+!.env.example
+!config.example.json
+!reader.example.json
+# Local databases, media, models and builds
+library_data/
+models/
+*.onnx
+*.db*
+*.sqlite*
+*.zip
+*.tmp
+*.log
+*.part
+dist-reader/
+# Development tools
+backend/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+backend/build/
+node_modules/
+frontend/tsconfig.tsbuildinfo
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+# Ship the ready-to-use browser UI
+!frontend/dist/
+!frontend/dist/**

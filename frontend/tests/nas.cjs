@@ -1,0 +1,289 @@
+const assert = require('node:assert/strict')
+const { spawn } = require('node:child_process')
+const fs = require('node:fs')
+const path = require('node:path')
+const readline = require('node:readline')
+const { chromium } = require('playwright')
+
+const ROOT = path.resolve(__dirname, '../..')
+const PY = process.env.PYTHON_BIN || path.join(ROOT, 'backend', '.venv', 'Scripts', 'python.exe')
+const CHROME = process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe'
+
+const SERVER = `
+import json, os, sys, tempfile, threading
+from pathlib import Path
+import cv2, numpy as np, uvicorn
+
+with tempfile.TemporaryDirectory(prefix='npc-ui-') as d:
+    tmp = Path(d)
+    cfg = tmp / 'config.json'
+    root = tmp / 'shared'
+    (root / 'day').mkdir(parents=True)
+    cfg.write_text(json.dumps({
+        'library_dir': str(tmp / 'lib'),
+        'catalog_role': 'publisher',
+        'photo_root': str(tmp / 'other'),
+        'index_share': str(tmp / 'other' / '_NasPhotoCatalog'),
+    }), encoding='utf-8')
+    os.environ['NAS_CATALOG_CONFIG'] = str(cfg)
+    sys.path.insert(0, str(Path(${JSON.stringify(ROOT)}) / 'backend'))
+
+    from app.runtime import runtime
+    from app.services import library
+    from app.services.face_engine import FaceEngine
+    from app.main import app
+
+    def stub_detect(self, img, pid, lib, settings):
+        crop = f'cache/faces/{pid[:16]}.webp'
+        library.save_webp(img[:160, :160], lib / crop)
+        vec = np.zeros(512, dtype=np.float32)
+        vec[int(pid[:4], 16) % 512] = 1.0
+        return [{
+            'id': f'face_{pid[:12]}', 'x': 0.25, 'y': 0.2, 'w': 0.2, 'h': 0.25,
+            'det_score': 0.96, 'sharpness': 120.0, 'salience_score': 0.9,
+            'yaw': 2.0, 'pitch': 1.0, 'is_background': False, 'crop_rel_path': crop,
+            'embedding': vec,
+        }]
+
+    FaceEngine.detect_and_analyze = stub_detect
+    for i in range(2):
+        img = np.full((600, 900, 3), (60 + i * 25, 110, 165), dtype=np.uint8)
+        cv2.rectangle(img, (220, 140), (680, 440), (225, 225, 225), -1)
+        cv2.circle(img, (450, 290), 75, (140, 170, 200), -1)
+        (tmp / f'photo{i}.jpg').write_bytes(cv2.imencode('.jpg', img)[1].tobytes())
+    (root / 'day' / 'test.jpg').write_bytes((tmp / 'photo0.jpg').read_bytes())
+
+    server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=0, access_log=False))
+    def stop():
+        sys.stdin.read()
+        server.should_exit = True
+    threading.Thread(target=stop, daemon=True).start()
+    print(json.dumps({'tmp': str(tmp)}), flush=True)
+    try:
+        server.run()
+    finally:
+        runtime.db.close()
+`
+
+async function run() {
+  const server = spawn(PY, ['-B', '-X', 'utf8', '-c', SERVER], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+  const tmpPromise = new Promise((resolve, reject) => {
+    const rl = readline.createInterface({ input: server.stdout })
+    rl.once('line', (line) => { rl.close(); resolve(JSON.parse(line).tmp) })
+    server.once('exit', (code) => reject(new Error(`Server exited ${code}`)))
+  })
+  const urlPromise = new Promise((resolve, reject) => {
+    server.stderr.on('data', (data) => {
+      const m = data.toString().match(/http:\/\/127\.0\.0\.1:\d+/)
+      if (m) resolve(m[0])
+      else if (!data.toString().startsWith('INFO')) process.stderr.write(data)
+    })
+    server.once('exit', (code) => reject(new Error(`Server exited ${code}`)))
+    setTimeout(() => reject(new Error('Server startup timeout')), 20000).unref()
+  })
+  const [temp, url] = await Promise.all([tmpPromise, urlPromise])
+  const root = path.join(temp, 'shared')
+  const share = path.join(root, '_NasPhotoCatalog')
+  const previous = path.join(temp, 'other')
+  const originalBytes = [0, 1].map((i) => fs.readFileSync(path.join(temp, `photo${i}.jpg`)))
+
+  let browser
+  try {
+    browser = await chromium.launch({ executablePath: CHROME, headless: true })
+    const page = await browser.newPage({ viewport: { width: 1360, height: 860 } })
+    const errors = []
+    page.on('pageerror', (e) => errors.push(e.message))
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()) })
+
+    const btn = (name) => page.getByRole('button', { name, exact: true })
+    const untilCount = (count) => page.waitForFunction((n) => document.querySelectorAll('.photo-open').length === n, count)
+    const idle = () => page.waitForFunction(() => document.querySelector('.rail-sources h2 button')?.disabled === false)
+    const chooseDir = (p) => btn('查看目录 ' + p).click()
+
+    await page.goto(url, { waitUntil: 'networkidle' })
+    const source = page.getByLabel('NAS 原片路径')
+    const target = page.getByLabel('NAS 索引保存路径')
+    await source.fill(root)
+    assert.equal(await page.title(), '人物分类图库')
+    assert.equal(await target.inputValue(), share)
+    await target.fill(path.join(temp, 'custom'))
+    await source.fill(previous)
+    assert.equal(await target.inputValue(), path.join(temp, 'custom'))
+    await source.fill(root)
+    await target.fill(share)
+    await btn('保存路径并开始建立索引与人脸分类').click()
+    await page.locator('.nas-setup').waitFor({ state: 'detached', timeout: 30000 })
+    assert.equal(await page.getByRole('button', { name: /精选|重新评估|已筛除|连拍组/ }).count(), 0)
+
+    await page.locator('.photo-open').first().click()
+    const viewer = page.getByRole('dialog', { name: '原片预览' })
+    await viewer.waitFor()
+    await viewer.getByRole('button', { name: '定位原图' }).waitFor()
+    assert.equal(await viewer.getByText('曝光').count(), 0)
+    await page.keyboard.press('Escape')
+    await viewer.waitFor({ state: 'hidden' })
+
+    await btn('保存到 NAS').click({ timeout: 30000 })
+    const dialog = page.getByRole('dialog', { name: '确认保存到 NAS' })
+    await dialog.waitFor()
+    assert.match(await dialog.innerText(), /预计 NAS 总占用空间[\s\S]*MB[\s\S]*本次增量写入/)
+    assert.ok(!fs.existsSync(share))
+    await btn('取消').click()
+    assert.ok(!fs.existsSync(share))
+
+    await btn('保存到 NAS').click()
+    const published = page.waitForResponse((r) => r.url().endsWith('/catalog/publish'))
+    await btn('确认保存').click()
+    assert.ok((await published).ok())
+    const manifest = JSON.parse(fs.readFileSync(path.join(share, 'index-manifest.json'), 'utf8'))
+    assert.equal(manifest.version, 2)
+    assert.equal(manifest.photos, 1)
+
+    await btn('保存到 NAS').click()
+    await dialog.waitFor()
+    assert.match(await dialog.innerText(), /新增或更新 0\s+复用 2/)
+    await btn('取消').click()
+    assert.deepEqual(errors, [])
+    console.log('NAS setup, read-only size preview, confirmation and incremental reuse OK')
+
+    // Whole-root discovered folder remove, persist, skip, restore and retain original bytes
+    await idle()
+    assert.equal(await page.locator('.album-row').count(), 0)
+    const originalDay = path.join(root, 'day', 'test.jpg')
+    const dayBytes = fs.readFileSync(originalDay)
+    await btn('移出图库 day').click()
+    assert.match(await page.locator('dialog').innerText(), /跳过此目录/)
+    await btn('确认移出').click()
+    await untilCount(0)
+    await page.locator('.ignored-folders summary').waitFor()
+    await page.reload()
+    await btn('全部扫描').click()
+    await idle()
+    await untilCount(0)
+    assert.equal(await btn('查看目录 day').count(), 0)
+    await page.locator('.ignored-folders summary').click()
+    await btn('重新添加 day').click()
+    await untilCount(1)
+    await idle()
+    await btn('刷新扫描 day').waitFor()
+    assert.deepEqual(fs.readFileSync(originalDay), dayBytes)
+    console.log('Automatic root folders remove, persist, skip, restore and retain original bytes OK')
+
+    // Multi-folder publisher + reader sync + pagination + People Wall
+    const multi = path.join(temp, 'multi')
+    for (const [i, name] of ['东/教研', '西', '备用', '不选'].entries()) {
+      fs.mkdirSync(path.join(multi, name), { recursive: true })
+      fs.writeFileSync(path.join(multi, name, `${i}.jpg`), Buffer.concat([originalBytes[i % 2], Buffer.from([i])]))
+    }
+    const selectRoot = async (role) => {
+      const r = await page.request.patch(url + '/api/system/settings', {
+        data: { catalog_role: role, photo_root: multi, index_share: path.join(multi, '_NasPhotoCatalog') },
+      })
+      assert.ok(r.ok(), await r.text())
+      await page.reload()
+    }
+
+    await selectRoot('publisher')
+    for (const name of ['东/教研', '西']) {
+      await btn('＋ 添加子文件夹').click()
+      await page.getByLabel('子文件夹路径').fill(name)
+      await btn('加入列表').click()
+    }
+    await btn('保存路径并开始建立索引与人脸分类').click()
+    await untilCount(2)
+    await idle()
+    await chooseDir('东/教研')
+    await untilCount(1)
+    await page.locator('.photo-open').click()
+    await viewer.locator('input').fill('周老师')
+    await viewer.getByRole('button', { name: '保存', exact: true }).click()
+    await page.locator('.rail-people').getByText('周老师').waitFor()
+    await page.keyboard.press('Escape')
+    await viewer.waitFor({ state: 'hidden' })
+
+    await btn('＋ 添加文件夹').click()
+    await page.getByLabel('子文件夹路径').fill(path.join(multi, '备用'))
+    await btn('添加并扫描').click()
+    await untilCount(3)
+    await idle()
+    await btn('查看目录 西').hover()
+    await btn('刷新扫描 西').click()
+    await idle()
+    await btn('全部扫描').click()
+    await idle()
+    await untilCount(3)
+
+    await page.locator('.photo-open').first().click()
+    await viewer.waitFor()
+    await page.keyboard.press('ArrowRight')
+    const imageName = await viewer.locator('.nas-viewer-stage img').getAttribute('alt')
+    await btn('导出本张').click()
+    await page.keyboard.press('ArrowRight')
+    assert.ok((await page.locator('dialog').innerText()).includes(imageName))
+    await page.keyboard.press('Escape')
+    assert.equal(await viewer.locator('.nas-viewer-stage img').getAttribute('alt'), imageName)
+    await page.keyboard.press('Escape')
+    await viewer.waitFor({ state: 'hidden' })
+
+    await btn('查看目录 备用').hover()
+    await btn('移出图库 备用').click()
+    assert.match(await page.locator('dialog').innerText(), /绝不删除 NAS 原片/)
+    await btn('确认移出').click()
+    await untilCount(2)
+    assert.ok(fs.existsSync(path.join(multi, '备用', '2.jpg')))
+
+    await btn('保存到 NAS').click()
+    const transfer = page.waitForResponse((r) => r.url().endsWith('/catalog/publish'))
+    await btn('确认保存').click()
+    assert.ok((await transfer).ok())
+
+    await page.route(/\/api\/photos\?/, async (route) => {
+      const u = new URL(route.request().url())
+      if (!u.searchParams.get('offset')) u.searchParams.set('limit', '1')
+      await route.continue({ url: u.toString() })
+    })
+    await selectRoot('reader')
+    await btn('同步索引').click()
+    await page.locator('button.more').click()
+    await untilCount(2)
+    await page.locator('.photo-open').last().click()
+    await viewer.waitFor()
+    await btn('查看目录 西').evaluate((b) => b.click())
+    await viewer.waitFor({ state: 'hidden' })
+    await untilCount(1)
+    assert.equal(await page.locator('.photo-open img').getAttribute('alt'), '1.jpg')
+    assert.equal(await page.locator('.scope-actions,.source-add').count(), 0)
+
+    await page.locator('.sidebar nav button').filter({ hasText: '人物' }).click()
+    const wallResult = page.waitForResponse((r) => r.url().includes('/api/photos?') && r.url().includes('person_ids='))
+    await page.locator('.person-wall-open').filter({ hasText: '周老师' }).click()
+    assert.equal((await (await wallResult).json()).total, 1)
+    await page.locator('.photo-open img[alt="0.jpg"]').waitFor()
+    await untilCount(1)
+    await chooseDir('西')
+    await page.getByText('没有符合条件的照片', { exact: true }).waitFor()
+    await untilCount(0)
+    await chooseDir('东/教研')
+    await untilCount(1)
+    await page.getByLabel('搜索图库').fill('周老师')
+    await page.getByLabel('搜索图库').press('Enter')
+    await page.locator('.photo-open').click()
+    await viewer.waitFor()
+    assert.equal(await page.locator('.nas-face-pane').count(), 0)
+    await page.keyboard.press('Escape')
+    await page.locator('.sidebar nav button').filter({ hasText: '人物' }).click()
+    await page.locator('.person-wall-open').waitFor()
+    assert.equal(await page.locator('.person-wall-audit,.people-head button').count(), 0)
+    assert.deepEqual(errors, [])
+    console.log('NAS multiple sources, tag, refresh, fixed export selection, remove, read-only wall and directory filters OK')
+  } finally {
+    if (browser) await browser.close()
+    server.stdin.end()
+    const done = new Promise((resolve) => server.once('exit', resolve))
+    const timer = setTimeout(() => server.kill(), 5000)
+    if (server.exitCode === null) await done
+    clearTimeout(timer)
+  }
+}
+
+run().catch((e) => { console.error(e); process.exitCode = 1 })

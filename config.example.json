@@ -1,0 +1,12 @@
+{
+  "catalog_role": "publisher",
+  "photo_root": "",
+  "index_share": "",
+  "nas_source_folders": [],
+  "passerby_min_rel_size": 0.022,
+  "passerby_min_sharpness": 16.0,
+  "passerby_max_yaw": 68.0,
+  "face_auto_threshold": 0.6,
+  "face_suggest_threshold": 0.42,
+  "face_cluster_eps": 0.42
+}
