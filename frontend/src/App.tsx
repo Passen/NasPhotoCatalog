@@ -125,17 +125,21 @@ export default function App() {
     }
   }, [])
 
+  const [learningStatus, setLearningStatus] = useState<SystemInfo['library_stats']['learning_status']>()
+  const [personFilter, setPersonFilter] = useState('')
   const peopleSeq = React.useRef(0)
   const loadPeople = useCallback(async () => {
     const seq = ++peopleSeq.current
     const res = await api.listPeople()
     if (seq !== peopleSeq.current) return
+    setLearningStatus(res.learning_status)
     setPersons(res.persons)
     setPeopleStats(res.stats)
     const ids = new Set(res.persons.map((p) => p.id))
     setSelectedPersonIds((prev) => (prev.every((id) => ids.has(id)) ? prev : prev.filter((id) => ids.has(id))))
   }, [])
 
+  const onPeopleUpdated = useCallback(() => loadPeople(), [loadPeople])
   const [revision, refreshView] = React.useReducer((n: number) => n + 1, 0)
   const loadedLimit = React.useRef(120)
 
@@ -262,7 +266,7 @@ export default function App() {
 
   // Poll active background job
   useEffect(() => {
-    if (!activeJob || ['done', 'failed', 'cancelled'].includes(activeJob.status)) return
+    if (!activeJob || !jobBusy) return
     let pending = false
     let stopped = false
     const timer = window.setInterval(async () => {
@@ -279,7 +283,7 @@ export default function App() {
           && ((latest.result?.indexed ?? 0) > 0 || (latest.result?.analyzed ?? 0) > 0 || latest.result?.phase === 'analyzing')
         ) {
           const now = Date.now()
-          if (now - lastLiveRefresh.current >= 1800) {
+          if (now - lastLiveRefresh.current >= 10000) {
             lastLiveRefresh.current = now
             refreshView()
             void Promise.all([loadSystem(), latest.result?.phase === 'analyzing' && loadPeople()])
@@ -320,7 +324,7 @@ export default function App() {
       stopped = true
       window.clearInterval(timer)
     }
-  }, [activeJob, loadPeople, loadSystem, showToast, publisher])
+  }, [activeJob?.id, jobBusy, loadPeople, loadSystem, showToast, publisher])
 
   const handleRevealPhoto = useCallback(async (photoId: string, fileName?: string) => {
     try {
@@ -448,8 +452,10 @@ export default function App() {
                   ? <button onClick={() => { visual.exit(); setSelectedPersonIds([]) }}>清除</button>
                   : <span>可多选</span>}
               </h2>
+              {persons.length > 8 && <input className="person-search" type="search" placeholder="筛选人物" aria-label="筛选人物"
+                value={personFilter} onChange={e => setPersonFilter(e.target.value)} />}
               <div className="rail-list">
-                {persons.map((p) => (
+                {persons.filter(p => persons.length <= 8 || (p.name + ' ' + p.role_tag).toLowerCase().includes(personFilter.trim().toLowerCase())).map((p) => (
                   <button
                     key={p.id}
                     title={p.name + (p.role_tag ? ' · ' + p.role_tag : '')}
@@ -580,6 +586,8 @@ export default function App() {
 
         {view === 'people' && (
           <PeopleStudio
+            learningStatus={learningStatus}
+            onPeopleUpdated={onPeopleUpdated}
             reader={reader || jobBusy}
             persons={persons}
             stats={peopleStats}
@@ -614,10 +622,7 @@ export default function App() {
               visual.update(updated)
               setPhotos((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
             }}
-            onRefreshPeople={async () => {
-              refreshView()
-              await Promise.all([loadPeople(), loadSystem()])
-            }}
+            onRefreshPeople={onPeopleUpdated}
             onToast={showToast}
           />
         )}

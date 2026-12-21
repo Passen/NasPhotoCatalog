@@ -2,11 +2,14 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from copy import deepcopy
+from functools import wraps
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 
@@ -15,6 +18,10 @@ SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA foreign_keys=ON;
+PRAGMA busy_timeout=15000;
+PRAGMA temp_store=MEMORY;
+PRAGMA cache_size=-32768;
+PRAGMA journal_size_limit=67108864;
 
 CREATE TABLE IF NOT EXISTS photos (
     id TEXT PRIMARY KEY,
@@ -164,6 +171,22 @@ def blob_to_vec(blob: bytes | None, dim: int) -> np.ndarray | None:
     return np.frombuffer(blob, dtype=np.float32).copy()
 
 
+def _reading(method):
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self._read_conns_lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Database closed")
+            self._reading_count += 1
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            with self._read_conns_lock:
+                self._reading_count -= 1
+                self._read_conns_lock.notify_all()
+    return guarded
+
+
 class Database:
     def __init__(self, library_dir: Path) -> None:
         self.library_dir = Path(library_dir)
@@ -173,9 +196,18 @@ class Database:
         self.db_path = self.library_dir / "library.db"
         self._lock = threading.RLock()
         self.visual_lock = threading.Lock()
+        self._read_local = threading.local()
+        self._tx_local = threading.local()
+        self._read_conns_lock = threading.Condition()
+        self._reading_count = 0
+        self._read_conns: set[sqlite3.Connection] = set()
+        self._closed = False
+        self.write_seq = 0
         self.cluster_labels: dict[tuple, np.ndarray] = {}
         self.media_hashes: dict[Path, tuple[tuple[int, ...], list]] = {}
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._query_cache: dict[str, tuple[tuple[int, int], Any]] = {}
+        self._query_cache_lock = threading.Lock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=15.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
@@ -205,27 +237,151 @@ class Database:
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_archived_captured ON photos(archived, captured_at, file_name, id)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_archived_batch ON photos(archived, batch_name, captured_at)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_archived_scanned ON photos(archived, scanned)")
+        self._conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_faces_unassigned_cluster_cover
+               ON faces(cluster_id, salience_score DESC, id, photo_id)
+               WHERE is_background=0 AND assignment_source='unassigned' AND cluster_id IS NOT NULL"""
+        )
+
+    def _in_tx(self) -> bool:
+        return bool(getattr(self._tx_local, "depth", 0) > 0)
+
+    def _read_conn(self) -> sqlite3.Connection:
+        if self._in_tx():
+            return self._conn
+        conn: sqlite3.Connection | None = getattr(self._read_local, "conn", None)
+        if conn is not None:
+            return conn
+        uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, check_same_thread=False, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-16384")
+        with self._read_conns_lock:
+            if self._closed:
+                conn.close()
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            self._read_conns.add(conn)
+        self._read_local.conn = conn
+        return conn
+
+    def invalidate_read_cache(self) -> None:
+        self.write_seq += 1
+        with self._query_cache_lock:
+            self._query_cache.clear()
+
+    @_reading
+    def data_token(self, conn: sqlite3.Connection | None = None) -> tuple[int, int]:
+        c = conn or self._read_conn()
+        row = c.execute("PRAGMA data_version").fetchone()
+        dv = int(row[0]) if row else 0
+        return (self.write_seq, dv)
+
+    @_reading
+    def cached_query(self, key: str, fn: Any, *, immutable: bool = False) -> Any:
+        """Skip copying only for deeply immutable results such as tuples of integer pairs."""
+        if self._in_tx():
+            return fn(self._conn)
+        conn = self._read_conn()
+        token = self.data_token(conn)
+        with self._query_cache_lock:
+            hit = self._query_cache.get(key)
+            if hit is not None and hit[0] == token:
+                return hit[1] if immutable else deepcopy(hit[1])
+        value = fn(conn)
+        with self._query_cache_lock:
+            # Verify no write raced during computation
+            if self.data_token(conn) == token:
+                self._query_cache[key] = (token, value if immutable else deepcopy(value))
+        return value
+
+    def has_archived_photos(self, conn: sqlite3.Connection | None = None) -> bool:
+        if conn is not None:
+            return conn.execute("SELECT 1 FROM photos WHERE archived=1 LIMIT 1").fetchone() is not None
+        return bool(
+            self.cached_query(
+                "has_archived",
+                lambda c: c.execute("SELECT 1 FROM photos WHERE archived=1 LIMIT 1").fetchone() is not None,
+            )
+        )
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Serialize writes in a single atomic transaction; nested calls share the outer transaction."""
+        with self._lock:
+            depth = getattr(self._tx_local, "depth", 0)
+            self._tx_local.depth = depth + 1
+            started = depth == 0 and not self._conn.in_transaction
+            try:
+                if started:
+                    self._conn.execute("BEGIN IMMEDIATE")
+                yield self._conn
+                if started:
+                    self._conn.commit()
+                    self.invalidate_read_cache()
+            except BaseException:
+                if started and self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
+            finally:
+                self._tx_local.depth = depth
+
+    def checkpoint_passive(self) -> tuple[int, int, int] | None:
+        """Non-blocking WAL checkpoint; returns (busy, log_frames, checkpointed_frames)."""
+        try:
+            with self._lock:
+                if self._closed or self._conn.in_transaction:
+                    return None
+                row = self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+                return (int(row[0]), int(row[1]), int(row[2])) if row else None
+        except sqlite3.Error:
+            return None
 
     def close(self) -> None:
         with self._lock:
+            with self._read_conns_lock:
+                self._closed = True
+                self._read_conns_lock.wait_for(lambda: not self._reading_count)
+                conns = list(self._read_conns)
+                self._read_conns.clear()
+            for rc in conns:
+                try:
+                    rc.close()
+                except sqlite3.Error:
+                    pass
+            try:
+                self._read_local.conn = None
+            except Exception:
+                pass
             self._conn.close()
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Cursor:
-        with self._lock:
-            cur = self._conn.execute(sql, params)
-            self._conn.commit()
-            return cur
+        with self.transaction() as conn:
+            return conn.execute(sql, params)
 
+    @_reading
     def fetchall(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
-        with self._lock:
-            cur = self._conn.execute(sql, params)
-            return [dict(r) for r in cur.fetchall()]
+        if self._in_tx():
+            with self._lock:
+                cur = self._conn.execute(sql, params)
+                return [dict(r) for r in cur.fetchall()]
+        conn = self._read_conn()
+        cur = conn.execute(sql, params)
+        return [dict(r) for r in cur.fetchall()]
 
+    @_reading
     def fetchone(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
-        with self._lock:
-            cur = self._conn.execute(sql, params)
-            row = cur.fetchone()
-            return dict(row) if row is not None else None
+        if self._in_tx():
+            with self._lock:
+                cur = self._conn.execute(sql, params)
+                row = cur.fetchone()
+                return dict(row) if row is not None else None
+        conn = self._read_conn()
+        cur = conn.execute(sql, params)
+        row = cur.fetchone()
+        return dict(row) if row is not None else None
 
     def photo_exists(self, photo_id: str) -> bool:
         return self.fetchone("SELECT 1 FROM photos WHERE id=?", (photo_id,)) is not None
@@ -247,7 +403,7 @@ class Database:
         placeholders = ",".join("?" for _ in cols)
         updates = ",".join(f"{c}=excluded.{c}" for c in cols if c != "id")
         sql = f"INSERT INTO photos ({','.join(cols)}) VALUES ({placeholders}) ON CONFLICT(id) DO UPDATE SET {updates}"
-        with self._lock, self._conn as conn:
+        with self.transaction() as conn:
             conn.execute(sql, tuple(vals))
             if replace_index_path:
                 self._retire_replaced_path(record["id"], record)
@@ -268,7 +424,7 @@ class Database:
             return
         sets = ",".join(f"{k}=?" for k in fields)
         vals = list(fields.values()) + [photo_id]
-        with self._lock, self._conn as conn:
+        with self.transaction() as conn:
             conn.execute(f"UPDATE photos SET {sets} WHERE id=?", tuple(vals))
             if replace_index_path:
                 self._retire_replaced_path(photo_id, fields)
@@ -277,7 +433,7 @@ class Database:
         self.execute("DELETE FROM photos WHERE id=?", (photo_id,))
 
     def insert_faces(self, photo_id: str, faces: list[dict[str, Any]], *, scanned: bool = False) -> None:
-        with self._lock, self._conn:
+        with self.transaction():
             self._conn.execute("DELETE FROM faces WHERE photo_id=?", (photo_id,))
             for f in faces:
                 blob, dim = vec_to_blob(f.get("embedding"))
@@ -308,39 +464,61 @@ class Database:
             if scanned:
                 self._conn.execute("UPDATE photos SET scanned=1 WHERE id=?", (photo_id,))
 
-    def get_or_create_person(self, name: str, role_tag: str = "") -> dict[str, Any]:
+    def get_or_create_person_in(self, conn: sqlite3.Connection, name: str, role_tag: str = "") -> dict[str, Any]:
         clean = name.strip()
         if not clean:
             raise ValueError("人物姓名不能为空")
-        with self._lock:
-            existing = self.fetchone("SELECT * FROM persons WHERE name=?", (clean,))
-            if existing:
-                if role_tag and not existing.get("role_tag"):
-                    self.execute("UPDATE persons SET role_tag=? WHERE id=?", (role_tag, existing["id"]))
-                    existing["role_tag"] = role_tag
-                return existing
-            pid = uuid.uuid4().hex[:16]
-            self.execute(
-                "INSERT INTO persons (id, name, role_tag, created_at) VALUES (?,?,?,?)",
-                (pid, clean, role_tag.strip(), now_iso()),
-            )
-            return self.fetchone("SELECT * FROM persons WHERE id=?", (pid,))  # type: ignore
+        row = conn.execute("SELECT * FROM persons WHERE name=?", (clean,)).fetchone()
+        if row is not None:
+            existing = dict(row)
+            if role_tag and not existing.get("role_tag"):
+                conn.execute("UPDATE persons SET role_tag=? WHERE id=?", (role_tag.strip(), existing["id"]))
+                existing["role_tag"] = role_tag.strip()
+            return existing
+        pid = uuid.uuid4().hex[:16]
+        conn.execute(
+            "INSERT INTO persons (id, name, role_tag, created_at) VALUES (?,?,?,?)",
+            (pid, clean, role_tag.strip(), now_iso()),
+        )
+        return dict(conn.execute("SELECT * FROM persons WHERE id=?", (pid,)).fetchone())  # type: ignore[arg-type]
+
+    def get_or_create_person(self, name: str, role_tag: str = "") -> dict[str, Any]:
+        with self.transaction() as conn:
+            return self.get_or_create_person_in(conn, name, role_tag)
+
+    def add_feedback_in(self, conn: sqlite3.Connection, face_id: str, person_id: str, feedback_type: str) -> None:
+        opposite = "rejected" if feedback_type == "confirmed" else "confirmed"
+        conn.execute(
+            "DELETE FROM face_feedback WHERE face_id=? AND person_id=? AND feedback_type=?",
+            (face_id, person_id, opposite),
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO face_feedback (id, face_id, person_id, feedback_type, created_at)
+            VALUES (?,?,?,?,?)
+            """,
+            (uuid.uuid4().hex[:16], face_id, person_id, feedback_type, now_iso()),
+        )
 
     def add_feedback(self, face_id: str, person_id: str, feedback_type: str) -> None:
-        with self._lock:
-            opposite = "rejected" if feedback_type == "confirmed" else "confirmed"
-            self._conn.execute(
-                "DELETE FROM face_feedback WHERE face_id=? AND person_id=? AND feedback_type=?",
-                (face_id, person_id, opposite),
-            )
-            self._conn.execute(
-                """
-                INSERT OR REPLACE INTO face_feedback (id, face_id, person_id, feedback_type, created_at)
-                VALUES (?,?,?,?,?)
-                """,
-                (uuid.uuid4().hex[:16], face_id, person_id, feedback_type, now_iso()),
-            )
-            self._conn.commit()
+        with self.transaction() as conn:
+            self.add_feedback_in(conn, face_id, person_id, feedback_type)
+
+    def refresh_person_cover_in(self, conn: sqlite3.Connection, person_id: str) -> str | None:
+        """Immediately pick the best visible cover face for one person inside an open transaction."""
+        row = conn.execute(
+            """
+            SELECT f.id FROM faces f
+            JOIN photos p ON p.id=f.photo_id AND p.archived=0
+            WHERE f.person_id=? AND f.is_background=0 AND f.crop_rel_path!=''
+            ORDER BY CASE WHEN f.assignment_source='manual' THEN 0 ELSE 1 END, f.salience_score DESC
+            LIMIT 1
+            """,
+            (person_id,),
+        ).fetchone()
+        cover_id = row[0] if row else None
+        conn.execute("UPDATE persons SET cover_face_id=? WHERE id=? AND cover_face_id IS NOT ?", (cover_id, person_id, cover_id))
+        return cover_id
 
     def list_batches(self) -> list[dict[str, Any]]:
         return self.fetchall(

@@ -110,30 +110,37 @@ def folder_filter(value: str, conds: list, params: list) -> None:
 
 
 def directory_counts(db, settings, *, nested: bool = False) -> list[dict]:
-    chosen = settings.nas_source_folders if settings.catalog_role == "publisher" else []
-    labels = {s.casefold(): s for s in chosen}
-    counts = dict.fromkeys(labels, 0)
-    paths = db.fetchall("SELECT coalesce(nullif(jpg_rel_path,''),raw_rel_path) AS rel FROM visible_photos")
-    roots = set(labels)
-    for row in paths:
-        parts = row["rel"].replace("\\", "/").split("/")[:-1]
-        inside = not chosen
-        for i in range(1, len(parts) + 1):
-            name = "/".join(parts[:i])
-            key = name.casefold()
-            inside = inside or key in roots
-            if inside:
-                labels.setdefault(key, name)
-                counts[key] = counts.get(key, 0) + 1
-                if chosen and not nested:
-                    break
-    return [{"path": labels[k], "count": counts[k]} for k in (counts if chosen and not nested else sorted(counts))]
+    chosen = tuple(settings.nas_source_folders) if settings.catalog_role == "publisher" else ()
+    cache_key = repr(("directory_counts", settings.catalog_role, chosen, nested))
+
+    def scan(conn) -> tuple[tuple[str, int], ...]:
+        labels = {s.casefold(): s for s in chosen}
+        counts = dict.fromkeys(labels, 0)
+        paths = conn.execute("SELECT coalesce(nullif(jpg_rel_path,''),raw_rel_path) AS rel FROM visible_photos")
+        roots = set(labels)
+        for (rel,) in paths:
+            parts = (rel or "").replace("\\", "/").split("/")[:-1]
+            inside = not chosen
+            for i in range(1, len(parts) + 1):
+                name = "/".join(parts[:i])
+                key = name.casefold()
+                inside = inside or key in roots
+                if inside:
+                    labels.setdefault(key, name)
+                    counts[key] = counts.get(key, 0) + 1
+                    if chosen and not nested:
+                        break
+        keys = counts if chosen and not nested else sorted(counts)
+        return tuple((labels[k], counts[k]) for k in keys)
+
+    cached = db.cached_query(cache_key, scan, immutable=True)
+    return [{"path": p, "count": c} for p, c in cached]
 
 
 def archive_missing(db, paths: list[Path], root: Path, seen: set[str], cancel) -> int:
     """Called once after a successful recursive inventory, including an empty one."""
     prefixes = tuple(p.relative_to(root).as_posix().casefold() + "/" for p in paths if p != root)
-    with db._lock, db._conn as conn:
+    with db.transaction() as conn:
         stale = [
             (pid,)
             for pid, rel in conn.execute(
@@ -162,7 +169,7 @@ def change_scope(
     discard: set[Path] = set()
     removed_count = 0
     try:
-        with db._lock, db._conn as conn:
+        with db.transaction() as conn:
             save_scope(conn, None if root_mode else updated, excluded)
             if removed or (updated and not settings.nas_source_folders):
                 targets = []

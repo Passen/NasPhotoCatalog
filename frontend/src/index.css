@@ -501,3 +501,21 @@ button svg { pointer-events: none; }
   .studio-toolbar .control { font-size: 13px; padding: 0 7px; }
   .studio-toolbar .visual-entry svg { display: none; }
 }
+
+.person-search, .person-edit input {
+  min-width: 0;
+  padding: 7px 11px;
+  font-size: 13px;
+  border: 1px solid #dce1e8;
+  background: #f7f8fa;
+  border-radius: 10px;
+}
+.person-search { width: min(100%, 320px); margin-bottom: 12px; }
+.person-edit, .people-notice { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.people-notice { justify-content: center; padding: 48px 16px; color: #64748b; }
+.people-view button[aria-busy=true] { opacity: .7; cursor: progress; }
+.people-view button[aria-busy=true]::before {
+  content: ''; display: inline-block; width: 12px; height: 12px;
+  border: 2px solid currentColor; border-right-color: transparent;
+  border-radius: 50%; animation: spin .8s linear infinite; margin-right: 4px;
+}

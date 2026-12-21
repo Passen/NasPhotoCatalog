@@ -101,6 +101,15 @@ export interface JobState {
   error: string | null
 }
 
+export interface LearningStatus {
+  running: boolean
+  queued: boolean
+  revision: number
+  last_finished_at: string
+  last_result: Record<string, unknown>
+  error: string | null
+}
+
 export interface SystemInfo {
   reader_only: boolean
   settings: {
@@ -125,6 +134,7 @@ export interface SystemInfo {
     embedding_dim: number
   }
   library_stats: {
+    learning_status?: LearningStatus
     library_dir: string
     photo_count: number
     person_count: number

@@ -4,6 +4,7 @@ import threading
 from pathlib import Path
 
 from .config import config_manager
+from .services.face_learning import face_learner_scheduler
 from .database import Database
 from .services.face_engine import FaceEngine
 from .services.library import preview_cache
@@ -25,6 +26,8 @@ class RuntimeContext:
             target = self.library_dir
             if self._db is None or self._db.library_dir != target:
                 if self._db is not None:
+                    face_learner_scheduler.cancel_for(self._db.library_dir)
+                    face_learner_scheduler.wait_idle(2.0)
                     self._db.close()
                 preview_cache.clear()
                 self._db = Database(target)
@@ -41,6 +44,8 @@ class RuntimeContext:
         with self._lock:
             config_manager.update({"library_dir": new_dir})
             if self._db is not None:
+                face_learner_scheduler.cancel_for(self._db.library_dir)
+                face_learner_scheduler.wait_idle(2.0)
                 self._db.close()
                 self._db = None
             preview_cache.clear()

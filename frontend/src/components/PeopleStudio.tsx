@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import {
   Check,
   FolderOpen,
@@ -11,12 +11,14 @@ import {
   X,
 } from 'lucide-react'
 import { api } from '../api'
-import type { ClusterOut, FaceBox, PendingItem, PeopleStats, PersonOut } from '../types'
+import type { ClusterOut, FaceBox, LearningStatus, PendingItem, PeopleStats, PersonOut } from '../types'
 
 interface PeopleStudioProps {
   reader?: boolean
   persons: PersonOut[]
   stats: PeopleStats
+  learningStatus?: LearningStatus
+  onPeopleUpdated: () => Promise<void>
   onRefresh: () => void
   onViewPersonPhotos: (personId: string) => void
   onRevealPhoto?: (photoId: string, fileName?: string) => void
@@ -27,6 +29,8 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
   reader = false,
   persons,
   stats,
+  learningStatus,
+  onPeopleUpdated,
   onRefresh,
   onViewPersonPhotos,
   onRevealPhoto,
@@ -39,7 +43,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
   const [pending, setPending] = useState<PendingItem[]>([])
   const [personId, setPersonId] = useState('')
   const selectedPerson = persons.find(p => p.id === personId)
-  const generation = React.useRef(0)
+
   const [pages, setPages] = useState({wall:0, clusters:0, pending:0, known:0})
   const pageSize = subTab === 'clusters' ? 20 : 80
   const total = subTab === 'clusters' ? stats.cluster_count : subTab === 'pending' ? stats.pending_faces
@@ -56,44 +60,101 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
   const [excludedByCluster, setExcludedByCluster] = useState<Record<number, Set<string>>>({})
   const [mergeTargetId, setMergeTargetId] = useState('')
 
-  const loadData = useCallback(async () => {
-    if (reader) return
-    const version = ++generation.current
-    if (subTab === 'clusters') {
-      const cl = await api.listClusters(1, pageSize, offset)
-      if (version !== generation.current) return
-      // Group numbers are regenerated after training. Don't transfer a draft
-      // name or exclusions onto a different group with the same number.
-      setClusterNames({})
-      setClusterRoles({})
-      setExcludedByCluster({})
-      setClusters(cl)
-    } else if (subTab === 'pending') {
-      const items = await api.listPending(pageSize, offset)
-      if (version === generation.current) setPending(items)
-    } else if (subTab === 'known' && selectedPerson) {
-      const faces = await api.getPersonFaces(selectedPerson.id, pageSize, offset)
-      if (version === generation.current) setPersonFaces(faces)
-    }
-  }, [reader, selectedPerson, subTab, pageSize, offset])
+  const [reloadTick, reload] = React.useReducer(n => n + 1, 0)
+  const viewKey = [subTab, personId, offset].join(':')
+  const requestKey = [viewKey, reloadTick].join(':')
+  const [loadedView, setLoadedView] = useState('')
+  const [error, setError] = useState('')
+  const loadingTab = loadedView !== viewKey
+  const controller = React.useRef<AbortController>()
+  const [search, setSearch] = useState('')
+  const matches = persons.filter(p => (p.name + ' ' + p.role_tag).toLowerCase().includes(search.trim().toLowerCase()))
+  const searchBox = <input className="person-search" type="search" aria-label="搜索人物" placeholder="搜索姓名或角色"
+    value={search} onChange={e => setSearch(e.target.value)} />
+  const learning = !reader && !!(learningStatus?.running || learningStatus?.queued)
+  const wasLearning = React.useRef(false)
+  useEffect(() => {
+    if (wasLearning.current && !learning) reload()
+    wasLearning.current = learning
+    if (!learning) return
+    let pending = false
+    const timer = window.setInterval(async () => {
+      if (pending) return
+      pending = true
+      try { await onPeopleUpdated() } catch (e: any) { onToast(e.message) }
+      finally { pending = false }
+    }, 2000)
+    return () => window.clearInterval(timer)
+  }, [learning, onPeopleUpdated, onToast])
 
   useEffect(() => {
-    loadData().catch(e => onToast(e.message))
-    return () => { generation.current++ }
-  }, [loadData, persons, onToast])
+    if (reader || subTab === 'wall') {
+      setLoadedView('')
+      return
+    }
+    const current = new AbortController()
+    controller.current = current
+    const { signal } = current
+    async function loadData() {
+      setError('')
+      try {
+        if (subTab === 'clusters') {
+          const rows = await api.listClusters(1, pageSize, offset, 16, signal)
+          if (!signal.aborted) setClusters(rows)
+        } else if (subTab === 'pending') {
+          const rows = await api.listPending(pageSize, offset, signal)
+          if (!signal.aborted) setPending(rows)
+        } else if (personId) {
+          const rows = await api.getPersonFaces(personId, pageSize, offset, signal)
+          if (!signal.aborted) setPersonFaces(rows)
+        }
+      } catch (e: any) {
+        if (!signal.aborted) setError(e.message || '加载失败')
+      } finally {
+        if (!signal.aborted) setLoadedView(viewKey)
+      }
+    }
+    void loadData()
+    return () => current.abort()
+  }, [reader, subTab, personId, offset, pageSize, viewKey, requestKey])
 
+  const notice = loadingTab ? <div className="people-notice" role="status"><RefreshCw size={15} className="animate-spin" />加载中…</div>
+    : error ? <div className="people-notice" role="alert">{error}<button className="control" onClick={reload}>重试</button></div> : null
+  const locks = React.useRef(new Set<string>())
+  const [busyFaceIds, setBusy] = useState(new Set<string>())
+  const submittingClusters = busyFaceIds
+  const busyPerson = busyFaceIds.has('person')
+  const run = async (key: string, action: () => Promise<void>) => {
+    if (locks.current.has(key)) return
+    locks.current.add(key)
+    setBusy(new Set(locks.current))
+    try { await action() } catch (e: any) {
+      if (e.name !== 'AbortError') onToast(e.message)
+    }
+    finally {
+      locks.current.delete(key)
+      setBusy(new Set(locks.current))
+    }
+  }
   const handleRetrain = async () => {
     setRetraining(true)
     try {
-      const res = await api.retrainFaces()
-      await onRefresh()
-      onToast(
-        `已自动归类 ${res.auto_assigned} 张，待确认 ${res.suggested} 张，待命名 ${res.unassigned_clusters} 组`
-      )
-    } finally {
-      setRetraining(false)
-    }
+      await api.retrainFaces({ background: true })
+      await onPeopleUpdated()
+    } catch (e: any) { onToast(e.message) }
+    finally { setRetraining(false) }
   }
+
+  const expand = (cl: ClusterOut) => run('cluster:' + cl.cluster_id, async () => {
+    const signal = controller.current?.signal
+    const [full] = await api.listClusters(1, 1, 0, 48, signal, cl.cluster_id)
+    if (signal?.aborted) return
+    if (!full || full.cluster_id !== cl.cluster_id || !cl.sample_faces.every((f,i) => full.sample_faces[i]?.id === f.id)) {
+      reload()
+      return onToast('聚类已变化，请重新核对')
+    }
+    setClusters(rows => rows.map(row => row === cl ? full : row))
+  })
 
   const toggleExcludeInCluster = (clusterId: number, faceId: string) => {
     setExcludedByCluster((prev) => {
@@ -108,35 +169,50 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     const name = (clusterNames[clusterId] || '').trim()
     if (!name) return onToast('请先输入人物姓名')
     const role = (clusterRoles[clusterId] || '').trim()
-    const excluded = Array.from(excludedByCluster[clusterId] || [])
-    const visible = clusters.find(c => c.cluster_id === clusterId)?.sample_faces.map(f => f.id) || []
-    let res: any
-    try {
-      res = await api.nameCluster(clusterId, name, role, excluded, visible)
-    } catch (err: any) {
-      onToast(err.message)
-      await loadData()
-      return
+    const group = clusters.find(c => c.cluster_id === clusterId)
+    if (!group) return
+    const signal = controller.current?.signal
+    const visible = group.sample_faces.map(f => f.id)
+    const excluded = visible.filter(id => excludedByCluster[clusterId]?.has(id))
+    const res = await api.nameCluster(clusterId, name, role, excluded, visible, true)
+    if (group.face_count <= visible.length) {
+      setClusters(rows => rows.filter(c => c.cluster_id !== clusterId))
+    } else if (!signal?.aborted) {
+      // Keep neighbouring drafts and expanded groups intact while fetching the remainder.
+      try {
+        const [rest] = await api.listClusters(1, 1, 0, 16, signal, clusterId)
+        if (!signal?.aborted) setClusters(rows => rows.flatMap(c =>
+          c.cluster_id === clusterId ? (rest ? [rest] : []) : [c]))
+      } catch {
+        if (!signal?.aborted) reload()
+      }
     }
-    setClusterNames({})
-    setClusterRoles({})
-    setExcludedByCluster({})
-    await onRefresh()
+    const clear = <T,>(prev: Record<number, T>) => {
+      const next = { ...prev }
+      delete next[clusterId]
+      return next
+    }
+    setClusterNames(clear)
+    setClusterRoles(clear)
+    setExcludedByCluster(clear)
+    await onPeopleUpdated()
     onToast(
       `已归类到「${name}」的照片有 ${res.assigned} 张，已排除 ${res.excluded_as_hard_negatives || 0} 张`
     )
   }
 
   const confirmPending = async (item: PendingItem) => {
-    await api.assignFace(item.face.id, { person_id: item.suggested_person.id, retrain: true })
-    await onRefresh()
+    await api.assignFace(item.face.id, { person_id: item.suggested_person.id, async_retrain: true })
+    setPending(rows => rows.filter(r => r.face.id !== item.face.id))
+    await onPeopleUpdated()
     onToast(`已确认「${item.suggested_person.name}」，正样本已入库`)
   }
 
   const rejectPending = async (item: PendingItem) => {
-    await api.rejectFace(item.face.id, item.suggested_person.id)
-    await onRefresh()
-    onToast(`已剔除「${item.suggested_person.name}」的误判建议，分类已更新`)
+    await api.rejectFace(item.face.id, item.suggested_person.id, true)
+    setPending(rows => rows.filter(r => r.face.id !== item.face.id))
+    await onPeopleUpdated()
+    onToast(`已剔除「${item.suggested_person.name}」的误判建议`)
   }
 
   const openPerson = (p: PersonOut) => {
@@ -150,9 +226,10 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
 
   const rejectFromKnown = async (face: FaceBox) => {
     if (!selectedPerson) return
-    await api.rejectFace(face.id, selectedPerson.id)
-    await onRefresh()
-    onToast(`已从「${selectedPerson.name}」中剔除误判照片，分类已更新`)
+    await api.rejectFace(face.id, selectedPerson.id, true)
+    setPersonFaces(rows => rows.filter(r => r.id !== face.id))
+    await onPeopleUpdated()
+    onToast(`已从「${selectedPerson.name}」中剔除误判照片`)
   }
 
   return (
@@ -164,6 +241,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
             <div className="page-meta">
               <span>{persons.length} 位人物</span>
               {!reader && <>
+                {learning && <span role="status">后台自动归类中…</span>}
                 <span>{stats.fg_faces} 张人脸</span>
                 <span>自动归类 {stats.auto_faces}</span>
                 <span>忽略背景 {stats.bg_faces}</span>
@@ -171,7 +249,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
             </div>
           </div>
           {!reader && (
-            <button disabled={retraining} className="control subtle" onClick={handleRetrain}>
+            <button disabled={retraining || learning} className="control subtle" onClick={handleRetrain}>
               <RefreshCw size={15} className={retraining ? 'animate-spin' : ''} />
               {retraining ? '正在重新归类…' : '重新训练并归类'}
             </button>
@@ -194,6 +272,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
 
       {(reader || subTab === 'wall') && (
         <div className="people-scroll pt-5">
+          {(persons.length > 0 || search) && searchBox}
           {persons.length === 0 ? (
             <div className="text-center py-20 text-gray-500 text-sm space-y-3">
               <div>{reader ? '同步索引后，这里会展示已分类的人物头像墙。' : '尚未命名任何人物，请切换到「待命名」快速打标签。'}</div>
@@ -205,7 +284,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
             </div>
           ) : (
             <div className="people-wall">
-              {persons.map((p) => (
+              {matches.map((p) => (
                 <div key={p.id} className="person-wall-card">
                   <button
                     type="button"
@@ -250,16 +329,19 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
       {!reader && subTab === 'clusters' && (
         <div className="people-scroll">
           {!!clusters.length && <p className="face-hint">点选分错的人脸将其排除，再输入姓名。选择已有姓名可以归到同一人。</p>}
-          {clusters.length === 0 ? (
+          {notice || (clusters.length === 0 ? (
             <div className="text-center py-20 text-gray-500 text-sm">
               暂无待命名的人脸
             </div>
           ) : (
             <div className="cluster-grid">
               {clusters.map((cl) => {
-                const exSet = excludedByCluster[cl.cluster_id] || new Set<string>()
+                const exSet = new Set(cl.sample_faces.filter(f => excludedByCluster[cl.cluster_id]?.has(f.id)).map(f => f.id))
+                const key = 'cluster:' + cl.cluster_id
+                const busy = submittingClusters.has(key)
+                const submit = () => run(key, () => submitClusterName(cl.cluster_id))
                 return (
-                  <div key={cl.cluster_id} className="cluster">
+                  <fieldset disabled={busy} key={cl.cluster_id} className="cluster">
                     <div className="cluster-head">
                       <div className="flex items-center gap-2">
                         <span className="font-semibold text-base">第 {cl.cluster_id} 组</span>
@@ -268,7 +350,12 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                         </span>
                       </div>
 
-                      <div className="cluster-form">
+                      <div className="cluster-form" onKeyDown={e => {
+                        if (e.target instanceof HTMLInputElement && e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                          e.preventDefault()
+                          void submit()
+                        }
+                      }}>
                         <input
                           list="known-persons-list"
                           value={clusterNames[cl.cluster_id] || ''}
@@ -283,10 +370,10 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                           className="bg-white border border-gray-200 rounded-lg px-2 py-1 text-xs text-gray-900 w-24"
                         />
                         <button
-                          onClick={() => submitClusterName(cl.cluster_id)}
+                          aria-busy={busy} onClick={submit}
                           className="px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs whitespace-nowrap"
                         >
-                          确认 {cl.sample_faces.length - exSet.size} 张
+                          {busy ? '保存中…' : `确认 ${cl.sample_faces.length - exSet.size} 张`}
                         </button>
                       </div>
                     </div>
@@ -305,11 +392,13 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                         )
                       })}
                     </div>
-                  </div>
+                    {cl.face_count > cl.sample_faces.length && cl.sample_faces.length < 48 &&
+                      <button className="control subtle mt-2" onClick={() => expand(cl)}>展开更多 (最多 48 张)</button>}
+                  </fieldset>
                 )
               })}
             </div>
-          )}
+          ))}
           <datalist id="known-persons-list">
             {persons.map((p) => <option key={p.id} value={p.name} />)}
           </datalist>
@@ -319,7 +408,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
       {/* Tab 2: Medium-Confidence Pending Triage Queue */}
       {!reader && subTab === 'pending' && (
         <div className="people-scroll pt-5">
-          {pending.length === 0 ? (
+          {notice || (pending.length === 0 ? (
             <div className="text-center py-20 text-gray-500 text-sm">
               没有待确认的人脸。
             </div>
@@ -364,13 +453,13 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
 
                   <div className="grid grid-cols-2 gap-2 pt-1">
                     <button
-                      onClick={() => confirmPending(item)}
+                      disabled={busyFaceIds.has(item.face.id)} aria-busy={busyFaceIds.has(item.face.id)} onClick={() => run(item.face.id, () => confirmPending(item))}
                       className="py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center justify-center gap-1"
                     >
                       <Check size={14} /> 是此人
                     </button>
                     <button
-                      onClick={() => rejectPending(item)}
+                      disabled={busyFaceIds.has(item.face.id)} aria-busy={busyFaceIds.has(item.face.id)} onClick={() => run(item.face.id, () => rejectPending(item))}
                       className="py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 font-medium text-xs flex items-center justify-center gap-1"
                     >
                       <UserX size={14} /> 不是此人
@@ -379,7 +468,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                 </div>
               ))}
             </div>
-          )}
+          ))}
         </div>
       )}
 
@@ -388,10 +477,11 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
         <div className="flex-1 flex min-h-0 overflow-hidden">
           {/* Person List */}
           <div className="known-list">
+            {searchBox}
             {persons.length === 0 ? (
               <div className="text-xs text-gray-500 p-4 text-center">暂无已知人物，请先在「待命名」中添加姓名。</div>
             ) : (
-              persons.map((p) => (
+              matches.map((p) => (
                 <button
                   key={p.id}
                   onClick={() => openPerson(p)}
@@ -466,13 +556,14 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                         </select>
                         {mergeTargetId && (
                           <button
-                            onClick={async () => {
-                              await api.mergePersons(mergeTargetId, selectedPerson.id)
+                            disabled={busyPerson} aria-busy={busyPerson}
+                            onClick={() => run('person', async () => {
+                              await api.mergePersons(mergeTargetId, selectedPerson.id, true)
                               setPersonId('')
                               setMergeTargetId('')
                               await onRefresh()
-                              onToast('人物已合并，分类已更新')
-                            }}
+                              onToast('人物已合并')
+                            })}
                             className="px-2.5 py-1.5 rounded-lg bg-blue-50 text-blue-700 text-xs flex items-center gap-1"
                           >
                             <GitMerge size={12} /> 确认合并
@@ -481,12 +572,13 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                       </div>
                     )}
                     <button
-                      onClick={async () => {
+                      disabled={busyPerson} aria-busy={busyPerson}
+                      onClick={() => run('person', async () => {
                         if (!confirm(`确定删除人物「${selectedPerson.name}」？其名下人脸将回到未分类聚类池。`)) return
-                        await api.deletePerson(selectedPerson.id)
+                        await api.deletePerson(selectedPerson.id, true)
                         setPersonId('')
                         await onRefresh()
-                      }}
+                      })}
                       className="p-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700"
                       title="删除此人物"
                     >
@@ -499,7 +591,20 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                   优先显示把握较低的匹配结果。发现误认时，点击「剔除」。
                 </div>
 
-                <div className="known-grid">
+                <form key={personId} className="person-edit" onSubmit={e => {
+                  e.preventDefault()
+                  const data = new FormData(e.currentTarget)
+                  void run('person', async () => {
+                    await api.updatePerson(personId, { name: String(data.get('name')).trim(), role_tag: String(data.get('role')).trim() })
+                    await onPeopleUpdated()
+                    onToast('人物信息已保存')
+                  })
+                }}>
+                  <input required name="name" aria-label="姓名" defaultValue={selectedPerson.name} />
+                  <input name="role" aria-label="角色" placeholder="角色" defaultValue={selectedPerson.role_tag} />
+                  <button className="control" disabled={busyPerson} aria-busy={busyPerson}>保存修改</button>
+                </form>
+                {notice || <div className="known-grid">
                   {personFaces.map((f) => (
                     <div key={f.id} className="group bg-white border border-gray-200 rounded-xl overflow-hidden">
                       <div className="relative aspect-square bg-gray-100">
@@ -525,7 +630,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                             </button>
                           )}
                           <button
-                            onClick={() => rejectFromKnown(f)}
+                            disabled={busyFaceIds.has(f.id)} aria-busy={busyFaceIds.has(f.id)} onClick={() => run(f.id, () => rejectFromKnown(f))}
                             className="flex-1 py-1 rounded bg-red-600 hover:bg-red-700 text-white text-xs font-medium flex items-center justify-center gap-1"
                           >
                             <UserX size={12} /> 剔除误判
@@ -537,7 +642,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                       </div>
                     </div>
                   ))}
-                </div>
+                </div>}
               </div>
             )}
           </div>

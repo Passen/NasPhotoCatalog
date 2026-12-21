@@ -4,7 +4,7 @@ import type {
   FaceBox,
   JobState,
   PendingItem,
-  PeopleStats,
+  PeopleStats, LearningStatus,
   PersonOut,
   PhotoSummary,
   SystemInfo,
@@ -103,44 +103,45 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  listPeople: () => request<{ persons: PersonOut[]; stats: PeopleStats }>('/api/people'),
+  listPeople: () => request<{ persons: PersonOut[]; stats: PeopleStats; learning_status?: LearningStatus }>('/api/people'),
   updatePerson: (id: string, body: { name?: string; role_tag?: string; threshold_override?: number | null }) =>
     request<PersonOut>(`/api/people/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
-  deletePerson: (id: string) => request(`/api/people/${id}`, { method: 'DELETE' }),
-  mergePersons: (targetId: string, sourceId: string) =>
+  deletePerson: (id: string, async_retrain = false) => request(`/api/people/${id}?async_retrain=${async_retrain}`, { method: 'DELETE' }),
+  mergePersons: (targetId: string, sourceId: string, async_retrain = false) =>
     request(`/api/people/${targetId}/merge`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source_person_id: sourceId }),
+      body: JSON.stringify({ source_person_id: sourceId, async_retrain }),
     }),
-  getPersonFaces: (id: string, limit = 0, offset = 0) =>
-    request<FaceBox[]>(`/api/people/${id}/faces?limit=${limit}&offset=${offset}`),
-  listPending: (limit = 80, offset = 0) => request<PendingItem[]>(`/api/people/pending?limit=${limit}&offset=${offset}`),
-  listClusters: (minSize = 1, limit = 0, offset = 0) =>
-    request<ClusterOut[]>(`/api/people/clusters?min_size=${minSize}&limit=${limit}&offset=${offset}`),
-  assignFace: (faceId: string, body: { person_id?: string; person_name?: string; role_tag?: string; retrain?: boolean }) =>
+  getPersonFaces: (id: string, limit = 0, offset = 0, signal?: AbortSignal) =>
+    request<FaceBox[]>(`/api/people/${id}/faces?limit=${limit}&offset=${offset}`, { signal }),
+  listPending: (limit = 80, offset = 0, signal?: AbortSignal) => request<PendingItem[]>(`/api/people/pending?limit=${limit}&offset=${offset}`, { signal }),
+  listClusters: (minSize = 1, limit = 0, offset = 0, sample_limit = 16, signal?: AbortSignal, clusterId?: number) =>
+    request<ClusterOut[]>(`/api/people/clusters?min_size=${minSize}&limit=${limit}&offset=${offset}&sample_limit=${sample_limit}${clusterId == null ? '' : '&cluster_id=' + clusterId}`, { signal }),
+  assignFace: (faceId: string, body: { person_id?: string; person_name?: string; role_tag?: string; retrain?: boolean; async_retrain?: boolean }) =>
     request(`/api/people/faces/${faceId}/assign`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }),
-  rejectFace: (faceId: string, personId?: string) =>
+  rejectFace: (faceId: string, personId?: string, async_retrain = false) =>
     request(`/api/people/faces/${faceId}/reject`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ person_id: personId || null, retrain: true }),
+      body: JSON.stringify({ person_id: personId || null, retrain: true, async_retrain }),
     }),
   toggleFaceBackground: (faceId: string) =>
     request(`/api/people/faces/${faceId}/toggle-background`, { method: 'POST' }),
-  nameCluster: (clusterId: number, name: string, roleTag: string, excludeFaceIds: string[], reviewedFaceIds: string[]) =>
-    request(`/api/people/clusters/${clusterId}/name`, {
+  nameCluster: (clusterId: number, name: string, roleTag: string, excludeFaceIds: string[], reviewedFaceIds: string[], async_retrain = false) =>
+    request<{ assigned: number; excluded_as_hard_negatives: number }>(`/api/people/clusters/${clusterId}/name`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, role_tag: roleTag, exclude_face_ids: excludeFaceIds, reviewed_face_ids: reviewedFaceIds }),
+      body: JSON.stringify({ name, role_tag: roleTag, exclude_face_ids: excludeFaceIds, reviewed_face_ids: reviewedFaceIds, async_retrain }),
     }),
-  retrainFaces: () => request<Record<string, any>>('/api/people/retrain', { method: 'POST' }),
+  retrainFaces: ({ background = false, recluster = false }: { background?: boolean; recluster?: boolean } = {}) =>
+    request(`/api/people/retrain?background=${background}&recluster=${recluster}`, { method: 'POST' }),
 }

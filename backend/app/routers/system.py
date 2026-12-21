@@ -9,8 +9,9 @@ from pydantic import BaseModel
 
 from ..config import AppSettings, config_manager, is_reader_env
 from ..runtime import runtime
+from ..services.face_learning import face_learner_scheduler
+from .people import trigger_learning
 from ..services import catalog, folder_picker, nas_folders
-from ..services.face_learning import ActiveFaceLearner
 from ..services.jobs import job_manager
 from ..services.library import preview_cache
 
@@ -40,6 +41,7 @@ def get_system_info(load_engines: bool = True) -> dict[str, Any]:
         "reader_only": is_reader_env(),
         "face_engine": face,
         "library_stats": {
+            "learning_status": face_learner_scheduler.status(runtime.library_dir),
             "library_dir": str(runtime.library_dir),
             "photo_count": photo_count,
             "person_count": person_count,
@@ -101,7 +103,7 @@ def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
             and not nas_folders.read_scope(runtime.db)
         ):
             old = runtime.db
-            with old._lock, old._conn as conn:
+            with old.transaction() as conn:
                 nas_folders.save_scope(conn, previous.nas_source_folders, [])
         updated = config_manager.update(patch)
         db = runtime.db
@@ -109,7 +111,7 @@ def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
             job_manager.clear_finished()
         if updated.catalog_role == "publisher":
             if setup_scope:
-                with db._lock, db._conn as conn:
+                with db.transaction() as conn:
                     nas_folders.save_scope(conn, updated.nas_source_folders or None, [])
             elif previous.active_dir != updated.active_dir:
                 scope = nas_folders.read_scope(db)
@@ -183,6 +185,8 @@ def manage_folder(action: str, req: FolderAction) -> dict[str, Any]:
             excluded = [f for f in excluded if not Path(f).is_relative_to(Path(match))]
             if root_mode or match not in folders:
                 excluded.append(match)
+            face_learner_scheduler.cancel_for(runtime.library_dir)
+            face_learner_scheduler.wait_idle(2.0)
             count = nas_folders.change_scope(
                 config_manager,
                 runtime.db,
@@ -192,7 +196,7 @@ def manage_folder(action: str, req: FolderAction) -> dict[str, Any]:
                 root_mode=root_mode,
             )
             preview_cache.clear()
-            ActiveFaceLearner(runtime.db, config_manager.settings).retrain_and_reclassify()
+            trigger_learning(runtime.db, config_manager.settings, retrain=True, async_retrain=False)
             return {"removed_photos": count, "nas_source_folders": updated}
         elif action != "scan":
             raise HTTPException(404, "未知目录操作")

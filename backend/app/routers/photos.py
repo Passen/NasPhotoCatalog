@@ -432,7 +432,7 @@ def start_analyze_pending() -> dict[str, Any]:
             except Exception as exc:
                 errors.append(f"{row['file_name']}: {exc}")
         learning_stats: dict[str, Any] = {}
-        if analyzed > 0:
+        if analyzed > 0 and not cancel_ev.is_set():
             job_manager.update(
                 job,
                 analyzed,
@@ -440,7 +440,8 @@ def start_analyze_pending() -> dict[str, Any]:
                 "正在自动归类与分组人物…",
                 result={"phase": "classifying", "analyzed": analyzed, "pending_analysis": max(0, total - analyzed)},
             )
-            learning_stats = ActiveFaceLearner(runtime.db, config_manager.settings).retrain_and_reclassify()
+            if not cancel_ev.is_set():
+                learning_stats = ActiveFaceLearner(runtime.db, config_manager.settings).retrain_and_reclassify(cancel_ev=cancel_ev)
         remaining = max(0, total - analyzed)
         job_manager.update(
             job,
@@ -667,7 +668,7 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
                     errors.append(f"{fname}: {exc}")
 
         learning_stats: dict[str, Any] = {}
-        if hidden or analyzed or (changed and req.run_face_scan and not cancel_ev.is_set()):
+        if not cancel_ev.is_set() and (hidden or analyzed or (changed and req.run_face_scan)):
             job_manager.update(
                 job,
                 total,
@@ -675,7 +676,8 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
                 "正在自动归类与分组人物…",
                 result={"phase": "classifying", "indexed": imported, "analyzed": analyzed},
             )
-            learning_stats = ActiveFaceLearner(runtime.db, config_manager.settings).retrain_and_reclassify()
+            if not cancel_ev.is_set():
+                learning_stats = ActiveFaceLearner(runtime.db, config_manager.settings).retrain_and_reclassify(cancel_ev=cancel_ev)
 
         remaining = int((runtime.db.fetchone("SELECT COUNT(*) AS c FROM photos WHERE archived=0 AND scanned=0") or {"c": 0})["c"])
         job_manager.update(

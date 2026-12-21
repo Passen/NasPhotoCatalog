@@ -73,7 +73,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
     if (!name) return onToast('请输入或选择姓名')
     setBusyFace(face.id)
     try {
-      await api.assignFace(face.id, { person_name: name, retrain: true })
+      await api.assignFace(face.id, { person_name: name, async_retrain: true })
       await refreshCurrent()
       setNameInputs((prev) => ({ ...prev, [face.id]: '' }))
       onToast(`已归类为「${name}」`)
@@ -88,7 +88,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
     if (busyFace || readOnly) return
     setBusyFace(face.id)
     try {
-      await api.rejectFace(face.id, face.person_id || face.suggested_person_id || undefined)
+      await api.rejectFace(face.id, face.person_id || face.suggested_person_id || undefined, true)
       await refreshCurrent()
       onToast('已剔除该人物关联')
     } catch (e: any) {

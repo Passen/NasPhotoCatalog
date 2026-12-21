@@ -468,13 +468,13 @@ def _sync_v2(db: Database, folder: Path) -> dict[str, Any]:
             raise ValueError("共享索引记录数量不匹配")
 
         resumed = {k for k, fp in missing.items() if pending.get(k) == fp}
-        with db._lock, db._conn as conn:
+        with db.transaction() as conn:
             conn.executemany("DELETE FROM catalog_pending WHERE key=?", ((k,) for k in pending.keys() - resumed))
         batch: list[tuple[str, bytes]] = []
 
         def checkpoint() -> None:
             if batch:
-                with db._lock, db._conn as conn:
+                with db.transaction() as conn:
                     conn.executemany("INSERT OR REPLACE INTO catalog_pending VALUES (?,?)", batch)
                 batch.clear()
 
@@ -502,7 +502,7 @@ def _sync_v2(db: Database, folder: Path) -> dict[str, Any]:
             "resumed_media_count": len(resumed),
             "reused_media_count": len(wanted) - len(missing),
         }
-        with db._lock, db._conn as conn:
+        with db.transaction() as conn:
             if (
                 not missing
                 and len(local) == len(wanted)
@@ -543,7 +543,7 @@ def _restore(db: Database, z: zipfile.ZipFile) -> dict[str, Any]:
     info = json.loads(z.read("manifest.json"))
     if info.get("version") != 1 or not info.get("photos"):
         raise ValueError("索引不兼容或为空")
-    with db._lock, db._conn as conn:
+    with db.transaction() as conn:
         conn.execute("DELETE FROM photos")
         conn.execute("DELETE FROM persons")
         conn.execute("DELETE FROM catalog_media")
