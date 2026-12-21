@@ -19,11 +19,12 @@ import { ReferenceDialog, VisualBanner, useVisualSearch } from './components/Vis
 import { LibraryView } from './components/LibraryView'
 import {
   AddSourceFolder,
+  SyncConflictsModal,
   ConfirmPublish,
   ExportModal,
   NasSetup,
   RemoveSourceFolder,
-  SettingsModal,
+  SettingsModal, IssuesModal,
 } from './components/Modals'
 import { NasPhotoViewer } from './components/NasPhotoViewer'
 import { PeopleStudio } from './components/PeopleStudio'
@@ -42,7 +43,7 @@ const EMPTY_STATS: PeopleStats = {
   auto_faces: 0,
   manual_faces: 0,
   pending_faces: 0,
-  cluster_count: 0,
+  cluster_count: 0, frequent_cluster_count: 0, singleton_cluster_count: 0,
   hard_negatives: 0,
 }
 
@@ -69,13 +70,15 @@ export default function App() {
   const [personMode,setPersonMode] = useState<'all'|'any'>('all')
   const [photoIds,setPhotoIds] = useState<string[]>()
   const [showExport, setShowExport] = useState(false)
+  const [status, setStatus] = useState<Awaited<ReturnType<typeof api.syncCheck>>>()
   const [showSettings, setShowSettings] = useState(false)
+  const [showIssues,setShowIssues] = useState(false)
   const [activeJob, setActiveJob] = useState<JobState | null>(null)
   const [toast, setToast] = useState('')
 
   const role = sysInfo?.settings.catalog_role
-  const reader = role === 'reader'
-  const publisher = role === 'publisher'
+  const reader = sysInfo?.reader_only === true
+  const publisher = !!sysInfo && !reader
   const [transfer, setTransfer] = useState(false)
   const productName = '人物分类图库'
   useEffect(() => { document.title = productName }, [])
@@ -128,6 +131,7 @@ export default function App() {
     const info = await api.getSystemInfo()
     if (seq !== infoSeq.current) return
     setSysInfo(info)
+    setStatus(prev => prev && { ...prev, pending_ops: info.library_stats.pending_ops_count })
     setAllowEmptySave(Boolean(info.library_stats.empty_removal))
     const dirs = await api.listFolders()
     if (seq === infoSeq.current) {
@@ -150,8 +154,12 @@ export default function App() {
     setSelectedPersonIds((prev) => (prev.every((id) => ids.has(id)) ? prev : prev.filter((id) => ids.has(id))))
   }, [])
 
-  const onPeopleUpdated = useCallback(() => loadPeople(), [loadPeople])
+  const onPeopleUpdated = useCallback(async () => {
+    await Promise.all([loadPeople(), loadSystem()])
+  }, [loadPeople, loadSystem])
   const [revision, refreshView] = React.useReducer((n: number) => n + 1, 0)
+  const nextCursor = React.useRef<string | null>(null)
+  const hasMore = React.useRef(false)
   const loadedLimit = React.useRef(120)
 
   React.useLayoutEffect(() => {
@@ -164,33 +172,41 @@ export default function App() {
   }, [activeFolder, selectedPersonIds, searchQuery, sortOrder,dateFrom,dateTo,onlyRaw,personMode])
 
   const loadPhotos = useCallback(async (offset = 0) => {
+    if (offset && !hasMore.current) return
     const version = ++listVersion.current
     if (!offset) {
+      nextCursor.current = null
+      hasMore.current = false
       listAbort.current?.abort()
       listAbort.current = new AbortController()
     }
     const signal = listAbort.current?.signal
     try {
-      const fetchPage = (offset:number, limit:number) => api.listPhotos(
+      const fetchPage = (offset:number, limit:number, cursor?:string | null) => api.listPhotos(
         {
           folder: activeFolder,
           personIds: selectedPersonIds,
           q: searchQuery,
           sort:sortOrder,dateFrom,dateTo,onlyRaw,personMode,limit,
-          offset,
+          offset: cursor ? undefined : offset,
+          cursor: cursor ?? undefined, include_total: !offset,
         },
         signal,
       )
       const count = offset ? 120 : loadedLimit.current
       // Refresh every loaded page within the API limit, then replace the list once.
-      const p = await fetchPage(offset, Math.min(count,5000))
-      while (!offset && count > 5000 && version === listVersion.current && p.items.length < Math.min(count,p.total)) {
-        const next = await fetchPage(p.items.length, Math.min(5000,count-p.items.length))
+      const p = await fetchPage(offset, Math.min(count,5000), nextCursor.current)
+      while (!offset && count > 5000 && version === listVersion.current && p.items.length < Math.min(count,p.total ?? count) && p.has_more !== false) {
+        const next = await fetchPage(p.items.length, Math.min(5000,count-p.items.length), p.next_cursor)
+        p.next_cursor = next.next_cursor
+        p.has_more = next.has_more
         if (!next.items.length) break
         p.items.push(...next.items)
       }
       if (version !== listVersion.current) return
-      setTotal(p.total)
+      nextCursor.current = p.next_cursor ?? null
+      hasMore.current = p.has_more ?? (offset + p.items.length < (p.total ?? Infinity))
+      if (p.total != null) setTotal(p.total)
       loadedLimit.current = Math.max(120, offset + p.items.length)
       setPhotos((prev) => (offset ? [...new Map([...prev, ...p.items].map((item) => [item.id, item])).values()] : p.items))
     } catch (err: any) {
@@ -235,7 +251,7 @@ export default function App() {
       setSelectedPersonIds([])
       refreshView()
       await Promise.all([loadSystem(), loadPeople()])
-      showToast(`已移出 ${result.removed_photos} 张照片的索引。原片已保留，保存到 NAS 后可同步`)
+      showToast(`已移出 ${result.removed_photos} 张照片的索引。原片已保留，双向同步后其他工作站可见`)
     } catch (e: any) {
       showToast(e.message)
     } finally {
@@ -280,17 +296,19 @@ export default function App() {
     </div>
   )
 
-  const transferIndex = async (confirmed = false) => {
+  const transferIndex = async (confirmed = false, pulling = reader) => {
+    if (pulling && publisher && (sysInfo?.library_stats.photo_count || sysInfo?.library_stats.pending_ops_count)
+      && !window.confirm('同步索引会用 NAS 版本替换本机图库，未保存的修改会丢失。继续同步？')) return
     setTransfer(true)
     setActiveJob(null)
     try {
-      if (publisher && !confirmed) {
+      if (!pulling && !confirmed) {
         setEstimate(await api.previewCatalog())
         return
       }
-      const result = await api.transferCatalog(reader ? 'sync' : 'publish')
-      if (publisher) await loadSystem()
-      if (reader) {
+      const result = pulling ? await api.transferCatalog('sync') : await api.publishCatalog(estimate?.plan_id)
+      if (!pulling) await loadSystem()
+      if (pulling) {
         if (result.unchanged) {
           showToast(`索引已是最新 · ${result.photos} 张 · ${result.persons} 人`)
           return
@@ -299,7 +317,7 @@ export default function App() {
         visual.exit()
         await Promise.all([loadSystem(), loadPeople()])
       }
-      showToast(`已${reader ? '同步' : '保存'}索引 · ${result.photos} 张 · ${result.persons} 人 · ${result.published_at.replace('T', ' ')}`)
+      showToast(`已${pulling ? '同步' : '保存'}索引 · ${result.photos} 张 · ${result.persons} 人 · ${result.published_at.replace('T', ' ')}`)
     } catch (e: any) {
       showToast(e.message)
     } finally {
@@ -363,7 +381,7 @@ export default function App() {
           showToast(
             latest.result?.errors?.[0]
               || (latest.kind === 'import' && publisher
-                ? (latest.total ? '导入与后台人脸识别完成，可到「人物」打标签或「保存到 NAS」' : '未找到照片，请检查原片路径')
+                ? (latest.total ? '导入与后台人脸识别完成，可到「人物」打标签或「双向同步 NAS」' : '未找到照片，请检查原片路径')
                 : latest.message || '后台任务已完成'),
           )
           if (['import', 'analyze'].includes(latest.kind)) setActiveJob(null)
@@ -408,6 +426,47 @@ export default function App() {
     visual.exit()
     setActiveFolder(path)
     setView('library')
+  }
+
+  const [dismissed, dismiss] = useState('')
+  const [conflicts, setConflicts] = useState(false)
+  const idle = publisher && !jobBusy && !transfer && !deleting && !conflicts
+  const checkOnStart = sysInfo?.settings.check_updates_on_start
+  useEffect(() => {
+    if (!idle) return
+    let closed = false
+    let checking = false
+    const check = async () => {
+      if (checking) return
+      checking = true
+      try {
+        const next = await api.syncCheck()
+        if (!closed) setStatus(next)
+      } catch { /* Retry on the next idle check. */ }
+      finally { checking = false }
+    }
+    if (checkOnStart !== false) void check()
+    const timer = window.setInterval(check, 60000)
+    return () => { closed = true; clearInterval(timer) }
+  }, [idle, checkOnStart, sysInfo?.settings.index_share])
+  const notice = status && (status.open_conflicts || (status.protocol === 3 && status.has_update))
+    ? [status.remote_revision, status.remote_published_at, status.open_conflicts].join('/') : ''
+  const pending = status?.pending_ops ?? sysInfo?.library_stats.pending_ops_count ?? 0
+  const syncNow = async () => {
+    setConflicts(false)
+    setTransfer(true)
+    try {
+      const result = await api.syncRun()
+      setStatus(undefined)
+      if (result.status === 'conflicts') setConflicts(true)
+      refreshView()
+      visual.exit()
+      await Promise.all([loadSystem(), loadPeople()])
+      const prefix = result.bootstrapped_remote ? '已发布初始快照 · ' : result.bootstrapped_local ? '已拉取快照 · ' : ''
+      showToast(result.message || (result.unchanged ? '已是最新版本' :
+        prefix + '拉取 ' + result.pulled_ops + ' 项 · 推送 ' + result.pushed_ops + ' 项 · 自动合并 ' + result.auto_merged + ' 项'))
+    } catch (e: any) { showToast(e.message) }
+    finally { setTransfer(false) }
   }
 
   const brand = (
@@ -536,7 +595,7 @@ export default function App() {
         </div>
         <div className="rail-foot">
           <Server size={16} />
-          <span>{reader ? 'NAS 查阅端' : 'NAS 维护端'}</span>
+          <span>{reader ? 'NAS 工作站（只读）' : 'NAS 工作站'}</span>
           <small>{sysInfo?.library_stats.photo_count ?? 0} 张</small>
         </div>
       </aside>
@@ -580,13 +639,13 @@ export default function App() {
             <ScanSearch size={17} />以图搜图
           </button>
           <div className="toolbar-actions">
-            <button
-              disabled={transfer || jobBusy || deleting || (setup && !allowEmptySave)}
-              onClick={() => void transferIndex()}
-              className={reader ? 'control primary' : 'control secondary'}
-            >
+            {!!sysInfo?.library_stats.open_issues_count &&
+              <button className="control text-amber-800" onClick={()=>setShowIssues(true)}>问题原片 {sysInfo.library_stats.open_issues_count}</button>}
+            <button disabled={transfer || jobBusy || deleting || !sysInfo}
+              onClick={() => void (reader ? transferIndex() : syncNow())} className="control primary">
               <RefreshCw size={15} className={transfer ? 'animate-spin' : ''} />
-              {transfer ? (publisher && !estimate ? '估算中…' : '传输中…') : reader ? '同步索引' : '保存到 NAS'}
+              {transfer ? '传输中…' : reader ? '同步索引' : '双向同步 NAS'}
+              {publisher && pending > 0 && <span title="待同步操作" className="rounded-full bg-blue-100 text-blue-800 px-2 text-xs">{pending}</span>}
             </button>
             <button
               disabled={visual.result?.total === 0}
@@ -608,6 +667,15 @@ export default function App() {
             </button>
           </div>
         </header>
+        {idle && status && notice && notice !== dismissed && (
+          <div role="status" className="flex items-center gap-4 bg-blue-50 text-blue-900 px-5 py-2 text-sm">
+            {status.open_conflicts ? '有 ' + status.open_conflicts + ' 项修改需要确认' : 'NAS 索引已更新至 R' + status.remote_revision}
+            <button className="underline" onClick={() => status.open_conflicts ? setConflicts(true) : void syncNow()}>
+              {status.open_conflicts ? '查看冲突' : '立即双向同步'}
+            </button>
+            <button className="ml-auto" aria-label="关闭同步提醒" onClick={() => dismiss(notice)}>×</button>
+          </div>
+        )}
 
         {view === 'library' && setup && sysInfo && (
           <NasSetup
@@ -731,7 +799,7 @@ export default function App() {
               </div>
             ) : (
               <span className="truncate">
-                {reader ? '可离线查找，预览和导出需连接 NAS' : '修改人物分类后请保存到 NAS'}
+                {reader ? '可离线查找，预览和导出需连接 NAS' : '修改人物分类后请双向同步 NAS'}
               </span>
             ))}
           </div>
@@ -783,8 +851,19 @@ export default function App() {
           onJobStarted={trackJob}
         />
       )}
+      {conflicts && <SyncConflictsModal onClose={() => {
+        setConflicts(false)
+        setStatus(undefined)
+        refreshView()
+        void Promise.all([loadSystem(), loadPeople()])
+      }} onContinue={syncNow} />}
+      {showIssues && sysInfo && <IssuesModal root={sysInfo.settings.photo_root} readonly={reader}
+        job={activeJob} track={trackJob} refresh={loadSystem} onClose={()=>setShowIssues(false)}/>}
       {showSettings && sysInfo && (
         <SettingsModal
+          onIssues={()=>{setShowSettings(false);setShowIssues(true)}}
+          canPublish={idle && (!setup || allowEmptySave)}
+          onPublish={() => { setShowSettings(false); void transferIndex(false, false) }}
           sysInfo={sysInfo}
           onClose={() => setShowSettings(false)}
           onSaved={async () => {

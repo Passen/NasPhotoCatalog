@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import hmac
 import re
 from pathlib import Path
 
@@ -32,10 +34,26 @@ app.add_middleware(
 )
 
 _write_lock = asyncio.Lock()
+_shutdown_hook = None
+
+
+def register_shutdown_hook(fn):
+    global _shutdown_hook
+    _shutdown_hook = fn
+
+
+def trigger_shutdown():
+    if _shutdown_hook:
+        _shutdown_hook()
 
 
 @app.middleware("http")
 async def catalog_access(request, call_next):
+    token = os.getenv("NAS_CATALOG_DESKTOP_TOKEN")
+    if token and request.url.path.startswith("/api/") and not hmac.compare_digest(
+        request.headers.get("X-Desktop-Token", "").encode(), token.encode()
+    ):
+        return JSONResponse({"detail": "Desktop authentication required"}, status_code=403)
     # Reject cross-site form submissions as well as non-UI fetches on this loopback service.
     origin = request.headers.get("origin")
     if origin and request.method not in ("GET", "HEAD", "OPTIONS"):
@@ -46,36 +64,23 @@ async def catalog_access(request, call_next):
     # Local search may fill its private cache but never modifies shared catalog data.
     if (
         request.method in ("GET", "HEAD", "OPTIONS")
-        or (request.method == "POST" and path == "/api/system/catalog/cancel")
+        or (request.method == "POST" and path in {"/api/system/catalog/cancel", "/api/system/shutdown"})
         or path.startswith("/api/system/jobs/")
         or (request.method == "POST" and path in {"/api/system/pick-folder", "/api/photos/similar"})
-        or (request.method == "POST" and re.fullmatch(r"/api/photos/[^/]+/reveal", path))
+        or (request.method == "POST" and re.fullmatch(r"/api/(?:photos|system/issues)/[^/]+/reveal", path))
     ):
         return await call_next(request)
 
     async with _write_lock:
         settings = config_manager.settings
-        if path.startswith("/api/system/folders/") and settings.catalog_role != "publisher":
-            return JSONResponse({"detail": "只有 NAS 维护端可管理原片目录"}, status_code=403)
-        if settings.catalog_role == "reader" and path not in {
+        if settings.is_readonly and path not in {
             "/api/photos/export",
             "/api/system/settings",
             "/api/system/catalog/sync",
             "/api/system/open-folder",
         }:
-            return JSONResponse({"detail": "查阅端不能修改索引，请在维护端操作"}, status_code=403)
-        if job_manager.busy() and (
-            path.startswith("/api/system/folders/")
-            or (settings.catalog_role == "publisher" and (path.startswith("/api/people") or request.method == "DELETE"))
-            or path in {
-                "/api/system/settings",
-                "/api/photos/import",
-                "/api/photos/analyze-pending",
-                "/api/photos/export",
-                "/api/system/catalog/publish",
-                "/api/system/catalog/sync",
-            }
-        ):
+            return JSONResponse({"detail": "当前工作站为只读模式"}, status_code=403)
+        if job_manager.busy() and path != "/api/system/open-folder":
             return JSONResponse({"detail": "请等当前任务结束再操作"}, status_code=409)
         return await call_next(request)
 

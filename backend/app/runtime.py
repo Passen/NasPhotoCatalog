@@ -26,8 +26,9 @@ class RuntimeContext:
             target = self.library_dir
             if self._db is None or self._db.library_dir != target:
                 if self._db is not None:
-                    face_learner_scheduler.cancel_for(self._db.library_dir)
-                    face_learner_scheduler.wait_idle(2.0)
+                    stopped = face_learner_scheduler.stop_for(self._db.library_dir, timeout=10.0)
+                    if not stopped:
+                        raise RuntimeError("后台人脸学习尚未停止，请稍后再切换工作库")
                     self._db.close()
                 preview_cache.clear()
                 self._db = Database(target)
@@ -42,10 +43,12 @@ class RuntimeContext:
 
     def reload_library(self, new_dir: str) -> None:
         with self._lock:
+            if self._db is not None:
+                stopped = face_learner_scheduler.stop_for(self._db.library_dir, timeout=10.0)
+                if not stopped:
+                    raise RuntimeError("后台人脸学习尚未停止，请稍后再切换工作目录")
             config_manager.update({"library_dir": new_dir})
             if self._db is not None:
-                face_learner_scheduler.cancel_for(self._db.library_dir)
-                face_learner_scheduler.wait_idle(2.0)
                 self._db.close()
                 self._db = None
             preview_cache.clear()

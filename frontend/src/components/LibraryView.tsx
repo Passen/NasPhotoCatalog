@@ -103,7 +103,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           <h1 title={heading}>{heading}</h1>
           <div className="page-meta">
             <span>{total.toLocaleString()} 张照片</span>
-            <span>{reader ? 'NAS 查阅' : 'NAS 维护'}</span>
+            <span>{reader ? 'NAS 工作站（只读）' : 'NAS 工作站'}</span>
             {publisher && pendingAnalysisCount > 0 && (
               <span className="text-blue-700">待后台识别 {pendingAnalysisCount} 张</span>
             )}

@@ -23,7 +23,7 @@ def folders(client):
     return {f["path"]: f["count"] for f in client.get(API).raise_for_status().json()}
 
 
-def test_scope_guards_and_setup(client, tmp_path):
+def test_scope_guards_and_setup(client, tmp_path, monkeypatch):
     root = configure(client, tmp_path)
     (root / "教研" / "地理").mkdir(parents=True)
     (root / "杂项" / "索引" / "缓存").mkdir(parents=True)
@@ -44,6 +44,7 @@ def test_scope_guards_and_setup(client, tmp_path):
     assert client.post("/api/photos/import", json={"folder_path": str(root / "杂项")}).status_code == 400
     assert action(client, "scan", "教研").status_code == 400
     configure(client, tmp_path, "reader")
+    monkeypatch.setenv("NAS_CATALOG_READONLY", "1")
     for verb in ("add", "scan", "remove"):
         assert action(client, verb, "校庆").status_code == 403
 

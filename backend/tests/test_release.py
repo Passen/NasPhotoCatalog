@@ -23,8 +23,10 @@ def test_empty_paths_never_default_to_working_directory(client, monkeypatch, tmp
 def test_reader_from_environment_cannot_promote_itself(client, monkeypatch, tmp_path):
     path = tmp_path / "reader.json"
     path.write_text('{"catalog_role":"publisher"}', encoding="utf-8-sig")
-    monkeypatch.setenv("NAS_CATALOG_READER", "1")
+    monkeypatch.setenv("NAS_CATALOG_READONLY", "1")
     assert ConfigManager(path).settings.catalog_role == "reader"
+    assert client.post("/api/system/catalog/publish").status_code == 403
+    assert client.patch("/api/people/example", json={"name": "edit"}).status_code == 403
     assert client.patch("/api/system/settings", json={"catalog_role": "publisher"}).status_code == 403
 
 

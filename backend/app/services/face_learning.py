@@ -611,6 +611,9 @@ class BackgroundFaceLearner:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
+        self._lib_locks: dict[Path, threading.Lock] = {}
+        self._active_libs: set[Path] = set()
+        self._direct_runs: dict[Path, int] = {}
         self._thread: threading.Thread | None = None
         self._pending: dict[str, Any] | None = None
         self._cancel_ev = threading.Event()
@@ -622,6 +625,83 @@ class BackgroundFaceLearner:
         self._last_result: dict[str, Any] = {}
         self._last_error: str | None = None
         self._last_dir: Path | None = None
+
+    def _lib_lock(self, library_dir: Path) -> threading.Lock:
+        key = library_dir.resolve()
+        with self._lock:
+            lk = self._lib_locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._lib_locks[key] = lk
+            return lk
+
+    def run_exclusive(
+        self,
+        db: Database,
+        settings: AppSettings,
+        *,
+        recluster_all: bool = False,
+        cancel_ev: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Run active learning synchronously under the per-library mutex so direct & background runs never race."""
+        key = db.library_dir.resolve()
+        with self._cond:
+            self._direct_runs[key] = self._direct_runs.get(key, 0) + 1
+        try:
+            self.cancel_for(db.library_dir)
+            lib_lock = self._lib_lock(key)
+            with lib_lock:
+                if db._closed or (cancel_ev is not None and cancel_ev.is_set()):
+                    return {"cancelled": True, "changed_faces": 0}
+                with self._cond:
+                    self._active_libs.add(key)
+                    self._running = True
+                    self._running_dir = db.library_dir
+                    self._running_recluster = recluster_all
+                try:
+                    res = ActiveFaceLearner(db, settings).retrain_and_reclassify(
+                        recluster_all=recluster_all,
+                        cancel_ev=cancel_ev,
+                    )
+                    if not res.get("cancelled"):
+                        with self._cond:
+                            self._last_dir = db.library_dir
+                            self._last_finished_at = now_iso()
+                            self._last_result = res
+                            self._last_error = None
+                    return res
+                except Exception as exc:
+                    with self._cond:
+                        self._last_dir = db.library_dir
+                        self._last_error = str(exc)
+                    raise
+                finally:
+                    with self._cond:
+                        self._active_libs.discard(key)
+                        if not self._active_libs:
+                            self._running = False
+                            self._running_dir = None
+                            self._running_recluster = False
+                        self._cond.notify_all()
+        finally:
+            with self._cond:
+                self._direct_runs[key] -= 1
+                if not self._direct_runs[key]:
+                    del self._direct_runs[key]
+                self._cond.notify_all()
+
+    def stop_for(self, library_dir: Path, timeout: float = 10.0) -> bool:
+        """Cancel queued/running learning for one library and wait strictly until its mutex is idle."""
+        key = library_dir.resolve()
+        self.cancel_for(library_dir)
+        deadline = time.monotonic() + timeout
+        with self._cond:
+            while key in self._direct_runs or key in self._active_libs or (self._running and self._running_dir and self._running_dir.resolve() == key):
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._cond.wait(rem)
+            return True
 
     def schedule(
         self,
@@ -705,27 +785,38 @@ class BackgroundFaceLearner:
                 self._running_recluster = task["recluster_all"]
                 self._running = True
                 self._running_dir = task["library_dir"]
+            lib_key = task["library_dir"].resolve()
+            lib_lock = self._lib_lock(lib_key)
             try:
-                db: Database = task["db"]
-                if not db._closed:
-                    res = ActiveFaceLearner(db, task["settings"]).retrain_and_reclassify(
-                        recluster_all=bool(task["recluster_all"]),
-                        cancel_ev=cancel_ev,
-                    )
-                    if not res.get("cancelled"):
+                with lib_lock:
+                    with self._cond:
+                        self._active_libs.add(lib_key)
+                    try:
+                        db: Database = task["db"]
+                        if not db._closed and not cancel_ev.is_set():
+                            res = ActiveFaceLearner(db, task["settings"]).retrain_and_reclassify(
+                                recluster_all=bool(task["recluster_all"]),
+                                cancel_ev=cancel_ev,
+                            )
+                            if not res.get("cancelled"):
+                                with self._cond:
+                                    self._last_dir = task["library_dir"]
+                                    self._last_finished_at = now_iso()
+                                    self._last_result = res
+                                    self._last_error = None
+                    finally:
                         with self._cond:
-                            self._last_dir = task["library_dir"]
-                            self._last_finished_at = now_iso()
-                            self._last_result = res
-                            self._last_error = None
+                            self._active_libs.discard(lib_key)
             except Exception as exc:
                 with self._cond:
                     self._last_dir = task["library_dir"]
                     self._last_error = str(exc)
             finally:
                 with self._cond:
-                    self._running = False
-                    self._running_dir = None
+                    if not self._active_libs:
+                        self._running = False
+                        self._running_dir = None
+                        self._running_recluster = False
                     self._cond.notify_all()
 
 

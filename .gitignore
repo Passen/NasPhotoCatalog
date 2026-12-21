@@ -18,6 +18,10 @@ models/
 *.log
 *.part
 dist-reader/
+dist-desktop/
+desktop/dist/
+desktop/release/
+desktop/supervisor/*.exe
 # Development tools
 backend/.venv/
 .venv/

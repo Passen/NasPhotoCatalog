@@ -11,7 +11,7 @@ import {
   UserX,
 } from 'lucide-react'
 import { api } from '../api'
-import type { ClusterOut, FaceBox, LearningStatus, PendingItem, PeopleStats, PersonOut } from '../types'
+import type { MergeCandidate, ClusterOut, FaceBox, LearningStatus, PendingItem, PeopleStats, PersonOut } from '../types'
 
 interface PeopleStudioProps {
   reader?: boolean
@@ -40,6 +40,9 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
   const [subTab, setSubTab] = useState<'wall' | 'clusters' | 'pending' | 'known'>(
     reader || persons.length > 0 ? 'wall' : 'clusters'
   )
+  const [tier,setTier] = useState<'frequent'|'merge'|'singletons'>('frequent')
+  const [pairs,setPairs] = useState<MergeCandidate[]>([])
+  const [selected,setSelected] = useState<number[]>([])
   const [clusters, setClusters] = useState<ClusterOut[]>([])
   const [pending, setPending] = useState<PendingItem[]>([])
   const [personId, setPersonId] = useState('')
@@ -47,7 +50,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
 
   const [pages, setPages] = useState({wall:0, clusters:0, pending:0, known:0})
   const pageSize = subTab === 'clusters' ? 20 : 80
-  const total = subTab === 'clusters' ? stats.cluster_count : subTab === 'pending' ? stats.pending_faces
+  const total = subTab === 'clusters' ? (tier==='merge' ? 0 : tier==='frequent' ? stats.frequent_cluster_count : stats.singleton_cluster_count) : subTab === 'pending' ? stats.pending_faces
     : subTab === 'known' ? selectedPerson?.face_count ?? 0 : 0
   const lastPage = Math.max(0, Math.ceil(total / pageSize) - 1)
   const page = Math.min(pages[subTab], lastPage)
@@ -62,7 +65,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
   const [mergeTargetId, setMergeTargetId] = useState('')
 
   const [reloadTick, reload] = React.useReducer(n => n + 1, 0)
-  const viewKey = [subTab, personId, offset].join(':')
+  const viewKey = [subTab, personId, offset, tier].join(':')
   const requestKey = [viewKey, reloadTick].join(':')
   const [loadedView, setLoadedView] = useState('')
   const [error, setError] = useState('')
@@ -100,7 +103,13 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
       setError('')
       try {
         if (subTab === 'clusters') {
-          const rows = await api.listClusters(1, pageSize, offset, 16, signal)
+          setSelected([])
+          if (tier==='merge') {
+            const data = await api.getClusterMergeCandidates(signal)
+            if (!signal.aborted) setPairs(data.candidates)
+            return
+          }
+          const rows = await api.listClusters(1, pageSize, offset, 16, signal, undefined, tier)
           if (!signal.aborted) setClusters(rows)
         } else if (subTab === 'pending') {
           const rows = await api.listPending(pageSize, offset, signal)
@@ -137,6 +146,17 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
       setBusy(new Set(locks.current))
     }
   }
+  const chooseTier = (value:typeof tier) => {
+    setTier(value)
+    setPages(prev=>({...prev,clusters:0}))
+    setSelected([])
+  }
+  const review = (action:()=>Promise<unknown>) => run('review', async()=>{
+    await action()
+    setSelected([])
+    reload()
+    await onPeopleUpdated()
+  })
   const handleRetrain = async () => {
     setRetraining(true)
     try {
@@ -175,6 +195,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     const signal = controller.current?.signal
     const visible = group.sample_faces.map(f => f.id)
     const excluded = visible.filter(id => excludedByCluster[clusterId]?.has(id))
+    setSelected([])
     const res = await api.nameCluster(clusterId, name, role, excluded, visible, true)
     if (group.face_count <= visible.length) {
       setClusters(rows => rows.filter(c => c.cluster_id !== clusterId))
@@ -183,7 +204,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
       try {
         const [rest] = await api.listClusters(1, 1, 0, 16, signal, clusterId)
         if (!signal?.aborted) setClusters(rows => rows.flatMap(c =>
-          c.cluster_id === clusterId ? (rest ? [rest] : []) : [c]))
+          c.cluster_id === clusterId ? (rest && (tier!=='frequent'||rest.face_count>=2) ? [rest] : []) : [c]))
       } catch {
         if (!signal?.aborted) reload()
       }
@@ -276,6 +297,11 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
             <button onClick={() => setSubTab('known')} aria-pressed={subTab === 'known'}>核对与纠错<span>{persons.length}</span></button>
           </div>
         )}
+        {!reader && subTab==='clusters' && <div className="review-tabs">
+          <button aria-pressed={tier==='frequent'} onClick={()=>chooseTier('frequent')}>高频未知人物 <b>{stats.frequent_cluster_count}</b></button>
+          <button aria-pressed={tier==='merge'} onClick={()=>chooseTier('merge')}>疑似同人合并</button>
+          <button aria-pressed={tier==='singletons'} onClick={()=>chooseTier('singletons')}>单脸收件箱 <b>{stats.singleton_cluster_count}</b></button>
+        </div>}
         {!reader && lastPage > 0 && <div className="flex items-center justify-end py-2 gap-3 text-sm">
           <button className="control" disabled={!page} onClick={() => setPages({...pages, [subTab]:page-1})}>上一页</button>
           <span>{page+1} / {lastPage+1}</span>
@@ -341,10 +367,40 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
 
       {!reader && subTab === 'clusters' && (
         <div className="people-scroll">
+          {tier==='merge' && (notice || (pairs.length===0 ? <p className="face-hint">暂无疑似同人分组</p> :
+            pairs.map(({cluster_a:a,cluster_b:b,similarity})=>
+              <fieldset className="cluster my-3" disabled={!!busyFaceIds.size} key={a.rep_face_id+':'+b.rep_face_id}>
+                <strong className="text-blue-700 bg-blue-50 rounded-full px-3 py-1">相似度 {(similarity*100).toFixed(1)}%</strong>
+                <div className="grid grid-cols-2 gap-4 my-3">
+                  {[a,b].map(c=><div key={c.cluster_id}>
+                    <p className="text-sm mb-2">第 {c.cluster_id} 组 · {c.face_count} 张人脸 · {c.photo_count} 张照片 · {c.date_span}</p>
+                    <div className="flex flex-wrap gap-1">{c.sample_faces.map(f=>
+                      <button key={f.id} aria-label="预览原片" onClick={()=>onPreviewPhotoId(f.photo_id)}>
+                        <img className="w-16 h-16 object-cover rounded-lg" src={f.crop_url} alt=""/>
+                      </button>)}</div>
+                  </div>)}
+                </div>
+                <form className="cluster-form" onSubmit={e=>{
+                  e.preventDefault()
+                  const name=String(new FormData(e.currentTarget).get('person')).trim()
+                  if (name) review(()=>api.mergeClusters(a.cluster_id,b.cluster_id,name))
+                }}>
+                  <button type="button" className="control" onClick={()=>review(()=>api.mergeClusters(a.cluster_id,b.cluster_id))}>合并为一组</button>
+                  <input name="person" required list="known-persons-list" placeholder="输入姓名"/>
+                  <button className="control primary">合并并命名</button>
+                  <button type="button" className="control" onClick={()=>review(()=>api.rejectMerge(a.rep_face_id,b.rep_face_id))}>不是同人</button>
+                </form>
+              </fieldset>)))}
+          {tier!=='merge' && <>
+          {tier==='singletons' && !!clusters.length && !notice && <div className="flex gap-4 items-center my-3">
+            <label><input type="checkbox" checked={selected.length===clusters.length} onChange={e=>setSelected(e.target.checked?clusters.map(c=>c.cluster_id):[])}/> 全选当前页</label>
+            <button className="control" disabled={!selected.length||!!busyFaceIds.size} onClick={()=>review(()=>api.dismissClusters(selected))}>批量标为路人 ({selected.length})</button>
+          </div>}
           {!!clusters.length && <p className="face-hint">点选分错的人脸将其排除，再输入姓名。选择已有姓名可以归到同一人。</p>}
           {notice || (clusters.length === 0 ? (
             <div className="text-center py-20 text-gray-500 text-sm">
-              暂无待命名的人脸
+              {tier==='frequent' && stats.singleton_cluster_count>0 ?
+                <button className="control" onClick={()=>chooseTier('singletons')}>暂无高频未知人物，前往单脸收件箱</button> : '暂无待命名的人脸'}
             </div>
           ) : (
             <div className="cluster-grid">
@@ -354,12 +410,17 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                 const busy = submittingClusters.has(key)
                 const submit = () => run(key, () => submitClusterName(cl.cluster_id))
                 return (
-                  <fieldset disabled={busy} key={cl.cluster_id} className="cluster">
+                  <fieldset disabled={busy || busyFaceIds.has('review')} key={cl.cluster_id} className="cluster">
                     <div className="cluster-head">
                       <div className="flex items-center gap-2">
+                        {tier==='singletons' && <>
+                          <input type="checkbox" aria-label="选择分组" checked={selected.includes(cl.cluster_id)}
+                            onChange={e=>setSelected(e.target.checked?[...selected,cl.cluster_id]:selected.filter(id=>id!==cl.cluster_id))}/>
+                          <button className="control" onClick={()=>review(()=>api.dismissClusters([cl.cluster_id]))}>标为路人</button>
+                        </>}
                         <span className="font-semibold text-base">第 {cl.cluster_id} 组</span>
                         <span className="text-xs text-gray-500">
-                          共 {cl.face_count} 张 {exSet.size > 0 && <b className="text-red-700">· 已排除 {exSet.size} 张</b>}
+                          共 {cl.face_count} 张人脸 · {cl.photo_count} 张照片 · {cl.date_span || "日期未知"} {exSet.size > 0 && <b className="text-red-700">· 已排除 {exSet.size} 张</b>}
                         </span>
                       </div>
 
@@ -416,6 +477,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
               })}
             </div>
           ))}
+          </>}
           <datalist id="known-persons-list">
             {persons.map((p) => <option key={p.id} value={p.name} />)}
           </datalist>

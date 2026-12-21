@@ -1,0 +1,443 @@
+"""Layered Unknown-People Review & Cross-Cluster Similarity Merge Service.
+
+Designed for 130k-500k scale:
+  - Separates high-frequency unknown clusters (face_count >= 2) from singleton noise (~81k 1-face clusters)
+    using the covering index `idx_faces_unassigned_cluster_cover`.
+  - Computes cosine merge candidates across the top-N multi-face clusters directly from existing SQLite
+    embeddings in bounded RAM (< 10 MB) and sub-second latency, honoring persistent `cluster_rejections`
+    keyed by permanent representative face IDs.
+"""
+from __future__ import annotations
+
+from bisect import bisect_right
+from itertools import islice
+import heapq
+import sqlite3
+from typing import Any
+
+import numpy as np
+
+from ..database import Database, now_iso
+
+_VISIBLE = "CROSS JOIN photos p INDEXED BY idx_visible_ids ON p.id=f.photo_id AND p.archived=0"
+_UNASSIGNED = "f.is_background=0 AND f.assignment_source='unassigned' AND f.cluster_id IS NOT NULL"
+_FACE_LIGHT_COLS = (
+    "f.id, f.photo_id, f.x, f.y, f.w, f.h, f.det_score, f.sharpness, f.salience_score, "
+    "f.yaw, f.pitch, f.is_background, f.crop_rel_path, f.person_id, "
+    "f.suggested_person_id, f.cluster_id, f.assignment_source, f.confidence"
+)
+
+
+def _canonical_pair(a: str, b: str) -> tuple[str, str]:
+    return (a, b) if a <= b else (b, a)
+
+
+def cluster_groups_cached(db: Database) -> tuple[tuple[int, int], ...]:
+    """Return cached `(cluster_id, face_count)` tuples sorted DESC by face_count."""
+    visible = _VISIBLE if db.has_archived_photos() else ""
+    scan = f"FROM faces f INDEXED BY idx_faces_unassigned_cluster_cover {visible} WHERE {_UNASSIGNED}"
+
+    def _query(conn: sqlite3.Connection) -> tuple[tuple[int, int], ...]:
+        return tuple(
+            (int(r[0]), int(r[1]))
+            for r in conn.execute(
+                f"SELECT f.cluster_id, COUNT(*) {scan} GROUP BY f.cluster_id ORDER BY COUNT(*) DESC, f.cluster_id"
+            )
+        )
+
+    return db.cached_query("cluster_counts:" + visible, _query, immutable=True)
+
+
+def cluster_tier_stats(db: Database) -> dict[str, int]:
+    """Split unassigned clusters into frequent (>=2 faces) vs singletons (==1 face) in O(K) RAM."""
+    groups = cluster_groups_cached(db)
+    frequent = bisect_right(groups, -2, key=lambda pair: -pair[1])
+    singletons = len(groups) - frequent
+    return {
+        "cluster_count": len(groups),
+        "frequent_cluster_count": frequent,
+        "singleton_cluster_count": singletons,
+    }
+
+
+def enrich_cluster_metadata(db: Database, cluster_ids: list[int]) -> dict[int, dict[str, Any]]:
+    """Fetch photo_count and capture date span for ONLY the displayed page of clusters."""
+    if not cluster_ids:
+        return {}
+    ph = ",".join("?" for _ in cluster_ids)
+    visible = "CROSS JOIN photos p ON p.id=f.photo_id AND p.archived=0"
+    rows = db.fetchall(
+        f"""
+        SELECT f.cluster_id,
+               COUNT(DISTINCT f.photo_id) AS photo_count,
+               MIN(NULLIF(p.captured_at, '')) AS first_at,
+               MAX(NULLIF(p.captured_at, '')) AS last_at
+        FROM faces f INDEXED BY idx_faces_unassigned_cluster_cover
+        {visible}
+        WHERE {_UNASSIGNED} AND f.cluster_id IN ({ph})
+        GROUP BY f.cluster_id
+        """,
+        tuple(cluster_ids),
+    )
+    out: dict[int, dict[str, Any]] = {}
+    for r in rows:
+        first_at = str(r.get("first_at") or "")[:10]
+        last_at = str(r.get("last_at") or "")[:10]
+        span = ""
+        if first_at and last_at:
+            span = first_at if first_at == last_at else f"{first_at} ~ {last_at}"
+        out[int(r["cluster_id"])] = {
+            "photo_count": int(r.get("photo_count") or 0),
+            "first_captured_at": first_at,
+            "last_captured_at": last_at,
+            "date_span": span,
+        }
+    return out
+
+
+def _cluster_rep_face_id(db: Database, cluster_id: int) -> str | None:
+    visible = _VISIBLE if db.has_archived_photos() else ""
+    row = db.fetchone(
+        f"""SELECT f.id FROM faces f INDEXED BY idx_faces_unassigned_cluster_cover {visible}
+            WHERE {_UNASSIGNED} AND f.cluster_id=?
+            ORDER BY f.salience_score DESC, f.id ASC LIMIT 1""",
+        (cluster_id,),
+    )
+    return str(row["id"]) if row else None
+
+
+def find_cluster_merge_candidates(
+    db: Database,
+    *,
+    min_size: int = 2,
+    threshold: float = 0.54,
+    max_clusters: int = 400,
+    samples_per_cluster: int = 8,
+    sample_faces_out: int = 6,
+    limit: int = 30,
+) -> dict[str, Any]:
+    """
+    Find high-similarity pairs among top-N multi-face unassigned clusters using existing embeddings.
+    Only retain the requested number of matches while ranking pairs.
+    """
+    min_size = max(2, int(min_size))
+    threshold = max(0.35, min(0.95, float(threshold)))
+    max_clusters = max(2, min(1000, int(max_clusters)))
+    limit = max(1, min(100, int(limit)))
+
+
+    def _compute(conn: sqlite3.Connection) -> dict[str, Any]:
+        groups = list(islice(cluster_groups_cached(db), max_clusters))
+        groups = [g for g in groups if g[1] >= min_size]
+        if len(groups) < 2:
+            return {"candidates": [], "scanned_clusters": len(groups), "threshold": threshold}
+
+        visible = _VISIBLE if db.has_archived_photos() else ""
+        scan = f"FROM faces f INDEXED BY idx_faces_unassigned_cluster_cover {visible} WHERE {_UNASSIGNED}"
+
+        cids: list[int] = []
+        counts_map: dict[int, int] = {}
+        rep_faces: dict[int, str] = {}
+        centroids: list[np.ndarray] = []
+        dim_expected: int | None = None
+
+        for cid, size in groups:
+            # Fetch top-salience faces with embeddings for this cluster
+            sample_ids = [
+                r[0]
+                for r in conn.execute(
+                    f"SELECT f.id {scan} AND f.cluster_id=? ORDER BY f.salience_score DESC, f.id ASC LIMIT ?",
+                    (cid, samples_per_cluster),
+                ).fetchall()
+            ]
+            if not sample_ids:
+                continue
+            ph = ",".join("?" for _ in sample_ids)
+            emb_rows = conn.execute(
+                f"SELECT id, embedding, embedding_dim, salience_score FROM faces WHERE id IN ({ph}) ORDER BY salience_score DESC, id ASC",
+                tuple(sample_ids),
+            ).fetchall()
+            vecs: list[np.ndarray] = []
+            rep_id = ""
+            for er in emb_rows:
+                if not rep_id:
+                    rep_id = str(er["id"])
+                blob = er["embedding"]
+                dim = int(er["embedding_dim"] or 0)
+                if not blob or not 0 < dim <= 4096 or len(blob) != dim * 4:
+                    continue
+                if dim_expected is None:
+                    dim_expected = dim
+                elif dim != dim_expected:
+                    continue
+                v = np.frombuffer(blob, dtype=np.float32)
+                norm = float(np.linalg.norm(v))
+                if norm > 1e-6 and np.isfinite(v).all():
+                    vecs.append(v / norm)
+            if not vecs or not rep_id:
+                continue
+            mean_v = np.mean(np.stack(vecs, axis=0), axis=0)
+            norm = float(np.linalg.norm(mean_v))
+            if norm <= 1e-6:
+                continue
+            cids.append(cid)
+            counts_map[cid] = size
+            rep_faces[cid] = rep_id
+            centroids.append((mean_v / norm).astype(np.float32))
+
+        if len(centroids) < 2:
+            return {"candidates": [], "scanned_clusters": len(cids), "threshold": threshold}
+
+        mat = np.stack(centroids)
+        sim = mat @ mat.T
+        total = 0
+
+        def pairs():
+            nonlocal total
+            for i, ca in enumerate(cids):
+                ra = rep_faces[ca]
+                rejected = {row[0] for row in conn.execute(
+                    "SELECT rep_face_b FROM cluster_rejections WHERE rep_face_a=? "
+                    "UNION ALL SELECT rep_face_a FROM cluster_rejections WHERE rep_face_b=?", (ra, ra))}
+                for j in np.flatnonzero(sim[i, i+1:] >= threshold) + i + 1:
+                    cb = cids[j]
+                    rb = rep_faces[cb]
+                    if rb not in rejected:
+                        total += 1
+                        yield min(1.0, float(sim[i, j])), ca, cb, ra, rb
+
+        top_pairs = heapq.nsmallest(limit, pairs(), key=lambda t: (
+            -t[0], -(counts_map[t[1]] + counts_map[t[2]]), t[1], t[2]))
+
+        # Batch-load sample faces for involved clusters only
+        involved = sorted({cid for _, ca, cb, _, _ in top_pairs for cid in (ca, cb)})
+        samples_by_cid: dict[int, list[dict[str, Any]]] = {}
+        for cid in involved:
+            s_rows = conn.execute(
+                f"""
+                WITH samples AS MATERIALIZED (
+                    SELECT f.id {scan} AND f.cluster_id=?
+                    ORDER BY f.salience_score DESC, f.id ASC LIMIT ?
+                )
+                SELECT {_FACE_LIGHT_COLS} FROM samples CROSS JOIN faces f ON f.id=samples.id
+                ORDER BY f.salience_score DESC, f.id ASC
+                """,
+                (cid, sample_faces_out),
+            ).fetchall()
+            samples_by_cid[cid] = [
+                {
+                    "id": r["id"],
+                    "photo_id": r["photo_id"],
+                    "x": r["x"],
+                    "y": r["y"],
+                    "w": r["w"],
+                    "h": r["h"],
+                    "det_score": r["det_score"] or 0.0,
+                    "sharpness": r["sharpness"] or 0.0,
+                    "salience_score": r["salience_score"] or 0.0,
+                    "yaw": r["yaw"],
+                    "pitch": r["pitch"],
+                    "is_background": bool(r["is_background"]),
+                    "crop_url": f"/api/people/faces/{r['id']}/crop" if r["crop_rel_path"] else "",
+                    "person_id": r["person_id"],
+                    "suggested_person_id": r["suggested_person_id"],
+                    "cluster_id": r["cluster_id"],
+                    "assignment_source": r["assignment_source"] or "unassigned",
+                    "confidence": r["confidence"] or 0.0,
+                }
+                for r in s_rows
+            ]
+
+        meta_map = enrich_cluster_metadata(db, involved)
+        candidates = []
+        for score, ca, cb, ra, rb in top_pairs:
+            ma = meta_map.get(ca, {})
+            mb = meta_map.get(cb, {})
+            candidates.append({
+                "similarity": round(score, 4),
+                "cluster_a": {
+                    "cluster_id": ca,
+                    "face_count": counts_map[ca],
+                    "photo_count": ma.get("photo_count", 0),
+                    "date_span": ma.get("date_span", ""),
+                    "rep_face_id": ra,
+                    "sample_faces": samples_by_cid.get(ca, []),
+                },
+                "cluster_b": {
+                    "cluster_id": cb,
+                    "face_count": counts_map[cb],
+                    "photo_count": mb.get("photo_count", 0),
+                    "date_span": mb.get("date_span", ""),
+                    "rep_face_id": rb,
+                    "sample_faces": samples_by_cid.get(cb, []),
+                },
+            })
+        return {
+            "candidates": candidates,
+            "total_matches": total,
+            "scanned_clusters": len(cids),
+            "threshold": threshold,
+        }
+
+    cache_key = f"merge_candidates:{min_size}:{threshold:.3f}:{max_clusters}:{limit}:{sample_faces_out}"
+    return db.cached_query(cache_key, _compute)
+
+
+def merge_unknown_clusters(
+    db: Database,
+    *,
+    target_cluster_id: int,
+    source_cluster_id: int,
+    device_id: str,
+    person_name: str = "",
+    role_tag: str = "",
+) -> dict[str, Any]:
+    """Merge two unknown clusters into one cluster, or assign both directly to a named person."""
+    if target_cluster_id == source_cluster_id:
+        raise ValueError("不能合并同一个未命名分组")
+    visible = _VISIBLE if db.has_archived_photos() else ""
+    clean_name = person_name.strip()
+
+    with db.transaction() as conn:
+        src_ids = [
+            str(r[0])
+            for r in conn.execute(
+                f"SELECT f.id FROM faces f INDEXED BY idx_faces_unassigned_cluster_cover {visible} "
+                f"WHERE {_UNASSIGNED} AND f.cluster_id=?",
+                (source_cluster_id,),
+            ).fetchall()
+        ]
+        tgt_ids = [
+            str(r[0])
+            for r in conn.execute(
+                f"SELECT f.id FROM faces f INDEXED BY idx_faces_unassigned_cluster_cover {visible} "
+                f"WHERE {_UNASSIGNED} AND f.cluster_id=?",
+                (target_cluster_id,),
+            ).fetchall()
+        ]
+        if not src_ids or not tgt_ids:
+            raise ValueError("其中一个分组已为空或已被归类，请刷新后重试")
+
+        if clean_name:
+            person = db.get_or_create_person_in(conn, clean_name, role_tag)
+            all_ids = tgt_ids + src_ids
+            for start in range(0, len(all_ids), 500):
+                chunk = all_ids[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                conn.execute(
+                    f"""UPDATE faces
+                        SET person_id=?, suggested_person_id=NULL, cluster_id=NULL,
+                            assignment_source='manual', confidence=1.0
+                        WHERE id IN ({ph})""",
+                    (person["id"], *chunk),
+                )
+            for fid in all_ids:
+                db.add_feedback_in(conn, fid, person["id"], "confirmed")
+            person["cover_face_id"] = db.refresh_person_cover_in(conn, person["id"])
+            db.record_op_in(
+                conn,
+                device_id=device_id,
+                entity_type="cluster",
+                entity_id=person["id"],
+                operation="cluster.name",
+                payload={
+                    "person_id": person["id"],
+                    "name": person["name"],
+                    "role_tag": person["role_tag"],
+                    "assigned_face_ids": sorted(all_ids),
+                    "excluded_face_ids": [],
+                },
+            )
+            return {
+                "mode": "named",
+                "person": person,
+                "assigned": len(all_ids),
+                "target_cluster_id": target_cluster_id,
+                "source_cluster_id": source_cluster_id,
+            }
+
+        # Pure cluster-to-cluster merge: move all faces from source_cluster_id into target_cluster_id
+        for start in range(0, len(src_ids), 500):
+            chunk = src_ids[start : start + 500]
+            ph = ",".join("?" for _ in chunk)
+            conn.execute(
+                f"UPDATE faces SET cluster_id=? WHERE id IN ({ph})",
+                (target_cluster_id, *chunk),
+            )
+        return {
+            "mode": "merged",
+            "target_cluster_id": target_cluster_id,
+            "source_cluster_id": source_cluster_id,
+            "moved_faces": len(src_ids),
+            "total_faces": len(tgt_ids) + len(src_ids),
+        }
+
+
+def reject_cluster_merge(
+    db: Database,
+    *,
+    rep_face_a: str = "",
+    rep_face_b: str = "",
+    cluster_a: int | None = None,
+    cluster_b: int | None = None,
+) -> dict[str, Any]:
+    fa = rep_face_a.strip() or (_cluster_rep_face_id(db, cluster_a) if cluster_a is not None else "") or ""
+    fb = rep_face_b.strip() or (_cluster_rep_face_id(db, cluster_b) if cluster_b is not None else "") or ""
+    if not fa or not fb or fa == fb:
+        raise ValueError("无法定位要拒绝合并的代表人脸")
+    pa, pb = _canonical_pair(fa, fb)
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO cluster_rejections(rep_face_a, rep_face_b, created_at) VALUES (?,?,?)",
+            (pa, pb, now_iso()),
+        )
+    return {"rejected": [pa, pb]}
+
+
+def dismiss_clusters_as_background(
+    db: Database,
+    *,
+    cluster_ids: list[int],
+    device_id: str,
+) -> dict[str, Any]:
+    """Batch-mark all unassigned foreground faces in the selected clusters (e.g. singletons) as passerby."""
+    clean_ids = sorted({int(c) for c in cluster_ids})
+    if not clean_ids:
+        return {"dismissed_clusters": 0, "dismissed_faces": 0}
+    visible = _VISIBLE if db.has_archived_photos() else ""
+    face_ids: list[str] = []
+    matched = set()
+    with db.transaction() as conn:
+        for start in range(0, len(clean_ids), 400):
+            chunk = clean_ids[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT f.id, f.cluster_id FROM faces f INDEXED BY idx_faces_unassigned_cluster_cover {visible} "
+                f"WHERE {_UNASSIGNED} AND f.cluster_id IN ({ph})",
+                tuple(chunk),
+            ).fetchall()
+            matched.update(r[1] for r in rows)
+            face_ids.extend(str(r[0]) for r in rows)
+        for start in range(0, len(face_ids), 500):
+            chunk = face_ids[start : start + 500]
+            ph = ",".join("?" for _ in chunk)
+            conn.execute(
+                f"""UPDATE faces
+                    SET is_background=1, person_id=NULL, suggested_person_id=NULL,
+                        cluster_id=NULL, assignment_source='unassigned', confidence=0.0
+                    WHERE id IN ({ph})""",
+                tuple(chunk),
+            )
+        if face_ids:
+            db.record_op_in(
+                conn,
+                device_id=device_id,
+                entity_type="face",
+                entity_id=face_ids[0],
+                operation="face.batch_action",
+                payload={
+                    "action": "background",
+                    "items": [{"face_id": fid, "person_id": None, "is_background": True} for fid in face_ids],
+                },
+            )
+    return {"dismissed_clusters": len(matched), "dismissed_faces": len(face_ids)}

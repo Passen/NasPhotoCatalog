@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_right
 import sqlite3
 from typing import Annotated, Any, Literal
 
@@ -8,10 +9,12 @@ from fastapi.responses import Response
 from .media import media_response
 from pydantic import BaseModel, Field
 
+from ..services import cluster_review as review
+from ..database import now_iso
 from ..config import config_manager
 from ..models import ClusterOut, FaceBox, PendingItem, PersonOut
 from ..runtime import runtime
-from ..services.face_learning import ActiveFaceLearner, face_learner_scheduler
+from ..services.face_learning import face_learner_scheduler
 
 router = APIRouter(prefix="/api/people", tags=["people"])
 
@@ -73,7 +76,7 @@ def trigger_learning(db, settings, *, retrain: bool, async_retrain: bool):
         return {}
     if async_retrain or db.fetchone("SELECT 1 FROM faces INDEXED BY idx_faces_bg WHERE is_background=0 LIMIT 1 OFFSET 5000"):
         return {"queued": True, **face_learner_scheduler.schedule(db, settings)}
-    return ActiveFaceLearner(db, settings).retrain_and_reclassify()
+    return face_learner_scheduler.run_exclusive(db, settings)
 
 
 @router.get("")
@@ -127,11 +130,7 @@ def _people_snapshot(db):
             SUM(f.assignment_source='manual') AS manual_faces,
             SUM(f.assignment_source='suggested') AS pending_faces,
             (SELECT COUNT(*) FROM faces f INDEXED BY {bg_index} {visible}
-             WHERE f.is_background=1) AS bg_faces,
-            (SELECT COUNT(*) FROM (
-                SELECT 1 FROM faces f INDEXED BY idx_faces_unassigned_cluster_cover {visible}
-                WHERE {_UNASSIGNED} GROUP BY f.cluster_id
-            )) AS cluster_count
+             WHERE f.is_background=1) AS bg_faces
         FROM faces f INDEXED BY {source_index} {visible}
         WHERE f.is_background=0
         """
@@ -145,7 +144,7 @@ def _people_snapshot(db):
             "auto_faces": int(stats.get("auto_faces") or 0),
             "manual_faces": int(stats.get("manual_faces") or 0),
             "pending_faces": int(stats.get("pending_faces") or 0),
-            "cluster_count": int(stats.get("cluster_count") or 0),
+            **review.cluster_tier_stats(db),
             "hard_negatives": rejected,
         },
     }
@@ -165,6 +164,11 @@ def create_person(body: PersonCreate) -> dict[str, Any]:
         raise HTTPException(400, str(exc))
 
 
+def _record(db, conn, operation, entity_id, payload, before=None):
+    db.record_op_in(conn, device_id=config_manager.settings.device_id, operation=operation,
+                    entity_type=operation.split(".")[0], entity_id=entity_id, payload=payload, before=before)
+
+
 class PersonPatch(BaseModel):
     name: str | None = None
     role_tag: str | None = None
@@ -174,23 +178,28 @@ class PersonPatch(BaseModel):
 @router.patch("/{person_id}")
 def update_person(person_id: str, body: PersonPatch) -> dict[str, Any]:
     db = runtime.db
-    existing = db.fetchone("SELECT * FROM persons WHERE id=?", (person_id,))
-    if not existing:
-        raise HTTPException(404, "人物不存在")
-    if body.name is not None:
-        clean = body.name.strip()
-        if not clean:
-            raise HTTPException(400, "姓名不能为空")
+    changes = body.model_dump(exclude_none=True)
+    for field in ("name", "role_tag"):
+        if field in changes:
+            changes[field] = changes[field].strip()
+    if changes.get("name") == "":
+        raise HTTPException(400, "姓名不能为空")
+    if "threshold_override" in changes:
+        value = changes["threshold_override"]
+        changes["threshold_override"] = max(0.35, min(0.92, value)) if value > 0 else None
+    with db.transaction() as conn:
+        row = conn.execute("SELECT * FROM persons WHERE id=?", (person_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "人物不存在")
+        before = {k: row[k] for k in PersonPatch.model_fields}
         try:
-            db.execute("UPDATE persons SET name=? WHERE id=?", (clean, person_id))
+            for field, value in changes.items():
+                conn.execute(f"UPDATE persons SET {field}=? WHERE id=?", (value, person_id))
         except sqlite3.IntegrityError as exc:
             raise HTTPException(409, "已存在同名人物") from exc
-    if body.role_tag is not None:
-        db.execute("UPDATE persons SET role_tag=? WHERE id=?", (body.role_tag.strip(), person_id))
-    if body.threshold_override is not None:
-        val = max(0.35, min(0.92, body.threshold_override)) if body.threshold_override > 0 else None
-        db.execute("UPDATE persons SET threshold_override=? WHERE id=?", (val, person_id))
-    updated = db.fetchone("SELECT * FROM persons WHERE id=?", (person_id,))
+        if changes:
+            _record(db, conn, "person.update", person_id, changes, before)
+        updated = {**row, **changes}
     return _build_person_out(updated).model_dump()  # type: ignore
 
 
@@ -203,8 +212,68 @@ def delete_person(person_id: str, async_retrain: bool = False) -> dict[str, Any]
             (person_id, person_id),
         )
         conn.execute("DELETE FROM persons WHERE id=?", (person_id,))
+        conn.execute("INSERT OR REPLACE INTO tombstones(entity_type,entity_id,deleted_at) VALUES ('person',?,?)",
+                     (person_id, now_iso()))
+        _record(db, conn, "person.delete", person_id, {"person_id": person_id})
     stats = trigger_learning(db, config_manager.settings, retrain=True, async_retrain=async_retrain)
     return {"deleted": person_id, "learning": stats}
+
+
+class ClusterMergeRequest(BaseModel):
+    target_cluster_id: int
+    source_cluster_id: int
+    person_name: str = ""
+    role_tag: str = ""
+    async_retrain: bool = True
+
+
+class RejectClusterMergeRequest(BaseModel):
+    rep_face_a: str = ""
+    rep_face_b: str = ""
+    cluster_a: int | None = None
+    cluster_b: int | None = None
+
+
+class DismissRequest(BaseModel):
+    cluster_ids: list[int]
+    async_retrain: bool = True
+
+
+@router.get("/clusters/merge-candidates")
+def merge_candidates(min_size: int = 2, threshold: float = 0.54, max_clusters: int = 400, limit: int = 30):
+    return review.find_cluster_merge_candidates(runtime.db, min_size=min_size, threshold=threshold,
+                                                max_clusters=max_clusters, limit=limit)
+
+
+@router.post("/clusters/merge")
+def merge_clusters(req: ClusterMergeRequest):
+    try:
+        result = review.merge_unknown_clusters(runtime.db, device_id=config_manager.settings.device_id,
+                                                **req.model_dump(exclude={"async_retrain"}))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if result["mode"] == "named":
+        result["learning"] = trigger_learning(runtime.db, config_manager.settings, retrain=True,
+                                               async_retrain=req.async_retrain)
+    return result
+
+
+@router.post("/clusters/reject-merge")
+def reject_merge(req: RejectClusterMergeRequest):
+    try:
+        return review.reject_cluster_merge(runtime.db, **req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@router.post("/clusters/dismiss")
+def dismiss_clusters(req: DismissRequest):
+    result = review.dismiss_clusters_as_background(runtime.db, cluster_ids=req.cluster_ids,
+                                                   device_id=config_manager.settings.device_id)
+    if result["dismissed_faces"]:
+        result["learning"] = trigger_learning(runtime.db, config_manager.settings, retrain=True,
+                                               async_retrain=req.async_retrain)
+    return result
 
 
 class MergeRequest(BaseModel):
@@ -233,6 +302,10 @@ def merge_persons(target_person_id: str, req: MergeRequest) -> dict[str, Any]:
         conn.execute("UPDATE faces SET suggested_person_id=? WHERE suggested_person_id=?", (target_person_id, req.source_person_id))
         conn.execute("DELETE FROM persons WHERE id=?", (req.source_person_id,))
         db.refresh_person_cover_in(conn, target_person_id)
+        conn.execute("INSERT OR REPLACE INTO person_merges VALUES (?,?,?)",
+                     (req.source_person_id, target_person_id, now_iso()))
+        _record(db, conn, "person.merge", req.source_person_id,
+                {"source_person_id": req.source_person_id, "target_person_id": target_person_id})
     stats = trigger_learning(db, config_manager.settings, retrain=True, async_retrain=req.async_retrain)
     return {"merged_into": target_person_id, "learning": stats}
 
@@ -305,26 +378,29 @@ def list_clusters(
     min_size: int = 1, limit: int = 0, offset: int = 0,
     sample_limit: Annotated[int, Query(ge=1, le=96)] = 48,
     cluster_id: int | None = None,
+    tier: Literal["all", "frequent", "singletons"] = "all",
 ) -> list[dict[str, Any]]:
     db = runtime.db
     visible = _VISIBLE if db.has_archived_photos() else ""
     scan = f"FROM faces f INDEXED BY idx_faces_unassigned_cluster_cover {visible} WHERE {_UNASSIGNED}"
 
-    def counts(conn):
-        return tuple((r[0], r[1]) for r in conn.execute(
-            f"SELECT f.cluster_id, COUNT(*) {scan} GROUP BY f.cluster_id ORDER BY COUNT(*) DESC, f.cluster_id"
-        ))
-
     if cluster_id is not None:
         row = db.fetchone(f"SELECT COUNT(*) AS n {scan} AND f.cluster_id=?", (cluster_id,))
         groups = [(cluster_id, row["n"])] if row and row["n"] >= max(1, min_size) else []
     else:
-        groups = db.cached_query("cluster_counts:" + visible, counts, immutable=True)
-        if min_size > 1:
-            groups = [(cid, n) for cid, n in groups if n >= min_size]
+        groups = review.cluster_groups_cached(db)
+    # Counts are descending. Find tier boundaries without copying 81k singleton tuples.
+    floor = max(min_size, 2 if tier == "frequent" else 1)
+    end = bisect_right(groups, -floor, key=lambda pair: -pair[1])
     start = max(0, offset)
+    if tier == "singletons":
+        start += bisect_right(groups, -2, key=lambda pair: -pair[1])
+    page = groups[start:min(end, start + limit) if limit > 0 else end]
     result = []
-    for cid, size in groups[start:start + limit if limit > 0 else None]:
+    meta = {}
+    for i, (cid, size) in enumerate(page):
+        if i % 400 == 0:
+            meta = review.enrich_cluster_metadata(db, [c for c, _ in page[i:i+400]])
         rows = db.fetchall(
             f"""
             WITH samples AS MATERIALIZED (
@@ -336,26 +412,20 @@ def list_clusters(
             """,
             (cid, sample_limit),
         )
-        if rows:
-            result.append(ClusterOut(cluster_id=cid, face_count=size,
+        if rows and cid in meta:
+            result.append(ClusterOut(cluster_id=cid, face_count=size, photo_count=meta[cid]["photo_count"],
+                                     date_span=meta[cid]["date_span"],
                                      sample_faces=[_row_to_facebox(r) for r in rows]).model_dump())
     return result
 
 
 @router.get("/faces/{face_id}/crop")
 def get_face_crop(face_id: str, request: Request) -> Response:
-    if config_manager.settings.catalog_role == "reader":
-        media = runtime.db.fetchone("SELECT data,sha256 FROM catalog_media WHERE key=?", ("face-" + face_id,))
-        if not media:
-            raise HTTPException(404, "无人物封面")
-        return media_response(request, media=media)
-    row = runtime.db.fetchone("SELECT crop_rel_path FROM visible_faces WHERE id=?", (face_id,))
-    if not row or not row.get("crop_rel_path"):
-        raise HTTPException(404, "人脸缩略图不存在")
-    path = runtime.library_dir / row["crop_rel_path"]
-    if not path.exists():
-        raise HTTPException(404, "人脸缩略图文件缺失")
-    return media_response(request, path=path)
+    db = runtime.db
+    row = db.fetchone("SELECT crop_rel_path FROM visible_faces WHERE id=?", (face_id,))
+    if not row:
+        raise HTTPException(404, "缩略图不存在")
+    return media_response(request, db, "face-" + face_id, row["crop_rel_path"])
 
 
 class AssignFaceRequest(BaseModel):
@@ -400,6 +470,8 @@ def assign_face(face_id: str, req: AssignFaceRequest) -> dict[str, Any]:
         if old_pid and old_pid != person["id"]:
             db.refresh_person_cover_in(conn, old_pid)
         person["cover_face_id"] = db.refresh_person_cover_in(conn, person["id"])
+        _record(db, conn, "face.assign", face_id, {"person_id": person["id"],
+                "person_name": person["name"], "role_tag": person["role_tag"]})
     learning = trigger_learning(db, config_manager.settings, retrain=req.retrain, async_retrain=req.async_retrain)
     return {"face_id": face_id, "person": _build_person_out(person).model_dump(), "learning": learning}
 
@@ -431,6 +503,7 @@ def reject_face(face_id: str, req: RejectFaceRequest | None = None) -> dict[str,
             (face_id,),
         )
         retrain = req.retrain if req else True
+        _record(db, conn, "face.reject", face_id, {"person_id": pid})
         if face["person_id"]:
             db.refresh_person_cover_in(conn, face["person_id"])
     learning = trigger_learning(db, config_manager.settings, retrain=retrain, async_retrain=bool(req and req.async_retrain))
@@ -456,6 +529,7 @@ def toggle_face_background(face_id: str, req: ToggleRequest | None = None) -> di
             )
         else:
             conn.execute("UPDATE faces SET is_background=0 WHERE id=?", (face_id,))
+        _record(db, conn, "face.set_background", face_id, {"is_background": bool(new_bg)})
         if face["person_id"]:
             db.refresh_person_cover_in(conn, face["person_id"])
     learning = trigger_learning(db, config_manager.settings, retrain=True, async_retrain=bool(req and req.async_retrain))
@@ -519,6 +593,10 @@ def name_cluster(cluster_id: int, req: NameClusterRequest) -> dict[str, Any]:
                 db.add_feedback_in(conn, fid, person["id"], "confirmed")
                 assigned_count += 1
         person["cover_face_id"] = db.refresh_person_cover_in(conn, person["id"])
+        _record(db, conn, "cluster.name", person["id"], {
+            "person_id": person["id"], "name": person["name"], "role_tag": person["role_tag"],
+            "assigned_face_ids": sorted(reviewed - excluded), "excluded_face_ids": sorted(excluded),
+        })
     learning = trigger_learning(db, config_manager.settings, retrain=req.retrain, async_retrain=req.async_retrain)
     return {
         "person": _build_person_out(person).model_dump(),
@@ -555,6 +633,7 @@ def set_person_cover(person_id: str, req: PinCoverRequest) -> dict[str, Any]:
             conn.execute("UPDATE persons SET manual_cover_face_id=NULL WHERE id=?", (person_id,))
             db.refresh_person_cover_in(conn, person_id)
         updated = dict(conn.execute("SELECT * FROM persons WHERE id=?", (person_id,)).fetchone())
+        _record(db, conn, "person.set_cover", person_id, {"face_id": req.face_id})
     return _build_person_out(updated).model_dump()
 
 
@@ -577,6 +656,7 @@ def batch_face_action(req: BatchFaceActionRequest) -> dict[str, Any]:
     db = runtime.db
     affected_persons: set[str] = set()
     processed = 0
+    items = []
     with db.transaction() as conn:
         for item in req.items:
             row = conn.execute(
@@ -631,6 +711,12 @@ def batch_face_action(req: BatchFaceActionRequest) -> dict[str, Any]:
                 if old_pid:
                     affected_persons.add(old_pid)
                 processed += 1
+            final = conn.execute("SELECT person_id,is_background FROM faces WHERE id=?", (item.face_id,)).fetchone()
+            items.append({"face_id": item.face_id, "person_id": final["person_id"],
+                          "is_background": bool(final["is_background"]),
+                          "rejected_person_id": rej_pid if req.action == "reject" else None})
+        if items:
+            _record(db, conn, "face.batch_action", items[0]["face_id"], {"action": req.action, "items": items})
         for pid in affected_persons:
             db.refresh_person_cover_in(conn, pid)
     learning = (
@@ -645,4 +731,4 @@ def batch_face_action(req: BatchFaceActionRequest) -> dict[str, Any]:
 def trigger_retrain(background: bool = False, recluster: bool = False) -> dict[str, Any]:
     if background:
         return face_learner_scheduler.schedule(runtime.db, config_manager.settings, debounce_s=0.0, recluster_all=recluster)
-    return ActiveFaceLearner(runtime.db, config_manager.settings).retrain_and_reclassify(recluster_all=recluster)
+    return face_learner_scheduler.run_exclusive(runtime.db, config_manager.settings, recluster_all=recluster)

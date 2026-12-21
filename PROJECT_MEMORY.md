@@ -6,18 +6,19 @@
 
 ## 一、项目定位与核心架构红线
 
-1. **双机协同严格隔离（维护端 `publisher` / 查阅端 `reader`）**
+1. **统一可编辑桌面工作站（去除维护端/查阅端强制割裂，保留零模型轻量运行与可选只读环保开关）**
    - 原片始终留在 NAS / SMB 原路径，**严禁移动、改写或复制用户原片**。
    - 运行中的 SQLite 与 WAL 必须位于各台电脑本机硬盘（严禁放入 SMB 共享）。
-   - 共享索引 v2（`index-manifest.json`、`catalog.jsonl.gz`、`media/*.webp`）严格按字段白名单发布与同步，绝不含原片、人脸向量、反馈表、排除目录或本机密钥。
-   - 查阅端保持完全只读、零模型依赖（打包不得包含 `onnxruntime`、`sklearn`、`scipy`、`.onnx`、`.db` 或本机配置）。
+   - 所有工作站均可查看、命名、纠错、归类、扫描与导出；仅当显式设置 `NAS_CATALOG_READONLY=1` 时退回只读模式。
+   - **独立桌面应用**：`NasPhotoCatalog.exe`（Electron 34.5.8 + Win32 `BackendHost.exe` Job Object 托管），适配无 Edge / 无 WebView2 的 **Windows 10 IoT Enterprise LTSC (10.0.19044)** 与常规 Win10/11，无黑框 CMD、无孤儿 Python 进程。
+   - 共享索引同步支持 v2（向后兼容）与 **v3 多端双向不可变同步**（不可变 `v3/revisions/*.json` + 32 MB `.npcp` 媒体分片包 + 可选模型指纹化 `float16` 向量分片包 + 原子替换 `v3/manifest.json` + 三路自动合并与冲突裁决）。
 2. **零重扫与生产数据保护红线**
-   - 所有数据库索引与表结构迁移必须**平滑原地升级、100% 兼容现有 130,866 张实拍生产库**，严禁要求清空或重扫 NAS 原片。
-   - 生产部署目录 `D:\NasPhotoCatalog-Publisher-win64\NasPhotoCatalog-Publisher\`（含 4.4 GB 生产库）更新前必须有有效备份，且仅替换 `backend/app` 与 `frontend/dist`，绝不动 `library_data/`、`models/`、`config.json`。
+   - 所有数据库索引与表结构迁移必须**平滑原地升级、100% 兼容现有 130,866 张实拍生产库（`nas-publisher-e6024c6e4d8e171f`）**，严禁要求清空或重扫 NAS 原片。
+   - 生产部署目录 `D:\NasPhotoCatalog-Publisher-win64\NasPhotoCatalog-Publisher\`（含 4.4 GB 生产库）更新前必须有有效备份，绝不动 `library_data/`、`models/`、`config.json`。
    - 严禁在仓库、日志或文档中保存任何 GitHub PAT 或私密凭据。
 3. **代码与交付一致性**
    - 修改 `frontend/src` 后必须运行 `npx tsc --noEmit` 与 `npm run build` 同步更新 `frontend/dist`。
-   - 修改 `backend/app` 或 `frontend/dist` 后必须通过全量 `pytest`、Playwright `frontend/tests/nas.cjs` 与 `scripts/build_reader.py --dry-run`。
+   - 修改后端/前端后必须通过全量 `pytest`、Playwright `frontend/tests/nas.cjs` 与真实 `NasPhotoCatalog.exe --smoke-test`。
 
 ---
 
@@ -69,50 +70,54 @@
 - 发布阶段对 `is_background=1` 路人脸默认省略共享裁图媒体（维护端本地完整保留可逆，v2 协议完全兼容），13 万张生产库共享媒体体积直接砍半（**109.6 万 → 54.5 万，立减 50.3% / ~4.2 GB**）。
 - 加固 `batch_face_action(reject)` 防止过期批量操作覆盖并发人工改派。
 
+### 里程碑 5 · Phase D1–D5：统一可编辑桌面应用 + Sync v3 不可变同步 + 分层审核工作台 + 50 万级搜索引擎（2026-12-21 已验收）
+- **Phase D1 · 独立 Windows 桌面应用 (`NasPhotoCatalog.exe`) 与统一可编辑工作站**：
+  - `desktop/supervisor/BackendHost.cs` 编译为 `BackendHost.exe`（`.NET 4.0 /target:winexe`，Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`，零黑框 CMD、无孤儿 Python）；`desktop/main.js`（Electron 34.5.8）提供单实例锁、闪屏页、256-bit `X-Desktop-Token` 鉴权、多屏边界校验窗口状态、托盘与任务护栏、`--smoke-test`。
+  - 统一 `catalog_role="workspace"`（所有工作站均可查看/编辑/扫描/导出，零重扫自动复用旧 `nas-publisher-*` / `nas-reader-*` 目录），仅 `NAS_CATALOG_READONLY=1` 时只读。
+- **Phase D2 · 可靠性止血 + Sync v3 多端双向同步与不可变分片媒体包**：
+  - `catalog.py`：`preview()` 返回 `plan_id`，`publish()` 校验 `plan_id` / 状态漂移（过期或数据变化返回 409），`_sync_v2()` 与 `sync/engine.py` 同步前均校验本机剩余磁盘预算（含 256 MB 安全余量）。
+  - `face_learning.py` & `runtime.py`：每图库统一学习互斥锁 `run_exclusive()` 与 `stop_for(timeout=10.0)` 安全停机屏障，彻底消除导入结束直调与后台防抖线程竞争。
+  - `services/sync/{locking,packs,merge,engine}.py` + `media_store.py`：Win32 `CreateFileW` 独占提交锁、`v3/revisions/*.json` 不可变版本（支持回退）、32 MB `.npcp` 不可变媒体分片包（`MediaStore` 按需 O(1) 校验读取）、可选模型指纹化 `float16` 向量分片包、三路自动合并与显式冲突裁决（`保留本机`/`采用 NAS`）、真差量 SQLite 回放（零 `DELETE FROM photos`、`photo_visual_sigs` 零丢失）、`sync_pushed_photos` 独立增量表（13 万模拟照片单条增量筛选 67 ms）；前端升级统一「双向同步 NAS」+ 启动/空闲轻量更新提醒横幅 + 冲突弹窗 + 历史版本回退。
+- **Phase D3 · 未知人物分层审核工作台 + 61 张失败原片持久化问题清单**：
+  - `services/cluster_review.py` & `PeopleStudio.tsx`：「待命名」升级三段式工作台——默认「高频未知人物」（隐藏 80,679 孤立单脸簇，卡片显示照片数与日期跨度）、基于现有 SQLite 向量质心的「疑似同人合并」（一键合并/合并并命名/永久代表人脸 ID `cluster_rejections` 屏蔽）与「单脸收件箱」（支持批量标为路人）。
+  - `services/issue_tracker.py` & `Modals.tsx`：持久化 `issue_log` 表自动记录导入/解码/识别异常并在修复后自动 `resolved`；新增零重扫「排查未入库/损坏原片」任务（直接接管并浮出生产库历史 61 张解码失败原片）、定向重试、忽略/恢复、Explorer 定位原文件与 UTF-8 BOM CSV 导出。
+- **Phase D4 · 50 万级规模搜索引擎**：
+  - 零重扫新增 `photos.rel_dir` + 覆盖索引 `idx_photos_archived_reldir` + 纯 SQLite 自动维护触发器，`folder_filter` 升级单区间 B-Tree 范围扫描，`directory_counts` 升级覆盖索引流式 `GROUP BY rel_dir COLLATE NOCASE`。
+  - 零重扫构建外部内容表 `photos_fts`（`tokenize='trigram'`）与全链路同步触发器（含 `integrity-check` 验证），3 字以上查询直走 FTS5、1–2 字自动回退 `LIKE`。
+  - `GET /api/photos` 与前端接入 3 字段 `(captured_at, file_name, id)` Keyset 游标分页（深翻页无 `OFFSET`、无重复 `COUNT(*)`）+ 首页 `COUNT(*)` 缓存。
+- **Phase D5 · 便携打包与真机验证**：
+  - 新增 `scripts/build_desktop.py` 构建免安装便携桌面版 `dist-desktop/NasPhotoCatalog-Desktop-win64/`（含 Electron + `BackendHost.exe` + 嵌入式 Python + 后端 + 前端，零私密/数据库泄漏）；已同步原地部署 `NasPhotoCatalog.exe` 至生产便携目录 `D:\NasPhotoCatalog-Publisher-win64\NasPhotoCatalog-Publisher\`（零重扫打开 130,866 张生产库）。
+
 ---
 
 ## 五、全量实测基准与验证汇总（2026-12-21）
 
 ### 1. 130,866 张生产库只读快照实测（4.4 GB DB · 964,831 人脸）
 
-| 指标 | 优化前（生产实测） | 最终版（130k 快照实测） | 提升幅度 |
+| 指标 | 优化前（生产实测） | Phase D1–D5 最终版（130k 真实快照实测） | 提升幅度 |
 |---|---|---|---|
-| 零重扫全量迁移（新索引 + 视觉表 + 媒体哈希列 + 固定封面列） | — | **552 ms**（首次建索引 3.34 s） | 零重扫 |
-| 首页最新倒序列表 `list_photos(sort='desc', limit=120)` | — | **11.0 ms** | 毫秒级 |
-| 点击「人物」聚类 `GET /api/people/clusters` | 6,208 ms 热 / **2–3 分钟** | **195 ms 冷 / 3.9 ms 热** | **1,592×** |
-| 人物统计 `GET /api/people` | 644 ms | **0.08 ms 缓存** | **8,050×** |
-| 目录树统计 `directory_counts(4,851 目录)` | 1,516.5 ms | **0.50 ms 缓存** | **3,033×** |
+| 零重扫原地升级（`rel_dir` 回填 + 索引 + FTS5 全文重建 + 新表） | — | **9.69 s**（首次一次性；后续冷启 **53.3 ms**） | 零重扫 |
+| 13 万行 `photos_fts` `integrity-check` | — | **260.5 ms · 通过** | 100% 一致 |
+| 目录树统计 `directory_counts(4,851 目录)` | 1,516.5 ms | **42.3 ms 冷 / 0.42 ms 缓存** | **35.8× 冷 / 3,610× 热** |
+| 目录筛选 `folder_filter('2004')`（B-Tree 范围扫描） | 全表 `substr` 扫描 | **0.14 ms**（`idx_photos_archived_reldir`） | 百倍级 |
+| 关键词搜索（精确文件名 / 未命中 miss） | `LIKE` 108–111 ms | **FTS5 19.4–22.7 ms** | **4.9–5.6×** |
+| 第 80,000 张深翻页（`OFFSET` vs 3 字段游标） | `OFFSET` 8.3–70.9 ms | **Keyset 游标 0.19 ms**（100% 逐项一致） | **44–373×** |
+| 点击「人物」分层聚类（总 128,779 簇 → 48,100 高频 / 默认隐藏 80,679 单脸） | 6,208 ms 热 / **2–3 分钟** | **158.3 ms 冷 / 0.03 ms 缓存** | **> 1,000×** |
+| Top 20 高频簇照片数与日期跨度补充（覆盖索引） | 642.2 ms（优化前） | **39.75 ms** | **16.2×** |
+| Top 400 簇疑似同人合并检出（41.4 万前景脸，实测检出 7 组，最高 0.785） | — | **211.1 ms 冷 / 0.51 ms 缓存** | 毫秒级 |
 | 聚类命名提交（48 张人脸） | **3 分 36 秒 (216,000 ms)** | **19–23 ms**（+0.00 MB WAL） | **~10,000×** |
-| 后台 41.4 万前景脸流式重算（不重聚无关簇） | ~216 s（全站卡死） | **12.1–13.6 s**（并发读中位 **10.9 ms**） | **16–18×** |
-| 重算内存工作集峰值（WorkingSet） | **4,362 MB**（Private 6.63 GB） | **峰值 280 MB** | **15.6× 降幅** |
-| 单次命名 + 重算 WAL 增量 | **~1,880 MB** | **+24–30 MB** | **60–77× 降幅** |
+| 后台 41.4 万前景脸流式重算（工作集峰值 280 MB） | ~216 s / 4,362 MB RAM | **12.1–13.6 s / 280 MB**（并发读中位 10.9 ms） | **16–18× / 15.6× 省内存** |
 
-### 2. 自动化回归与万张基准
+### 2. 自动化回归与真机桌面自检
 
-- `pytest -v backend\tests`：**80 / 80 通过**（含 `test_people_perf.py` 8 项、`test_phase_b_perf.py` 8 项、`test_phase_c_ux.py` 10 项）。
-- `npx tsc --noEmit` & `npm run build`：0 错误，已生成最新 `frontend/dist`。
-- `scripts/build_reader.py --dry-run`：30 项应用文件通过。
-- Playwright E2E `frontend/tests/nas.cjs`：**6 / 6 通过**（含 10,000 张虚拟网格 `< 150` DOM 卡片实测）。
-- 万张全链路基准（`benchmark_nas.py --sync` + `benchmark_visual.py`）：10k 无变化同步 `559 ms → 1.6 ms`、发布提速 26%、同步提速 21%、以图搜图 10k 暖查询 Publisher `103.6 ms` / Reader `82.9 ms`。
+- `pytest -q backend\tests`：**101 / 101 通过**（含 D1 统一工作站、D2 Sync v3 / `plan_id` / 磁盘预算 / 学习互斥、D3 分层审核 / 问题清单、D4 FTS5 / `rel_dir` / 游标分页全套单测）。
+- `npx tsc --noEmit` & `npm run build`：0 错误，已更新 `frontend/dist`。
+- Playwright E2E `frontend/tests/nas.cjs`：**6 / 6 通过**（覆盖统一双向同步、分层待命名、问题原片清单、多目录与 10,000 张虚拟网格）。
+- **Win10 IoT Enterprise LTSC (10.0.19044，无 Edge / 无 WebView2) 桌面真机实启自检**：`dist-desktop/NasPhotoCatalog-Desktop-win64/NasPhotoCatalog.exe --smoke-test` **退出码 0（约 5.1 s，无黑框 CMD、无孤儿 Python 进程）**。
 
 ---
 
-## 六、下一阶段演进路线（源自 GPT 制作人二次审计，面向 13 万 → 50 万张规模）
+## 六、后续可选演进（已归档当前主目标，余下为长期增强）
 
-> 完整审计报告见会话产物 `nas_photo_catalog_producer_reaudit.md`。核心原则：**新增 100 张照片、改 1 个人名、恢复一次中断，都不应付出重处理整个历史库的代价。**
-
-1. **P0 · 发布与并发可靠性**：
-   - 发布确认引入 `plan_id` + 删除量摘要校验（防止预览过期后静默偏离确认内容）；
-   - Reader 同步提交前检查本机剩余磁盘空间预算；
-   - 统一学习调度互斥（消除导入结束直调与后台学习器竞争，切库等待失败时阻断旧生命周期）；
-   - 不可变版本发布协议（断电/强杀不留混合版本，支持回退上一版）。
-2. **P1 · 50 万级规模与核心效率**：
-   - **持久化失败原片问题清单（`issue_log`）**：接管并逐张管理生产库已有的 **61 张解码失败原片**，支持复制路径/忽略/定向重试；
-   - **未知人物分层审核中心**：默认隐藏 8.1 万单脸孤立簇（保留独立收件箱），基于现有 embedding 建立簇代表索引提供「高频未知人物」与「疑似同人合并候选」；
-   - **搜索与深分页重构**：FTS5 全文检索 + 规范化 `rel_dir` 索引列 + `(captured_at, file_name, id)` 游标分页；
-   - **Reader 真正差量关系同步**：按实体变更版本做 `UPSERT` / 定向 `DELETE`，告别改一个人名整表重建；
-   - **本地分桶缓存 + NAS 不可变媒体包**（64–256 MB 包替代百万扁平小文件）+ 视觉搜索后台补签与单矩阵内存掩码。
-3. **P2 · 产品完成度**：
-   - Reader 启动轻量检测新索引并温和提示增量更新；
-   - 年→月时间轴快速跳转 + 人物别名/部门/分组档案 + 导出完整清单报告；
-   - 非开发者可视化「资料库健康与维护中心」（空间分析、孤儿隔离清理、安全备份、空闲定时增量扫描）。
+1. **真实多机 SMB 网络压测**：在两台连接 `\\YZ_Photo\一中图库` 的真实办公电脑上实测 Sync v3 并发冲突裁决、SMB 断网恢复与大索引增量 `.npcp` 分片同步；同时在生产工作台点击一次「排查未入库/损坏原片」接管历史 61 张失败原片。
+2. **长期产品增强（P2）**：年→月时间轴快速跳转、人物别名/部门分组档案、定时空闲增量扫描与可视化空间回收中心。

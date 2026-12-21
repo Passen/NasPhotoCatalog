@@ -21,7 +21,7 @@ with tempfile.TemporaryDirectory(prefix='npc-ui-') as d:
     (root / 'day').mkdir(parents=True)
     cfg.write_text(json.dumps({
         'library_dir': str(tmp / 'lib'),
-        'catalog_role': 'publisher',
+        'catalog_role': 'workspace',
         'photo_root': str(tmp / 'other'),
         'index_share': str(tmp / 'other' / '_NasPhotoCatalog'),
     }), encoding='utf-8')
@@ -123,28 +123,47 @@ async function run() {
     await page.keyboard.press('Escape')
     await viewer.waitFor({ state: 'hidden' })
 
-    await btn('保存到 NAS').click({ timeout: 30000 })
-    const dialog = page.getByRole('dialog', { name: '确认保存到 NAS' })
-    await dialog.waitFor()
-    assert.match(await dialog.innerText(), /预计 NAS 总占用空间[\s\S]*MB[\s\S]*本次增量写入/)
+    await idle()
+    await btn('设置').click()
+    await btn('资料库健康 · 问题原片').click()
+    await btn('排查未入库/损坏原片').waitFor()
+    const audited = page.waitForResponse(r=>r.url().endsWith('/issues/audit'))
+    await btn('排查未入库/损坏原片').click()
+    assert.ok((await audited).ok())
+    await page.getByRole('dialog').getByText(/已核对 1 组原片/).waitFor()
+    await btn('关闭').click()
+    const frequent = page.waitForResponse(r=>r.url().includes('/clusters?tier=frequent'))
+    await page.locator('.sidebar nav button').filter({hasText:'人物'}).click()
+    assert.deepEqual(await (await frequent).json(), [])
+    await page.locator('.review-tabs [aria-pressed=true]').filter({hasText:'高频未知人物'}).waitFor()
+    await btn('疑似同人合并').click()
+    await page.getByText('暂无疑似同人分组').waitFor()
+    await page.locator('.review-tabs button').filter({hasText:'单脸收件箱'}).click()
+    await page.getByLabel('全选当前页').check()
+    await btn('批量标为路人 (1)').waitFor()
+    await btn('NAS 图库').click()
+
+    const preview = async () => {
+      await btn('设置').click()
+      await btn('高级兼容 · 发布 v2 索引').click()
+      const dialog = page.getByRole('dialog', { name: '确认保存到 NAS' })
+      await dialog.waitFor()
+      return dialog.innerText()
+    }
+    assert.match(await preview(), /预计 NAS 总占用空间[\s\S]*MB[\s\S]*本次增量写入/)
     assert.ok(!fs.existsSync(share))
     await btn('取消').click()
     assert.ok(!fs.existsSync(share))
-
-    await btn('保存到 NAS').click()
-    const published = page.waitForResponse((r) => r.url().endsWith('/catalog/publish'))
-    await btn('确认保存').click()
-    assert.ok((await published).ok())
-    const manifest = JSON.parse(fs.readFileSync(path.join(share, 'index-manifest.json'), 'utf8'))
-    assert.equal(manifest.version, 2)
-    assert.equal(manifest.photos, 1)
-
-    await btn('保存到 NAS').click()
-    await dialog.waitFor()
-    assert.match(await dialog.innerText(), /新增或更新 0\s+复用 2/)
-    await btn('取消').click()
-    assert.deepEqual(errors, [])
-    console.log('NAS setup, read-only size preview, confirmation and incremental reuse OK')
+    const sync = async () => {
+      const response = page.waitForResponse(r => r.url().endsWith('/sync/run'))
+      await page.getByRole('button', {name:/^双向同步 NAS/}).click()
+      const result = await response
+      assert.ok(result.ok(),await result.text())
+      return result.json()
+    }
+    assert.ok((await sync()).bootstrapped_remote)
+    assert.ok((await sync()).unchanged)
+    console.log('NAS setup, issue list, layered review, bootstrap and unchanged sync OK')
 
     // Whole-root discovered folder remove, persist, skip, restore and retain original bytes
     await idle()
@@ -178,7 +197,7 @@ async function run() {
     }
     const selectRoot = async (role) => {
       const r = await page.request.patch(url + '/api/system/settings', {
-        data: { catalog_role: role, photo_root: multi, index_share: path.join(multi, '_NasPhotoCatalog') },
+        data: { library_dir: path.join(temp, role), catalog_role: 'workspace', photo_root: multi, index_share: path.join(multi, '_NasPhotoCatalog') },
       })
       assert.ok(r.ok(), await r.text())
       await page.reload()
@@ -291,10 +310,7 @@ async function run() {
     await untilCount(2)
     assert.ok(fs.existsSync(path.join(multi, '备用', '2.jpg')))
 
-    await btn('保存到 NAS').click()
-    const transfer = page.waitForResponse((r) => r.url().endsWith('/catalog/publish'))
-    await btn('确认保存').click()
-    assert.ok((await transfer).ok())
+    assert.ok((await sync()).bootstrapped_remote)
 
     await page.route(/\/api\/photos\?/, async (route) => {
       const u = new URL(route.request().url())
@@ -302,7 +318,7 @@ async function run() {
       await route.continue({ url: u.toString() })
     })
     await selectRoot('reader')
-    await btn('同步索引').click()
+    assert.ok((await sync()).bootstrapped_local)
     await page.locator('button.more').click()
     await untilCount(2)
     await page.locator('.photo-open').last().click()
@@ -311,7 +327,7 @@ async function run() {
     await viewer.waitFor({ state: 'hidden' })
     await untilCount(1)
     assert.equal(await page.locator('.photo-open img').getAttribute('alt'), '1.jpg')
-    assert.equal(await page.locator('.scope-actions,.source-add').count(), 0)
+    assert.ok(await page.locator('.scope-actions,.source-add').count() > 0)
 
     await page.locator('.sidebar nav button').filter({ hasText: '人物' }).click()
     const wallResult = page.waitForResponse((r) => r.url().includes('/api/photos?') && r.url().includes('person_ids='))
@@ -338,13 +354,13 @@ async function run() {
     await badge.waitFor({state:'detached'})
     await page.locator('.photo-open').click()
     await viewer.waitFor()
-    assert.equal(await page.locator('.nas-face-pane').count(), 0)
+    assert.ok(await page.locator('.nas-face-pane').count() > 0)
     await page.keyboard.press('Escape')
     await page.locator('.sidebar nav button').filter({ hasText: '人物' }).click()
     await page.locator('.person-wall-open').waitFor()
-    assert.equal(await page.locator('.person-wall-audit,.people-head button').count(), 0)
+    assert.ok(await page.locator('.person-wall-audit,.people-head button').count() > 0)
     assert.deepEqual(errors, [])
-    console.log('NAS multiple sources, tag, refresh, fixed export selection, remove, read-only wall and directory filters OK')
+    console.log('NAS multiple sources, tag, refresh, fixed export selection, remove, editable wall and directory filters OK')
 
     const sample = (await (await page.request.get(url + '/api/photos?limit=1')).json()).items[0]
     const items = Array.from({ length: 10000 }, (_, i) => ({

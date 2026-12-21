@@ -100,6 +100,7 @@ def test_snapshot_reader_offline(client, gallery, tmp_path, monkeypatch):
     assert not db.fetchone("SELECT 1 FROM photo_visual_sigs WHERE photo_id=?", (pid,))
     rebuilt = query(client, jpg(new_image)).raise_for_status().json()
     assert rebuilt["items"][0]["id"] == pid and rebuilt["items"][0]["similarity"] >= .88
+    monkeypatch.setenv("NAS_CATALOG_READONLY", "1")
     assert client.post("/api/photos/import", json={}).status_code == 403
     assert client.post("/api/system/catalog/publish").status_code == 403
     assert query(client, data, headers={"Origin": "https://example.org"}).status_code == 403
@@ -147,7 +148,7 @@ def test_bounded_in_memory_upload(client, gallery, tmp_path, monkeypatch):
 
 def test_reader_dependencies_and_manifest(tmp_path):
     root = Path(__file__).resolve().parents[2]
-    env = dict(os.environ, NAS_CATALOG_READER="1", NAS_CATALOG_CONFIG=str(tmp_path / "reader.json"),
+    env = dict(os.environ, NAS_CATALOG_READONLY="1", NAS_CATALOG_CONFIG=str(tmp_path / "reader.json"),
                PYTHONPATH=str(root / "backend"))
     probe = """import sys
 def guard(event,args):

@@ -37,7 +37,7 @@ def test_cluster_page_plan_and_samples(client):
     assert people.list_clusters(cluster_id=7, sample_limit=2) == page
     assert people.list_clusters(offset=1)[0]["cluster_id"] == 3
     scans = [sql for sql in trace if "idx_faces_unassigned_cluster_cover" in sql]
-    assert len(scans) == 2
+    assert len(scans) == 3  # cluster_counts + enrich_cluster_metadata + top samples all use covering index
     for sql in scans:
         plan = [r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql)]
         assert any("idx_faces_unassigned_cluster_cover" in line for line in plan)

@@ -63,6 +63,8 @@ class PersonOut(BaseModel):
 class ClusterOut(BaseModel):
     cluster_id: int
     face_count: int
+    photo_count: int = 0
+    date_span: str = ""
     sample_faces: list[FaceBox]
 
 

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+from fastapi.responses import StreamingResponse
+from ..services import issue_tracker
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
@@ -11,7 +13,7 @@ from ..config import AppSettings, config_manager, is_reader_env
 from ..runtime import runtime
 from ..services.face_learning import face_learner_scheduler
 from .people import trigger_learning
-from ..services import catalog, folder_picker, nas_folders
+from ..services import catalog, sync, folder_picker, nas_folders
 from ..services.jobs import job_manager
 from ..services.library import preview_cache
 
@@ -21,33 +23,42 @@ router = APIRouter(prefix="/api/system", tags=["system"])
 @router.get("/info")
 def get_system_info(load_engines: bool = True) -> dict[str, Any]:
     db = runtime.db
-    role = config_manager.settings.catalog_role
+    settings = config_manager.settings
     photo_count = int((db.fetchone("SELECT COUNT(*) AS c FROM visible_photos") or {"c": 0})["c"])
     person_count = int((db.fetchone("SELECT COUNT(*) AS c FROM nas_people") or {"c": 0})["c"])
     pending_analysis_count = (
         int((db.fetchone("SELECT COUNT(*) AS c FROM photos WHERE archived=0 AND scanned=0") or {"c": 0})["c"])
-        if role == "publisher"
-        else 0
     )
-    if role == "reader":
+    if settings.is_readonly:
         face = {"ready": False, "backend": "NAS 人物索引", "provider": "只读", "embedding_dim": 0}
     elif load_engines or runtime._face_engine is not None:
-        face = runtime.face_engine.status()
+        try:
+            face = runtime.face_engine.status()
+        except Exception as exc:
+            face = {"ready": False, "error": str(exc), "backend": "", "provider": "", "embedding_dim": 0}
     else:
         face = {"ready": False, "deferred": True, "backend": "", "provider": "", "embedding_dim": 0}
 
     return {
         "settings": config_manager.settings.client_settings(),
+        "desktop_mode": os.getenv("NAS_CATALOG_DESKTOP") == "1",
+        "ai_available": bool(face.get("ready")),
         "reader_only": is_reader_env(),
         "face_engine": face,
         "library_stats": {
+            "open_issues_count": db.open_issues_count(),
+            "pending_ops_count": db.pending_ops_count(),
+            "open_conflicts_count": db.open_conflicts_count(),
+            "sync_revision": db.sync_base_revision(),
+            "device_name": settings.device_name,
+            "active_dir": str(runtime.library_dir),
             "learning_status": face_learner_scheduler.status(runtime.library_dir),
             "library_dir": str(runtime.library_dir),
             "photo_count": photo_count,
             "person_count": person_count,
             "pending_analysis_count": pending_analysis_count,
-            "excluded_folders": nas_folders.read_scope(db).get("excluded", []) if role == "publisher" else [],
-            "empty_removal": role == "publisher" and not photo_count and bool(
+            "excluded_folders": nas_folders.read_scope(db).get("excluded", []),
+            "empty_removal": not photo_count and bool(
                 db.fetchone(
                     "SELECT 1 FROM nas_state WHERE key='empty_removal' AND value=?",
                     (config_manager.settings.index_share,),
@@ -65,13 +76,15 @@ def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
         raise HTTPException(400, "原片根目录无效")
     setup_scope = "nas_source_folders" in patch
     if setup_scope:
-        if current.catalog_role != "publisher" or patch.get("catalog_role", "publisher") != "publisher":
+        if current.is_readonly:
             raise HTTPException(403, "只有维护端能配置索引子目录")
         if Path(photo_root) == Path(current.photo_root) and (
             current.nas_source_folders or runtime.db.fetchone("SELECT 1 FROM visible_photos LIMIT 1")
         ):
             raise HTTPException(409, "请使用已索引目录中的添加或移出操作")
-    elif Path(photo_root) != Path(current.photo_root):
+    elif (Path(photo_root) != Path(current.photo_root)
+          or patch.get("library_dir", current.library_dir) != current.library_dir
+          or patch.get("workspace_dir", current.workspace_dir) != current.workspace_dir):
         patch["nas_source_folders"] = []
     if is_reader_env() and patch.get("catalog_role", "reader") != "reader":
         raise HTTPException(403, "查阅版仅支持同步、检索和导出")
@@ -84,7 +97,7 @@ def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("工作目录必须在本机硬盘，不能放在 NAS 上")
         if not all(Path(p).is_absolute() for p in (candidate.photo_root, candidate.index_share)):
             raise ValueError("原片和共享索引目录需要完整路径")
-        if candidate.catalog_role == "publisher" and Path(candidate.photo_root).is_relative_to(Path(candidate.index_share)):
+        if Path(candidate.photo_root).is_relative_to(Path(candidate.index_share)):
             raise ValueError("索引目录会被排除扫描，请选择原片目录下的专用子目录或独立共享目录")
         if any(".." in Path(s).parts for s in (candidate.photo_root, candidate.index_share)):
             raise ValueError("路径不能包含上级目录")
@@ -94,11 +107,12 @@ def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
             if Path(candidate.library_dir).is_relative_to(Path(folder)):
                 raise ValueError("本机工作目录不能位于共享目录下")
         if candidate.active_dir != runtime.library_dir:
+            if not face_learner_scheduler.stop_for(runtime.library_dir, timeout=10.0):
+                raise HTTPException(409, "人脸学习尚未停止，请稍后切换工作库")
             candidate.active_dir.mkdir(parents=True, exist_ok=True)
         previous = current
         if (
             candidate.active_dir != previous.active_dir
-            and previous.catalog_role == "publisher"
             and previous.nas_source_folders
             and not nas_folders.read_scope(runtime.db)
         ):
@@ -109,7 +123,7 @@ def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
         db = runtime.db
         if previous.active_dir != updated.active_dir:
             job_manager.clear_finished()
-        if updated.catalog_role == "publisher":
+        if not updated.is_readonly:
             if setup_scope:
                 with db.transaction() as conn:
                     nas_folders.save_scope(conn, updated.nas_source_folders or None, [])
@@ -144,7 +158,7 @@ def manage_folder(action: str, req: FolderAction) -> dict[str, Any]:
     from .photos import start_import_folder
 
     settings = config_manager.settings
-    if settings.catalog_role != "publisher":
+    if settings.is_readonly:
         raise HTTPException(403, "只有维护端能管理索引目录")
     root = Path(settings.photo_root)
     share = Path(settings.index_share)
@@ -185,8 +199,8 @@ def manage_folder(action: str, req: FolderAction) -> dict[str, Any]:
             excluded = [f for f in excluded if not Path(f).is_relative_to(Path(match))]
             if root_mode or match not in folders:
                 excluded.append(match)
-            face_learner_scheduler.cancel_for(runtime.library_dir)
-            face_learner_scheduler.wait_idle(2.0)
+            if not face_learner_scheduler.stop_for(runtime.library_dir, timeout=10.0):
+                raise HTTPException(409, "人脸学习尚未停止，请稍后再移除目录")
             count = nas_folders.change_scope(
                 config_manager,
                 runtime.db,
@@ -208,8 +222,8 @@ def manage_folder(action: str, req: FolderAction) -> dict[str, Any]:
 @router.get("/catalog/preview")
 def preview_catalog() -> dict[str, Any]:
     settings = config_manager.settings
-    if settings.catalog_role != "publisher":
-        raise HTTPException(403, "仅维护端可以估算索引大小")
+    if settings.is_readonly:
+        raise HTTPException(403, "当前工作站为只读模式")
     try:
         return catalog.preview(runtime.db, settings)
     except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -226,17 +240,21 @@ def cancel_catalog():
     return {"cancelled": catalog.cancel_transfer()}
 
 @router.post("/catalog/{action}")
-def transfer_catalog(action: str) -> dict[str, Any]:
+def transfer_catalog(action: str, plan_id: str | None = None) -> dict[str, Any]:
     settings = config_manager.settings
-    if (settings.catalog_role, action) not in {("publisher", "publish"), ("reader", "sync")}:
+    if action not in {"publish", "sync"}:
+        raise HTTPException(404, "未知操作")
+    if settings.is_readonly and action == "publish":
         raise HTTPException(403, "当前电脑角色不允许该操作")
     try:
         if action == "publish":
-            return catalog.publish(runtime.db, settings)
+            return catalog.publish(runtime.db, settings, expected_plan_id=plan_id)
         info = catalog.sync(runtime.db, settings)
         if not info.get("unchanged"):
             preview_cache.clear()
         return info
+    except catalog.PublishPlanMismatch as exc:
+        raise HTTPException(409, str(exc)) from exc
     except Exception as exc:
         hint = (
             "恢复连接后请重新保存到 NAS，再通知查阅端同步"
@@ -250,7 +268,7 @@ def transfer_catalog(action: str) -> dict[str, Any]:
 def pick_folder(title: str = "选择文件夹", initial: str = "") -> dict[str, Any]:
     try:
         if initial:
-            if config_manager.settings.catalog_role != "publisher":
+            if config_manager.settings.is_readonly:
                 raise HTTPException(403, "仅维护端可指定 NAS 起始目录")
             if not Path(initial).is_absolute() or ".." in Path(initial).parts:
                 raise HTTPException(400, "请填写完整的原片根目录")
@@ -291,3 +309,219 @@ def get_job(job_id: str) -> dict[str, Any]:
 @router.post("/jobs/{job_id}/cancel")
 def cancel_job(job_id: str) -> dict[str, Any]:
     return {"cancelled": job_manager.cancel(job_id)}
+
+@router.get("/status")
+def desktop_status():
+    job = next((j for j in job_manager.list_recent() if j.status in ("queued", "running")), None)
+    return {"busy": job_manager.busy(), "job": job, "transfer": catalog.get_transfer_progress(),
+            "learning": face_learner_scheduler.status(runtime.library_dir)}
+
+
+@router.post("/shutdown")
+def shutdown():
+    if os.getenv("NAS_CATALOG_DESKTOP") != "1":
+        raise HTTPException(403, "仅桌面应用可退出")
+    from ..main import trigger_shutdown
+
+    if catalog.get_transfer_progress()["active"] and not catalog.cancel_transfer():
+        raise HTTPException(409, "正在提交索引，请稍后退出")
+    for job in job_manager.list_recent():
+        if job.status in ("queued", "running"):
+            job_manager.cancel(job.id)
+    face_learner_scheduler.cancel_for(None)
+    trigger_shutdown()
+    return {"ok": True}
+
+
+class SyncRequest(BaseModel):
+    include_embeddings: bool | None = None
+
+
+class ConflictRequest(BaseModel):
+    choice: Literal["keep_local", "keep_remote"]
+
+
+class RollbackRequest(BaseModel):
+    revision: int
+
+
+def _sync_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except Exception as exc:
+        raise HTTPException(409, f"NAS 同步操作失败：{exc}") from exc
+
+
+def _writable_settings():
+    settings = config_manager.settings
+    if settings.is_readonly:
+        raise HTTPException(403, "只读模式无法修改同步数据")
+    return settings
+
+
+@router.get("/sync/check")
+def check_sync():
+    return _sync_call(sync.check_remote_status, runtime.db, config_manager.settings)
+
+
+@router.post("/sync/run")
+def run_sync(body: SyncRequest | None = None):
+    settings = _writable_settings()
+    result = _sync_call(sync.sync_bidirectional, runtime.db, settings,
+                        include_embeddings=body.include_embeddings if body else None)
+    if result.get("pulled_ops") or result.get("bootstrapped_local") or result.get("downloaded_media"):
+        preview_cache.clear()
+    return result
+
+
+@router.get("/sync/conflicts")
+def sync_conflicts():
+    return {"conflicts": sync.list_conflicts(runtime.db, only_open=True)}
+
+
+@router.post("/sync/conflicts/{conflict_id}/resolve")
+def resolve_sync_conflict(conflict_id: str, body: ConflictRequest):
+    _writable_settings()
+    result = _sync_call(sync.resolve_conflict, runtime.db, conflict_id, body.choice)
+    preview_cache.clear()
+    return result
+
+
+@router.get("/sync/revisions")
+def sync_revisions():
+    return {"revisions": _sync_call(sync.list_revisions, config_manager.settings)}
+
+
+@router.post("/sync/rollback")
+def rollback_sync(body: RollbackRequest):
+    return _sync_call(sync.rollback_revision, runtime.db, _writable_settings(), body.revision)
+
+
+class IssueStatus(BaseModel):
+    status: Literal["open", "ignored", "resolved"]
+
+
+class IssueRetry(BaseModel):
+    issue_ids: list[str] = []
+
+
+@router.get("/issues")
+def issues(status: str = "open", category: str = "", q: str = "", limit: int = 200, offset: int = 0):
+    return runtime.db.list_issues(status=status, category=category, q=q, limit=limit, offset=offset)
+
+
+@router.get("/issues/export.csv")
+def issue_export(status: str = "all", category: str = ""):
+    return StreamingResponse(issue_tracker.csv_chunks(runtime.db, status=status, category=category),
+                             media_type="text/csv", headers={"Content-Disposition": 'attachment; filename="issues.csv"'})
+
+
+@router.post("/issues/audit")
+def audit_issues():
+    def work(job, cancel):
+        result = issue_tracker.audit_unindexed_originals(
+            runtime.db, config_manager.settings, cancel_ev=cancel,
+            progress_cb=lambda i, n, msg: job_manager.update(job, i, n, msg))
+
+        count = result["probed"]
+        job_manager.update(job, count, count, f"已核对 {result['scanned_pairs']} 组原片，发现 {count} 组未入库")
+        return result
+
+    return job_manager.start("audit_issues", work, "正在核对原片目录").model_dump()
+
+
+@router.post("/issues/{issue_id}/status")
+def change_issue(issue_id: str, req: IssueStatus):
+    try:
+        return runtime.db.set_issue_status(issue_id, req.status)
+    except KeyError as exc:
+        raise HTTPException(404, "问题记录不存在") from exc
+
+
+def _issue_path(rel: str) -> Path:
+    root = Path(config_manager.settings.photo_root)
+    path = root / rel
+    if not rel or Path(rel).anchor or ".." in Path(rel).parts or not root.is_absolute():
+        raise ValueError("无效原片路径")
+    current = root
+    for part in Path(rel).parts:
+        current /= part
+        if current.is_symlink() or getattr(current.lstat(), "st_file_attributes", 0) & 1024:
+            raise ValueError("不支持链接路径")
+    if not path.resolve(strict=True).is_relative_to(root.resolve()) or not path.is_file():
+        raise ValueError("无效原片路径")
+    return path
+
+
+@router.post("/issues/{issue_id}/reveal")
+def reveal_issue(issue_id: str):
+    row = runtime.db.fetchone("SELECT rel_path FROM issue_log WHERE id=?", (issue_id,))
+    if not row:
+        raise HTTPException(404, "问题记录不存在")
+    try:
+        folder_picker.reveal_in_explorer(_issue_path(row["rel_path"]))
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True}
+
+
+@router.post("/issues/retry")
+def retry_issues(req: IssueRetry):
+    from .photos import _index_nas_pair_fast, _analyze_nas_photo
+    from ..services.library import JPG_EXTS, RAW_EXTS
+
+    def work(job, cancel):
+        db = runtime.db
+        root = Path(config_manager.settings.photo_root)
+        ids = list(dict.fromkeys(req.issue_ids)) or [
+            row["id"] for row in db.fetchall("SELECT id FROM issue_log WHERE status='open'")]
+        resolved = failed = analyzed = 0
+        for i, iid in enumerate(ids, 1):
+            if cancel.is_set():
+                break
+            row = db.fetchone("SELECT * FROM issue_log WHERE id=?", (iid,))
+            if not row:
+                failed += 1
+                continue
+            rel = row["rel_path"]
+            pid = row["photo_id"]
+            job_manager.update(job, i-1, len(ids), f"重试 {i}/{len(ids)} · {row['file_name']}")
+            path = None
+            try:
+                path = _issue_path(rel)
+                scan = True
+                if not pid or not db.fetchone("SELECT 1 FROM visible_photos WHERE id=?", (pid,)):
+                    ext = path.suffix.lower()
+                    if ext not in JPG_EXTS | RAW_EXTS:
+                        raise ValueError("不支持的原片格式")
+                    jpg, raw = (path, None) if ext in JPG_EXTS else (None, path)
+                    if jpg:
+                        for suffix in sorted(RAW_EXTS):
+                            other = jpg.with_suffix(suffix)
+                            if other.is_file():
+                                raw = _issue_path(other.relative_to(root).as_posix())
+                                break
+                    event = path.parent.relative_to(root)
+                    pid, _, scan = _index_nas_pair_fast(jpg, raw, event.as_posix() if event.parts else root.name)
+                if scan:
+                    _analyze_nas_photo(pid)
+                    analyzed += 1
+                db.execute("UPDATE issue_log SET retry_count=retry_count+1 WHERE id=?", (iid,))
+                db.resolve_issue(rel_path=rel, photo_id=pid)
+                resolved += 1
+            except Exception as exc:
+                failed += 1
+                size, stamp = issue_tracker._safe_stat(path)
+                category = issue_tracker.classify_error(exc)
+                if path and not size:
+                    category = "empty_file"
+                elif pid and category == "import_failed":
+                    category = "analysis_failed"
+                db.record_issue(rel, row["file_name"], category, str(exc), photo_id=pid,
+                                file_size=size, mtime_ns=stamp)
+        if analyzed and not cancel.is_set():
+            face_learner_scheduler.run_exclusive(db, config_manager.settings, cancel_ev=cancel)
+        job_manager.update(job, resolved + failed, len(ids), f"重试完成，恢复 {resolved} 项，失败 {failed} 项")
+        return {"resolved": resolved, "failed": failed, "analyzed": analyzed}
+
+    return job_manager.start("retry_issues", work, "正在重试原片").model_dump()

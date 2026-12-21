@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Check, Cpu, Loader2, Sliders, X } from 'lucide-react'
 import { api } from '../api'
-import type { JobState, PersonOut, PhotoSummary, SystemInfo } from '../types'
+import type { IssuePage, IssueStatus, SyncRevision, SyncConflict, JobState, PersonOut, PhotoSummary, SystemInfo } from '../types'
 
 export function Sheet({ onClose, children }: { onClose: () => void; children: React.ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null)
@@ -135,6 +135,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           <h3 id="sheet-title" className="font-semibold text-base">
             {single ? '导出当前原片' : '批量导出 NAS 原片'}
           </h3>
+
           <button onClick={onClose} aria-label="关闭" className="icon-control"><X size={18} /></button>
         </div>
         <div className="p-5 space-y-4 text-sm">
@@ -191,14 +192,34 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 }
 
 interface SettingsModalProps {
+  onIssues:()=>void
+  canPublish: boolean
+  onPublish: () => void
   sysInfo: SystemInfo
   onClose: () => void
   onSaved: () => void | Promise<void>
 }
 
-export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, onSaved }) => {
+export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, onSaved, onPublish, canPublish, onIssues }) => {
+  const [history, setHistory] = useState<SyncRevision[]>([])
+  const loadHistory = async () => {
+    try { setHistory((await api.syncRevisions()).revisions) }
+    catch (e: any) { setMsg(e.message) }
+  }
+  const rollback = async (revision: number) => {
+    if (!window.confirm('将 NAS 切回 R' + revision + '？后续版本将退出当前历史。本机数据不变，已同步较新版本的工作站需要使用新索引目录重新接入。')) return
+    setSaving(true)
+    try {
+      await api.rollbackRevision(revision)
+      await loadHistory()
+      setMsg('NAS 已切回 R' + revision)
+    } catch (e: any) { setMsg(e.message) }
+    finally { setSaving(false) }
+  }
   const s = sysInfo.settings
-  const [role, setRole] = useState(s.catalog_role)
+  const [deviceName, setDeviceName] = useState(s.device_name)
+  const [updates, setUpdates] = useState(s.check_updates_on_start)
+  const [embeddings, setEmbeddings] = useState(s.sync_embeddings)
   const [photoRoot, setPhotoRoot] = useState(s.photo_root)
   const [indexShare, setIndexShare] = useState(s.index_share)
   const [libraryDir, setLibraryDir] = useState(s.library_dir)
@@ -229,7 +250,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
     setMsg('')
     try {
       await api.updateSettings({
-        catalog_role: role,
+        device_name: deviceName.trim() || s.device_name,
+        check_updates_on_start: updates,
+        sync_embeddings: embeddings,
         photo_root: photoRoot.trim(),
         index_share: indexShare.trim(),
         library_dir: libraryDir,
@@ -237,7 +260,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
         face_auto_threshold: autoThresh,
         face_cluster_eps: clusterEps,
       })
-      if (role !== s.catalog_role || libraryDir !== s.library_dir || photoRoot.trim() !== s.photo_root || indexShare.trim() !== s.index_share) {
+      if (libraryDir !== s.library_dir || photoRoot.trim() !== s.photo_root || indexShare.trim() !== s.index_share) {
         window.location.reload()
         return
       }
@@ -257,44 +280,38 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
           <h3 id="sheet-title" className="font-semibold text-base flex items-center gap-2">
             <Sliders size={16} className="text-blue-700" /> 图库设置
           </h3>
+          <button className="control" onClick={onIssues}>资料库健康 · 问题原片</button>
           <button onClick={onClose} aria-label="关闭" className="icon-control"><X size={18} /></button>
         </div>
         <div className="p-5 overflow-y-auto space-y-5 text-sm">
           <div className="engine-note">
             <Cpu size={19} />
             <div>
-              <strong>{role === 'reader' ? 'NAS 人物索引（只读）' : '本机人脸识别引擎'}</strong>
-              <p>
-                {role === 'reader'
-                  ? '同步后可离线浏览人物墙与缩略图，在线可预览与导出原片。'
-                  : engineError
-                    ? '暂时无法读取引擎状态'
-                    : deferred
-                      ? '正在检查本机引擎…'
-                      : (
-                        <>
-                          {engines.face_engine.ready
-                            ? `${engines.face_engine.backend.replace('insightface_buffalo_l', 'InsightFace')} · ${engines.face_engine.provider.replace('DmlExecutionProvider', 'DirectML').replace('ExecutionProvider', '')} · ${engines.face_engine.embedding_dim} 维`
-                            : '未检测到人脸模型，请先运行 scripts/download_models.py'}
-                        </>
-                      )}
-              </p>
+              <strong>本机人脸识别引擎</strong>
+              <p>{engineError ? '暂时无法读取引擎状态' : deferred ? '正在检查本机引擎…'
+                : engines.ai_available ? 'InsightFace 就绪' : '无模型模式：可查图、改名与导入，AI 识别将由装有模型的电脑接力'}</p>
             </div>
           </div>
-
           <div className="settings-section space-y-3 text-xs">
-            <div className="flex items-center justify-between gap-2">
-              <strong className="text-sm">NAS 双机角色与共享路径</strong>
-              <select
-                disabled={sysInfo.reader_only}
-                value={role}
-                onChange={(e) => setRole(e.target.value as 'publisher' | 'reader')}
-                className="bg-white border border-gray-200 rounded px-3 py-2"
-              >
-                <option value="publisher">NAS · 维护端</option>
-                <option value="reader">NAS · 查阅端</option>
-              </select>
-            </div>
+            <strong>NAS 工作站{sysInfo.reader_only && '（只读）'}</strong>
+            <label className="block">本机名称
+              <input className="ml-3 border rounded px-3 py-2" value={deviceName} onChange={e => setDeviceName(e.target.value)} />
+            </label>
+            <label className="block"><input type="checkbox" checked={updates} onChange={e => setUpdates(e.target.checked)} /> 启动时检查 NAS 更新</label>
+            <label className="block"><input type="checkbox" checked={embeddings} onChange={e => setEmbeddings(e.target.checked)} /> 同步人脸特征向量用于跨机 AI 分类</label>
+            {!sysInfo.reader_only && <>
+              <details onToggle={e => { if (e.currentTarget.open) void loadHistory() }}>
+                <summary className="cursor-pointer">历史版本与回退</summary>
+                {!history.length && <p>暂无版本记录</p>}
+                {history.map((r, i) => <div key={r.commit_id} className="flex items-center gap-2 py-1">
+                  <span>R{r.revision} · {r.device_name} · {r.published_at.replace('T', ' ')}</span>
+                  {i === 0 ? '当前版本' : <button type="button" className="control secondary"
+                    disabled={saving || indexShare !== s.index_share} onClick={() => void rollback(r.revision)}>回退</button>}
+                </div>)}
+              </details>
+              <button type="button" className="control secondary" disabled={!canPublish || saving || indexShare !== s.index_share}
+                onClick={onPublish}>高级兼容 · 发布 v2 索引</button>
+            </>}
             <label className="block space-y-1">
               <span className="text-gray-500">NAS 原片根目录（只读，不复制原片）</span>
               <input
@@ -305,7 +322,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
               />
             </label>
             <label className="block space-y-1">
-              <span className="text-gray-500">NAS 共享索引目录（两台电脑填写同一目录）</span>
+              <span className="text-gray-500">NAS 共享索引目录（各工作站填写同一目录）</span>
               <input
                 value={indexShare}
                 onChange={(e) => setIndexShare(e.target.value)}
@@ -314,9 +331,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
               />
             </label>
             <p className="text-gray-500">
-              {role === 'publisher'
-                ? '维护端负责扫描目录、人脸识别与人物命名，点击「保存到 NAS」后另一台电脑即可同步。'
-                : '查阅端仅同步共享索引并缓存到本地，不修改 NAS 索引；断开 NAS 也可按姓名查图。'}
+              多台电脑使用同一个共享索引目录。双向同步会合并修改。只读端使用 v2 索引。
             </p>
           </div>
 
@@ -335,7 +350,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
             {pickerError && <p role="alert" className="text-xs text-red-700">{pickerError}</p>}
           </div>
 
-          {role === 'publisher' && (
+          {!sysInfo.reader_only && (
             <div className="grid grid-cols-3 gap-4 border-t border-gray-200 pt-4 text-xs">
               <div>
                 <div className="flex justify-between text-gray-700 mb-1"><span>路人最小脸占比</span><span>{(minRelSize * 100).toFixed(1)}%</span></div>
@@ -394,7 +409,7 @@ export function ConfirmPublish({ data, progress, ...props }: ConfirmProps & { pr
     <Confirmation {...props} title="确认保存到 NAS" button="确认保存">
       <strong>{data.index_share}</strong>
       {data.photos === 0 && (
-        <p className="text-red-700">这是空索引。保存后，查阅端下次同步也将清空照片和缩略图。NAS 原片不受影响。</p>
+        <p className="text-red-700">这是空索引。保存后，其他工作站下次同步也将清空照片和缩略图。NAS 原片不受影响。</p>
       )}
       <p>{data.photos} 张照片　{data.persons} 位人物　{data.faces} 张人脸</p>
       <div className="transfer-sizes">
@@ -403,7 +418,7 @@ export function ConfirmPublish({ data, progress, ...props }: ConfirmProps & { pr
       </div>
       <p>缩略图　新增或更新 {data.new_media_count}　复用 {data.reused_media_count}　清理 {data.removed_media_count}</p>
       <p>原地增量更新，不堆积新文件。原片保留在原位置。</p>
-      {data.has_existing_index && !data.existing_revision && <p>保存后将替换旧版索引，请同步更新查阅端。</p>}
+      {data.has_existing_index && !data.existing_revision && <p>保存后将替换旧版索引，请同步更新其他工作站。</p>}
       {props.busy && progress}
     </Confirmation>
   )
@@ -464,7 +479,7 @@ export function RemoveSourceFolder({ folder, ...props }: ConfirmProps & { folder
     <Confirmation {...props} title="移出图库" button="确认移出">
       <strong>{folder}</strong>
       <p>仅移除该目录及其子目录的本机索引、人脸关联与缩略图，绝不删除 NAS 原片。之后的扫描会跳过此目录，重新添加时会重新识别人脸。</p>
-      <p>下次保存到 NAS 后，查阅端同步时才会移除这些照片。</p>
+      <p>下次保存到 NAS 后，其他工作站同步时才会移除这些照片。</p>
     </Confirmation>
   )
 }
@@ -508,7 +523,7 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted }: {
     <main className="nas-setup">
       <form onSubmit={submit}>
         <h1>连接你的 NAS 图库</h1>
-        <p>扫描原片并按人脸归组，原片留在 NAS。两台电脑通过共享索引查找照片。</p>
+        <p>扫描原片并按人脸归组，原片留在 NAS。各工作站通过共享索引查找照片。</p>
         <fieldset disabled={busy || saving || source.picking || target.picking}>
           <label htmlFor="nas-source">NAS 原片路径</label>
           <div>
@@ -574,4 +589,128 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted }: {
       )}
     </main>
   )
+}
+
+
+export function SyncConflictsModal({ onClose, onContinue }: { onClose: () => void; onContinue: () => void }) {
+  const [items, setItems] = useState<SyncConflict[]>()
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    api.syncConflicts().then(r => setItems(r.conflicts)).catch(e => setError(e.message))
+  }, [])
+  const resolve = async (id: string, choice: 'keep_local' | 'keep_remote') => {
+    setBusy(true)
+    setError('')
+    try {
+      await api.resolveConflict(id, choice)
+      setItems(rows => rows?.filter(row => row.id !== id))
+    } catch (e: any) { setError(e.message) }
+    finally { setBusy(false) }
+  }
+  return <Sheet onClose={onClose}>
+    <div className="p-5 space-y-4 overflow-y-auto max-h-[75vh]">
+      <div className="flex justify-between">
+        <h2 id="sheet-title" className="font-semibold">确认同步冲突</h2>
+        <button aria-label="关闭" onClick={onClose}><X size={18} /></button>
+      </div>
+      {error && <p role="alert" className="text-red-700">{error}</p>}
+      {!items && !error && <p>正在读取冲突…</p>}
+      {items?.map(item => <section key={item.id} className="border-t py-3 space-y-2 text-sm">
+        <strong>{item.summary}</strong>
+        <div className="grid grid-cols-2 gap-4 break-all">
+          <div>本机 · {JSON.stringify(item.local.value)}<br />
+            <button disabled={busy} className="control secondary" onClick={() => void resolve(item.id, 'keep_local')}>保留本机</button></div>
+          <div>NAS · {JSON.stringify(item.remote.value)}<br />
+            <button disabled={busy} className="control secondary" onClick={() => void resolve(item.id, 'keep_remote')}>采用 NAS</button></div>
+        </div>
+      </section>)}
+      {items?.length === 0 && <button className="control primary" onClick={onContinue}>继续同步</button>}
+    </div>
+  </Sheet>
+}
+
+const issueLabels:Record<string,string> = {
+  empty_file:'空文件', decode_failed:'解码失败', missing_source:'原片缺失', permission_denied:'无访问权限',
+  analysis_failed:'识别失败', import_failed:'导入失败', unindexed:'未入库',
+}
+const states = {open:'待处理',ignored:'已忽略',resolved:'已恢复'} as const
+
+export function IssuesModal({root,readonly,job,track,refresh,onClose}:{
+  root:string; readonly:boolean; job:JobState|null; track:(job:JobState)=>void
+  refresh:()=>Promise<unknown>; onClose:()=>void
+}) {
+  const [status,setStatus]=useState<IssueStatus>('open')
+  const [category,setCategory]=useState('')
+  const [q,setQ]=useState('')
+  const [offset,setOffset]=useState(0)
+  const [data,setData]=useState<IssuePage>()
+  const [msg,setMsg]=useState('')
+  const [tick,reload]=React.useReducer(n=>n+1,0)
+  const busy=job?.status==='queued'||job?.status==='running'
+  useEffect(()=>{
+    const controller=new AbortController()
+    const timer=setTimeout(()=>api.issues(status,category,q,offset,controller.signal).then(page=>{
+      if (controller.signal.aborted) return
+      if (offset && !page.items.length) setOffset(0)
+      else setData(page)
+    }).catch(e=>{if (!controller.signal.aborted) setMsg(e.message)}),150)
+    return ()=>{clearTimeout(timer);controller.abort()}
+  },[status,category,q,offset,tick,busy])
+  async function act(fn:()=>Promise<unknown>) {
+    setMsg('')
+    try { await fn() } catch(e:any) {setMsg(e.message)}
+  }
+  return <Sheet onClose={onClose}><div className="issue-sheet text-sm">
+    <header className="space-y-3">
+      <h3 id="sheet-title">资料库健康 · 问题原片清单</h3>
+      <div className="flex gap-2 flex-wrap">
+        {!readonly && <>
+          <button className="control primary" disabled={busy} onClick={()=>act(()=>api.auditIssues().then(track))}>排查未入库/损坏原片</button>
+          <button className="control" disabled={busy||!data?.summary.open} onClick={()=>act(()=>api.retryIssues().then(track))}>重试待处理原片</button>
+        </>}
+        <button className="control" title="导出此类别的全部状态" onClick={()=>act(()=>api.exportIssues(category))}>导出 CSV</button>
+      </div>
+      <div className="review-tabs">
+        {(Object.keys(states) as IssueStatus[]).map(k=><button key={k} aria-pressed={k===status}
+          onClick={()=>{setStatus(k);setOffset(0)}}>{states[k]} {data?.summary[k]??0}</button>)}
+        <select aria-label="问题类别" value={category} onChange={e=>{setCategory(e.target.value);setOffset(0)}}>
+          <option value="">全部类别</option>
+          {Object.entries(issueLabels).map(([k,v])=><option key={k} value={k}>{v}</option>)}
+        </select>
+        <input placeholder="搜索文件名、路径或原因" value={q} onChange={e=>{setQ(e.target.value);setOffset(0)}}/>
+      </div>
+      <p role="status">{busy ? job.message : job?.kind.endsWith('_issues') ? job.error||job.message : ''} {msg}</p>
+      {busy && <progress className="w-full" max={1} value={job.total?job.progress:undefined}/>}
+    </header>
+    <section className="divide-y">
+      {data?.total===0 && <p className="py-10 text-center text-gray-500">当前筛选下没有问题原片</p>}
+      {data?.items.map(row=><article key={row.id} className="py-4 space-y-2 break-all">
+        <strong>{row.file_name}</strong> <span className="rounded bg-amber-50 text-amber-800 px-2">{issueLabels[row.category]||row.category}</span>
+        <p className="text-gray-500">{row.rel_path} · {row.file_size.toLocaleString()} 字节 · 重试 {row.retry_count} 次</p>
+        <p>{row.detail}</p>
+        <div className="flex gap-4 text-blue-700">
+          <button onClick={()=>act(async()=>{
+            await navigator.clipboard.writeText([root,row.rel_path].join('/').split('/').join(String.fromCharCode(92)))
+            setMsg('已复制路径')
+          })}>复制路径</button>
+          <button onClick={()=>act(()=>api.revealIssue(row.id))}>定位文件</button>
+          {!readonly && <>
+            <button disabled={busy} onClick={()=>act(()=>api.retryIssues([row.id]).then(track))}>重试</button>
+            <button disabled={busy} onClick={()=>act(async()=>{
+              await api.issueStatus(row.id,row.status==='open'?'ignored':'open')
+              reload()
+              await refresh()
+            })}>{row.status==='open'?'忽略':'恢复'}</button>
+          </>}
+        </div>
+      </article>)}
+    </section>
+    <footer className="flex items-center gap-3">
+      共 {data?.total??0} 项
+      <button disabled={!offset} onClick={()=>setOffset(offset-50)}>上一页</button>
+      <button disabled={offset+50>=(data?.total??0)} onClick={()=>setOffset(offset+50)}>下一页</button>
+      <button className="ml-auto" onClick={onClose}>关闭</button>
+    </footer>
+  </div></Sheet>
 }

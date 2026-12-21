@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -23,11 +24,11 @@ from ..config import config_manager
 from ..database import add_search_filter, now_iso
 from ..models import ExportRequest, ImportRequest
 from ..runtime import runtime
-from ..services import nas_folders, visual_search
+from ..services import issue_tracker, nas_folders, visual_search
 from ..services.catalog import indexed_source, signature
 from ..services.exporter import export_photos, resolve_source_path
 from ..services.face_engine import FaceModelUnavailable
-from ..services.face_learning import ActiveFaceLearner
+from ..services.face_learning import face_learner_scheduler
 from ..services.folder_picker import reveal_in_explorer
 from ..services.jobs import job_manager
 from ..services.library import (
@@ -274,6 +275,23 @@ def list_batches() -> list[dict[str, Any]]:
     return runtime.db.list_batches()
 
 
+def _encode_cursor(captured_at: str, file_name: str, photo_id: str) -> str:
+    raw = json.dumps([captured_at, file_name, photo_id], ensure_ascii=False, separators=(",", ":"))
+    return base64.urlsafe_b64encode(raw.encode()).decode()
+
+
+def _decode_cursor(token: str) -> tuple[str, str, str]:
+    try:
+        data = json.loads(base64.b64decode(token, altchars=b"-_", validate=True).decode())
+        if not isinstance(data, list) or len(data) != 3 or not all(isinstance(v, str) for v in data):
+            raise ValueError
+        if not data[2] or _encode_cursor(*data) != token:
+            raise ValueError
+        return data[0], data[1], data[2]
+    except (ValueError, RecursionError) as exc:
+        raise HTTPException(400, "Invalid cursor") from exc
+
+
 @router.get("")
 def list_photos(
     batch: str = "",
@@ -287,6 +305,8 @@ def list_photos(
     sort: Literal["asc", "desc"] = "asc",
     limit: int = Query(500, ge=1, le=5000),
     offset: int = Query(0, ge=0),
+    cursor: str = "",
+    include_total: bool = True,
 ) -> dict[str, Any]:
     db = runtime.db
     conds = ["1=1"]
@@ -323,25 +343,47 @@ def list_photos(
     add_search_filter(q, conds, params)
     base_where = " AND ".join(conds)
 
-    total_row = db.fetchone(f"SELECT COUNT(*) AS c FROM photos p WHERE p.archived=0 AND {base_where}", tuple(params))
-    total = int(total_row["c"]) if total_row else 0
-    if offset >= total:
-        return {"total": total, "items": []}
+    boundary = _decode_cursor(cursor) if cursor else None
+    total = None
+    if include_total:
+        args = tuple(params)
+        total = db.cached_query(
+            repr(("photo_count", base_where, args)),
+            lambda conn: conn.execute(
+                f"SELECT COUNT(*) FROM photos p WHERE p.archived=0 AND {base_where}", args
+            ).fetchone()[0],
+            immutable=True,
+        )
+    tail = "LIMIT ?"
+    if boundary:
+        op = "<" if sort == "desc" else ">"
+        conds.append(f"(p.captured_at, p.file_name, p.id) {op} (?, ?, ?)")
+        params.extend(boundary)
+    params.append(limit + 1)
+    if not cursor and offset:
+        tail += " OFFSET ?"
+        params.append(offset)
     order = "p.captured_at DESC, p.file_name DESC, p.id DESC" if sort == "desc" else "p.captured_at ASC, p.file_name ASC, p.id ASC"
     rows = db.fetchall(
         f"""
         SELECT p.id, p.file_name, p.jpg_rel_path, p.raw_rel_path, p.use_raw, p.batch_name, p.stage, p.tags,
                p.captured_at, p.width, p.height, p.scanned
         FROM photos p
-        WHERE p.archived=0 AND {base_where}
+        WHERE p.archived=0 AND {' AND '.join(conds)}
         ORDER BY {order}
-        LIMIT ? OFFSET ?
+        {tail}
         """,
-        tuple(params + [limit, offset]),
+        tuple(params),
     )
+    has_more = len(rows) > limit
+    next_cursor = None
+    if has_more:
+        rows.pop()
+        last = rows[-1]
+        next_cursor = _encode_cursor(last["captured_at"], last["file_name"], last["id"])
     fmap = db.get_faces_for_photos([r["id"] for r in rows], include_bg=False)
     items = [_photo_summary_dict(r, fmap.get(r["id"], [])) for r in rows]
-    return {"total": total, "items": items}
+    return {"total": total, "items": items, "has_more": has_more, "next_cursor": next_cursor}
 
 
 _MAX_FILE = 25 * 1024 * 1024
@@ -380,7 +422,7 @@ def _similar(file: UploadFile, limit: int, minimum: float, folder: str, people: 
         raise HTTPException(409, "图库已切换，请重试")
     try:
         indexed, matches = visual_search.search(
-            db, settings.catalog_role == "reader", file.file, limit=limit,
+            db, False, file.file, limit=limit,
             min_score=minimum, folder=folder, person_ids=people,
         )
         items = []
@@ -442,7 +484,7 @@ async def similar_photos(request: Request, limit: int = Query(30, ge=1, le=100),
 def start_analyze_pending() -> dict[str, Any]:
     """Resume Phase-2 background face analysis for unanalyzed NAS photos."""
     settings = config_manager.settings
-    if settings.catalog_role != "publisher":
+    if settings.is_readonly:
         raise HTTPException(403, "仅 NAS 维护端支持后台人脸分析")
 
     def work(job: Any, cancel_ev: threading.Event) -> dict[str, Any]:
@@ -476,11 +518,18 @@ def start_analyze_pending() -> dict[str, Any]:
             try:
                 faces_found += analyze()
                 analyzed += 1
+                runtime.db.resolve_issue(photo_id=row["id"])
             except FaceModelUnavailable as exc:
+                prow = runtime.db.fetchone("SELECT jpg_rel_path, raw_rel_path FROM visible_photos WHERE id=?", (row["id"],))
+                issue_tracker.record_analysis_failure(runtime.db, prow, row["id"], row["file_name"], exc, Path(config_manager.settings.photo_root))
                 errors.append(str(exc))
                 break
             except Exception as exc:
                 errors.append(f"{row['file_name']}: {exc}")
+                prow = runtime.db.fetchone("SELECT jpg_rel_path, raw_rel_path FROM visible_photos WHERE id=?", (row["id"],))
+                issue_tracker.record_analysis_failure(
+                    runtime.db, prow, row["id"], row["file_name"], exc, Path(config_manager.settings.photo_root)
+                )
         learning_stats: dict[str, Any] = {}
         if analyzed > 0 and not cancel_ev.is_set():
             job_manager.update(
@@ -491,7 +540,7 @@ def start_analyze_pending() -> dict[str, Any]:
                 result={"phase": "classifying", "analyzed": analyzed, "pending_analysis": max(0, total - analyzed)},
             )
             if not cancel_ev.is_set():
-                learning_stats = ActiveFaceLearner(runtime.db, config_manager.settings).retrain_and_reclassify(cancel_ev=cancel_ev)
+                learning_stats = face_learner_scheduler.run_exclusive(runtime.db, config_manager.settings, cancel_ev=cancel_ev)
         remaining = max(0, total - analyzed)
         job_manager.update(
             job,
@@ -549,18 +598,11 @@ def reveal_photo_in_folder(photo_id: str) -> dict[str, Any]:
 
 @router.get("/{photo_id}/thumb")
 def get_thumb(photo_id: str, request: Request) -> Response:
-    if config_manager.settings.catalog_role == "reader":
-        media = runtime.db.fetchone("SELECT data,sha256 FROM catalog_media WHERE key=?", ("thumb-" + photo_id,))
-        if not media:
-            raise HTTPException(404, "无缩略图")
-        return media_response(request, media=media)
-    row = runtime.db.fetchone("SELECT thumb_rel_path FROM visible_photos WHERE id=?", (photo_id,))
-    if not row or not row.get("thumb_rel_path"):
+    db = runtime.db
+    row = db.fetchone("SELECT thumb_rel_path FROM visible_photos WHERE id=?", (photo_id,))
+    if not row:
         raise HTTPException(404, "缩略图不存在")
-    path = runtime.library_dir / row["thumb_rel_path"]
-    if not path.exists():
-        raise HTTPException(404, "缩略图文件缺失")
-    return media_response(request, path=path)
+    return media_response(request, db, "thumb-" + photo_id, row["thumb_rel_path"])
 
 
 @router.get("/{photo_id}/preview")
@@ -583,7 +625,7 @@ def get_preview(
 @router.post("/import")
 def start_import_folder(req: ImportRequest) -> dict[str, Any]:
     settings = config_manager.settings
-    if settings.catalog_role != "publisher":
+    if settings.is_readonly:
         raise HTTPException(403, "仅 NAS 维护端可建立索引")
     if req.import_mode not in (None, "index"):
         raise HTTPException(400, "维护端只建立索引，不能复制或移动原片")
@@ -669,6 +711,13 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
                 photo_id, is_new, needs_scan = _index_nas_pair_fast(jpg_p, raw_p, event, changed, folder)
                 touched.add(event)
                 seen.add(photo_id)
+                primary_p = jpg_p if jpg_p is not None else raw_p
+                if primary_p is not None:
+                    try:
+                        runtime.db.resolve_issue(rel_path=primary_p.relative_to(root).as_posix(),
+                                                 photo_id=photo_id, import_only=needs_scan)
+                    except ValueError:
+                        pass
                 if is_new:
                     imported += 1
                 else:
@@ -677,6 +726,7 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
                     pending_scan.append((photo_id, fname))
             except Exception as exc:
                 errors.append(f"{fname}: {exc}")
+                issue_tracker.record_import_failure(runtime.db, root, jpg_p, raw_p, exc)
 
         if req.recursive and not errors and not cancel_ev.is_set():
             for target in targets:
@@ -711,11 +761,16 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
                     analyze()
                     analyzed += 1
                     changed.add(pid)
+                    runtime.db.resolve_issue(photo_id=pid)
                 except FaceModelUnavailable as exc:
+                    prow = runtime.db.fetchone("SELECT jpg_rel_path, raw_rel_path FROM visible_photos WHERE id=?", (pid,))
+                    issue_tracker.record_analysis_failure(runtime.db, prow, pid, fname, exc, root)
                     errors.append(str(exc))
                     break
                 except Exception as exc:
                     errors.append(f"{fname}: {exc}")
+                    prow = runtime.db.fetchone("SELECT jpg_rel_path, raw_rel_path FROM visible_photos WHERE id=?", (pid,))
+                    issue_tracker.record_analysis_failure(runtime.db, prow, pid, fname, exc, root)
 
         learning_stats: dict[str, Any] = {}
         if not cancel_ev.is_set() and (hidden or analyzed or (changed and req.run_face_scan)):
@@ -727,7 +782,7 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
                 result={"phase": "classifying", "indexed": imported, "analyzed": analyzed},
             )
             if not cancel_ev.is_set():
-                learning_stats = ActiveFaceLearner(runtime.db, config_manager.settings).retrain_and_reclassify(cancel_ev=cancel_ev)
+                learning_stats = face_learner_scheduler.run_exclusive(runtime.db, config_manager.settings, cancel_ev=cancel_ev)
 
         remaining = int((runtime.db.fetchone("SELECT COUNT(*) AS c FROM photos WHERE archived=0 AND scanned=0") or {"c": 0})["c"])
         job_manager.update(

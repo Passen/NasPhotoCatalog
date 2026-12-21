@@ -18,6 +18,7 @@ SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
 PRAGMA synchronous=NORMAL;
 PRAGMA foreign_keys=ON;
+PRAGMA recursive_triggers=ON;  -- REPLACE must fire the displaced row's FTS delete
 PRAGMA busy_timeout=15000;
 PRAGMA temp_store=MEMORY;
 PRAGMA cache_size=-32768;
@@ -28,6 +29,7 @@ CREATE TABLE IF NOT EXISTS photos (
     file_name TEXT NOT NULL,
     jpg_rel_path TEXT DEFAULT '',
     raw_rel_path TEXT DEFAULT '',
+    rel_dir TEXT NOT NULL DEFAULT '',
     source_signature TEXT DEFAULT '',
     thumb_rel_path TEXT DEFAULT '',
     batch_name TEXT DEFAULT '',
@@ -153,26 +155,136 @@ WHEN OLD.data IS NOT NEW.data AND NEW.sha256 IS OLD.sha256
 BEGIN
     UPDATE catalog_pending SET byte_size=NULL, sha256=NULL WHERE key=NEW.key;
 END;
+
+CREATE TABLE IF NOT EXISTS sync_pushed_photos(photo_id TEXT PRIMARY KEY, sig TEXT NOT NULL);
+
+CREATE TABLE IF NOT EXISTS sync_ops (
+    op_id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    local_seq INTEGER NOT NULL,
+    base_revision INTEGER NOT NULL DEFAULT 0,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    before_json TEXT NOT NULL DEFAULT '{}',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'committed', 'conflict', 'dropped'))
+);
+CREATE INDEX IF NOT EXISTS idx_sync_ops_status_seq ON sync_ops(status, local_seq);
+CREATE INDEX IF NOT EXISTS idx_sync_ops_entity ON sync_ops(entity_type, entity_id, status);
+
+CREATE TABLE IF NOT EXISTS sync_applied (
+    op_id TEXT PRIMARY KEY,
+    commit_id TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
+    applied_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_conflicts (
+    id TEXT PRIMARY KEY,
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    field_name TEXT NOT NULL DEFAULT '',
+    local_op_id TEXT NOT NULL,
+    remote_op_id TEXT NOT NULL DEFAULT '',
+    base_json TEXT NOT NULL DEFAULT '{}',
+    local_json TEXT NOT NULL DEFAULT '{}',
+    remote_json TEXT NOT NULL DEFAULT '{}',
+    summary TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'resolved')),
+    resolution TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sync_conflicts_status ON sync_conflicts(status);
+
+CREATE TABLE IF NOT EXISTS sync_entity_versions (
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(entity_type, entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS person_merges (
+    source_person_id TEXT PRIMARY KEY,
+    target_person_id TEXT NOT NULL,
+    merged_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tombstones (
+    entity_type TEXT NOT NULL,
+    entity_id TEXT NOT NULL,
+    deleted_at TEXT NOT NULL,
+    commit_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY(entity_type, entity_id)
+);
+
+CREATE TABLE IF NOT EXISTS cluster_rejections (
+    rep_face_a TEXT NOT NULL,
+    rep_face_b TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(rep_face_a, rep_face_b)
+);
+
+CREATE INDEX IF NOT EXISTS idx_reject_b ON cluster_rejections(rep_face_b);
+CREATE TABLE IF NOT EXISTS issue_log (
+    id TEXT PRIMARY KEY,
+    rel_path TEXT NOT NULL UNIQUE,
+    file_name TEXT NOT NULL,
+    photo_id TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    file_size INTEGER NOT NULL DEFAULT 0,
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open', 'ignored', 'resolved')),
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_issue_photo ON issue_log(photo_id);
+CREATE INDEX IF NOT EXISTS idx_issue_log_status_cat ON issue_log(status, category, last_seen_at DESC);
 """
 
 
-def add_search_filter(q: str, conds: list[str], params: list[Any]) -> None:
+def compute_rel_dir(jpg_rel_path: str = "", raw_rel_path: str = "") -> str:
+    """Normalized POSIX parent directory with trailing '/' (or '' for root files) for single-range B-tree scans."""
+    rel = (jpg_rel_path or raw_rel_path or "").replace("\\", "/").strip()
+    idx = rel.rfind("/")
+    return rel[: idx + 1] if idx >= 0 else ""
+
+
+def add_search_filter(q: str, conds: list[str], params: list[Any], *, use_fts: bool = True) -> None:
     if q.strip():
         tokens = [t for t in q.replace("+", " ").replace("、", " ").replace("，", " ").replace(",", " ").split() if t]
         for tok in tokens:
             like = "%" + tok.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
-            conds.append(
-                """(
-                    p.file_name LIKE ? ESCAPE '!' OR p.batch_name LIKE ? ESCAPE '!' OR p.stage LIKE ? ESCAPE '!' OR p.tags LIKE ? ESCAPE '!'
-                    OR p.captured_at LIKE ? ESCAPE '!'
-                    OR p.id IN (
+            if use_fts and len(tok) >= 3:
+                fts_phrase = '"' + tok.replace('"', '""') + '"'
+                conds.append(
+                    """p.id IN (
+                        SELECT ph.id FROM photos ph JOIN photos_fts ON photos_fts.rowid = ph.rowid
+                        WHERE photos_fts MATCH ?
+                        UNION
                         SELECT f.photo_id FROM faces f WHERE f.is_background=0 AND f.person_id IN (
                             SELECT pe.id FROM persons pe WHERE pe.name LIKE ? ESCAPE '!' OR pe.role_tag LIKE ? ESCAPE '!'
                         )
-                    )
-                )"""
-            )
-            params.extend([like, like, like, like, like, like, like])
+                    )"""
+                )
+                params.extend([fts_phrase, like, like])
+            else:
+                conds.append(
+                    """(
+                        p.file_name LIKE ? ESCAPE '!' OR p.batch_name LIKE ? ESCAPE '!' OR p.stage LIKE ? ESCAPE '!' OR p.tags LIKE ? ESCAPE '!'
+                        OR p.captured_at LIKE ? ESCAPE '!' OR p.rel_dir LIKE ? ESCAPE '!'
+                        OR p.id IN (
+                            SELECT f.photo_id FROM faces f WHERE f.is_background=0 AND f.person_id IN (
+                                SELECT pe.id FROM persons pe WHERE pe.name LIKE ? ESCAPE '!' OR pe.role_tag LIKE ? ESCAPE '!'
+                            )
+                        )
+                    )"""
+                )
+                params.extend([like, like, like, like, like, like, like, like])
 
 
 def now_iso() -> str:
@@ -233,6 +345,10 @@ class Database:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(SCHEMA_SQL)
+            self._conn.execute("""INSERT OR IGNORE INTO sync_pushed_photos
+                SELECT j.key,j.value FROM nas_state n, json_each(CASE WHEN json_valid(n.value) THEN n.value ELSE '{}' END) j
+                WHERE n.key='sync_v3_pushed_photos' AND j.type='text'""")
+            self._conn.execute("DELETE FROM nas_state WHERE key='sync_v3_pushed_photos'")
             self._ensure_migrations()
             self._conn.commit()
 
@@ -242,6 +358,10 @@ class Database:
             self._conn.execute("ALTER TABLE photos ADD COLUMN source_signature TEXT DEFAULT ''")
         if "archived" not in photo_cols:
             self._conn.execute("ALTER TABLE photos ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+        added_rel_dir = False
+        if "rel_dir" not in photo_cols:
+            self._conn.execute("ALTER TABLE photos ADD COLUMN rel_dir TEXT NOT NULL DEFAULT ''")
+            added_rel_dir = True
         person_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(persons)").fetchall()}
         if "manual_cover_face_id" not in person_cols:
             self._conn.execute("ALTER TABLE persons ADD COLUMN manual_cover_face_id TEXT")
@@ -302,6 +422,107 @@ class Database:
                ON faces(cluster_id, salience_score DESC, id, photo_id)
                WHERE is_background=0 AND assignment_source='unassigned' AND cluster_id IS NOT NULL"""
         )
+        # Zero-rescan backfill for normalized rel_dir (500k-scale folder filtering & directory_counts)
+        need_rel_backfill = added_rel_dir or (
+            self._conn.execute(
+                """SELECT 1 FROM photos
+                   WHERE rel_dir='' AND (
+                       instr(jpg_rel_path, '/') > 0 OR instr(jpg_rel_path, char(92)) > 0
+                       OR instr(raw_rel_path, '/') > 0 OR instr(raw_rel_path, char(92)) > 0
+                   ) LIMIT 1"""
+            ).fetchone()
+            is not None
+        )
+        if need_rel_backfill:
+            cur = self._conn.execute(
+                """SELECT id, jpg_rel_path, raw_rel_path FROM photos
+                   WHERE rel_dir='' AND (
+                       instr(jpg_rel_path, '/') > 0 OR instr(jpg_rel_path, char(92)) > 0
+                       OR instr(raw_rel_path, '/') > 0 OR instr(raw_rel_path, char(92)) > 0
+                   )"""
+            )
+            while True:
+                batch = cur.fetchmany(5000)
+                if not batch:
+                    break
+                updates = [
+                    (compute_rel_dir(r[1] or "", r[2] or ""), r[0])
+                    for r in batch
+                ]
+                self._conn.executemany("UPDATE photos SET rel_dir=? WHERE id=?", updates)
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_photos_archived_reldir ON photos(archived, rel_dir COLLATE NOCASE, captured_at, file_name, id)"
+        )
+        # Apply the FTS change before any nested directory correction. SQLite
+        # does not guarantee ordering between separate AFTER triggers.
+        fts_exists = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='photos_fts'"
+        ).fetchone()
+        self._conn.executescript(
+            """
+            BEGIN IMMEDIATE;
+            DROP TRIGGER IF EXISTS photos_reldir_ai;
+            DROP TRIGGER IF EXISTS photos_reldir_au;
+            DROP TRIGGER IF EXISTS photos_fts_ai;
+            DROP TRIGGER IF EXISTS photos_fts_au;
+            CREATE VIRTUAL TABLE IF NOT EXISTS photos_fts USING fts5(
+                file_name,
+                batch_name,
+                stage,
+                tags,
+                captured_at,
+                rel_dir,
+                content='photos',
+                content_rowid='rowid',
+                tokenize='trigram'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS photos_fts_ai AFTER INSERT ON photos BEGIN
+                INSERT INTO photos_fts(rowid, file_name, batch_name, stage, tags, captured_at, rel_dir)
+                VALUES (NEW.rowid, NEW.file_name, NEW.batch_name, NEW.stage, NEW.tags, NEW.captured_at, NEW.rel_dir);
+                UPDATE photos SET rel_dir = (
+                    WITH RECURSIVE s(p, r) AS (
+                        SELECT '', replace(coalesce(nullif(NEW.jpg_rel_path, ''), NEW.raw_rel_path, ''), char(92), '/')
+                        UNION ALL
+                        SELECT p || substr(r, 1, instr(r, '/')), substr(r, instr(r, '/') + 1)
+                        FROM s WHERE instr(r, '/') > 0
+                    )
+                    SELECT p FROM s WHERE instr(r, '/') = 0 LIMIT 1
+                ) WHERE id = NEW.id AND NEW.rel_dir = '' AND (
+                    instr(NEW.jpg_rel_path, '/') OR instr(NEW.jpg_rel_path, char(92))
+                    OR instr(NEW.raw_rel_path, '/') OR instr(NEW.raw_rel_path, char(92))
+                );
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS photos_fts_ad AFTER DELETE ON photos BEGIN
+                INSERT INTO photos_fts(photos_fts, rowid, file_name, batch_name, stage, tags, captured_at, rel_dir)
+                VALUES ('delete', OLD.rowid, OLD.file_name, OLD.batch_name, OLD.stage, OLD.tags, OLD.captured_at, OLD.rel_dir);
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS photos_fts_au AFTER UPDATE OF file_name, batch_name, stage, tags, captured_at, rel_dir,
+                jpg_rel_path, raw_rel_path ON photos BEGIN
+                INSERT INTO photos_fts(photos_fts, rowid, file_name, batch_name, stage, tags, captured_at, rel_dir)
+                VALUES ('delete', OLD.rowid, OLD.file_name, OLD.batch_name, OLD.stage, OLD.tags, OLD.captured_at, OLD.rel_dir);
+                INSERT INTO photos_fts(rowid, file_name, batch_name, stage, tags, captured_at, rel_dir)
+                VALUES (NEW.rowid, NEW.file_name, NEW.batch_name, NEW.stage, NEW.tags, NEW.captured_at, NEW.rel_dir);
+                UPDATE photos SET rel_dir = (
+                    WITH RECURSIVE s(p, r) AS (
+                        SELECT '', replace(coalesce(nullif(NEW.jpg_rel_path, ''), NEW.raw_rel_path, ''), char(92), '/')
+                        UNION ALL
+                        SELECT p || substr(r, 1, instr(r, '/')), substr(r, instr(r, '/') + 1)
+                        FROM s WHERE instr(r, '/') > 0
+                    )
+                    SELECT p FROM s WHERE instr(r, '/') = 0 LIMIT 1
+                ) WHERE id = NEW.id AND NEW.rel_dir = OLD.rel_dir AND (
+                    OLD.jpg_rel_path IS NOT NEW.jpg_rel_path OR OLD.raw_rel_path IS NOT NEW.raw_rel_path
+                );
+            END;
+            """
+        )
+        fts_built = self._conn.execute("SELECT value FROM nas_state WHERE key='fts5_v2_built'").fetchone()
+        if not fts_exists or not fts_built or fts_built[0] != "1":
+            self._conn.execute("INSERT INTO photos_fts(photos_fts) VALUES('rebuild')")
+            self._conn.execute("INSERT OR REPLACE INTO nas_state(key, value) VALUES ('fts5_v2_built', '1')")
 
     def _in_tx(self) -> bool:
         return bool(getattr(self._tx_local, "depth", 0) > 0)
@@ -338,6 +559,10 @@ class Database:
         row = c.execute("PRAGMA data_version").fetchone()
         dv = int(row[0]) if row else 0
         return (self.write_seq, dv)
+
+    @_reading
+    def read_query(self, fn):
+        return fn(self._read_conn())
 
     @_reading
     def cached_query(self, key: str, fn: Any, *, immutable: bool = False) -> Any:
@@ -449,13 +674,17 @@ class Database:
 
     def upsert_photo(self, record: dict[str, Any], *, replace_index_path: bool = False) -> None:
         cols = [
-            "id", "file_name", "jpg_rel_path", "raw_rel_path", "source_signature",
+            "id", "file_name", "jpg_rel_path", "raw_rel_path", "rel_dir", "source_signature",
             "thumb_rel_path", "batch_name", "stage", "tags",
             "captured_at", "width", "height", "dhash",
             "scanned", "use_raw", "created_at",
         ]
+        jpg_rel = record.get("jpg_rel_path") or ""
+        raw_rel = record.get("raw_rel_path") or ""
+        record = dict(record, rel_dir=compute_rel_dir(jpg_rel, raw_rel))
         defaults = {
-            "jpg_rel_path": "", "raw_rel_path": "", "source_signature": "",
+            "jpg_rel_path": "", "raw_rel_path": "",
+            "source_signature": "",
             "thumb_rel_path": "", "batch_name": "",
             "stage": "", "tags": "", "captured_at": "",
             "width": 0, "height": 0, "dhash": "0", "scanned": 0, "use_raw": 0,
@@ -483,9 +712,19 @@ class Database:
     def update_photo_fields(self, photo_id: str, fields: dict[str, Any], *, replace_index_path: bool = False) -> None:
         if not fields:
             return
-        sets = ",".join(f"{k}=?" for k in fields)
-        vals = list(fields.values()) + [photo_id]
         with self.transaction() as conn:
+            if "jpg_rel_path" in fields or "raw_rel_path" in fields:
+                paths = fields
+                if "jpg_rel_path" not in fields or "raw_rel_path" not in fields:
+                    old = conn.execute(
+                        "SELECT jpg_rel_path, raw_rel_path FROM photos WHERE id=?", (photo_id,)
+                    ).fetchone()
+                    if not old:
+                        return
+                    paths = {**dict(old), **fields}
+                fields = dict(fields, rel_dir=compute_rel_dir(paths["jpg_rel_path"], paths["raw_rel_path"]))
+            sets = ",".join(f"{k}=?" for k in fields)
+            vals = list(fields.values()) + [photo_id]
             conn.execute(f"UPDATE photos SET {sets} WHERE id=?", tuple(vals))
             if replace_index_path:
                 self._retire_replaced_path(photo_id, fields)
@@ -602,6 +841,219 @@ class Database:
         cover_id = row[0] if row else None
         conn.execute("UPDATE persons SET cover_face_id=? WHERE id=? AND cover_face_id IS NOT ?", (cover_id, person_id, cover_id))
         return cover_id
+
+    def get_state(self, key: str, default: str = "") -> str:
+        row = self.fetchone("SELECT value FROM nas_state WHERE key=?", (key,))
+        return str(row["value"]) if row and row.get("value") is not None else default
+
+    def set_state_in(self, conn: sqlite3.Connection, key: str, value: str) -> None:
+        conn.execute("INSERT OR REPLACE INTO nas_state(key,value) VALUES (?,?)", (key, value))
+
+    def sync_base_revision_in(self, conn: sqlite3.Connection) -> int:
+        row = conn.execute("SELECT value FROM nas_state WHERE key='sync_v3_revision'").fetchone()
+        try:
+            return int(row[0]) if row else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def sync_base_revision(self) -> int:
+        try:
+            return int(self.get_state("sync_v3_revision", "0") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def record_op_in(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        device_id: str,
+        entity_type: str,
+        entity_id: str,
+        operation: str,
+        payload: dict[str, Any],
+        before: dict[str, Any] | None = None,
+    ) -> str:
+        """Record a local user mutation inside the SAME SQLite transaction as the business change."""
+        seq_row = conn.execute("SELECT COALESCE(MAX(local_seq), 0) + 1 FROM sync_ops").fetchone()
+        next_seq = int(seq_row[0]) if seq_row else 1
+        base_rev = self.sync_base_revision_in(conn)
+        op_id = uuid.uuid4().hex
+        conn.execute(
+            """INSERT INTO sync_ops
+               (op_id, device_id, local_seq, base_revision, entity_type, entity_id,
+                operation, before_json, payload_json, created_at, status)
+               VALUES (?,?,?,?,?,?,?,?,?,?, 'pending')""",
+            (
+                op_id,
+                device_id or "local",
+                next_seq,
+                base_rev,
+                entity_type,
+                entity_id,
+                operation,
+                json.dumps(before or {}, ensure_ascii=False, separators=(",", ":")),
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                now_iso(),
+            ),
+        )
+        return op_id
+
+    def pending_ops_count(self) -> int:
+        row = self.fetchone("SELECT COUNT(*) AS c FROM sync_ops WHERE status='pending'")
+        return int(row["c"]) if row else 0
+
+    def open_conflicts_count(self) -> int:
+        row = self.fetchone("SELECT COUNT(*) AS c FROM sync_conflicts WHERE status='open'")
+        return int(row["c"]) if row else 0
+
+    def open_issues_count(self) -> int:
+        row = self.fetchone("SELECT COUNT(*) AS c FROM issue_log WHERE status='open'")
+        return int(row["c"]) if row else 0
+
+    def record_issue(
+        self,
+        rel_path: str,
+        file_name: str,
+        category: str,
+        detail: str,
+        *,
+        photo_id: str = "",
+        file_size: int = 0,
+        mtime_ns: int = 0,
+        retry: bool = True,
+    ) -> dict[str, Any]:
+        """Upsert a persistent issue_log row by POSIX rel_path (preserves 'ignored' unless file changed)."""
+        clean_rel = rel_path.replace("\\", "/").strip()
+        if not clean_rel:
+            clean_rel = file_name.strip() or f"unknown-{uuid.uuid4().hex[:8]}"
+        now = now_iso()
+        with self.transaction() as conn:
+            existing = conn.execute("SELECT * FROM issue_log WHERE rel_path=?", (clean_rel,)).fetchone()
+            if existing:
+                file_changed = (
+                    (mtime_ns > 0 and existing["mtime_ns"] != mtime_ns)
+                    or (file_size > 0 and existing["file_size"] != file_size)
+                )
+                next_status = "open" if (existing["status"] == "resolved" or file_changed) else existing["status"]
+                conn.execute(
+                    """UPDATE issue_log
+                       SET file_name=?, photo_id=?, category=?, detail=?, file_size=?, mtime_ns=?,
+                           retry_count=retry_count+?, status=?, last_seen_at=?
+                       WHERE id=?""",
+                    (
+                        file_name or existing["file_name"],
+                        photo_id or existing["photo_id"],
+                        category,
+                        detail[:1000],
+                        int(file_size),
+                        int(mtime_ns or existing["mtime_ns"]),
+                        int(retry), next_status,
+                        now,
+                        existing["id"],
+                    ),
+                )
+                row = conn.execute("SELECT * FROM issue_log WHERE id=?", (existing["id"],)).fetchone()
+                return dict(row)
+            iid = uuid.uuid4().hex[:16]
+            conn.execute(
+                """INSERT INTO issue_log
+                   (id, rel_path, file_name, photo_id, category, detail, file_size, mtime_ns,
+                    retry_count, status, first_seen_at, last_seen_at)
+                   VALUES (?,?,?,?,?,?,?,?, 0, 'open', ?, ?)""",
+                (iid, clean_rel, file_name, photo_id, category, detail[:1000], int(file_size), int(mtime_ns), now, now),
+            )
+            row = conn.execute("SELECT * FROM issue_log WHERE id=?", (iid,)).fetchone()
+            return dict(row)
+
+    def resolve_issue(self, *, rel_path: str = "", photo_id: str = "", import_only: bool = False) -> int:
+        clean_rel = rel_path.replace("\\", "/").strip()
+        if not clean_rel and not photo_id:
+            return 0
+        if not self.fetchone("SELECT 1 FROM issue_log WHERE (rel_path=? OR photo_id=?) AND status!='resolved' LIMIT 1",
+                             (clean_rel, photo_id or None)):
+            return 0
+        now = now_iso()
+        with self.transaction() as conn:
+            if import_only:
+                cur = conn.execute(
+                    "UPDATE issue_log SET status='resolved', last_seen_at=? WHERE status!='resolved' AND rel_path=? AND photo_id=''",
+                    (now, clean_rel),
+                )
+                return cur.rowcount
+            if clean_rel and photo_id:
+                cur = conn.execute(
+                    "UPDATE issue_log SET status='resolved', last_seen_at=? WHERE status!='resolved' AND (rel_path=? OR photo_id=?)",
+                    (now, clean_rel, photo_id),
+                )
+            elif clean_rel:
+                cur = conn.execute(
+                    "UPDATE issue_log SET status='resolved', last_seen_at=? WHERE status!='resolved' AND rel_path=?",
+                    (now, clean_rel),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE issue_log SET status='resolved', last_seen_at=? WHERE status!='resolved' AND photo_id=?",
+                    (now, photo_id),
+                )
+            return int(cur.rowcount or 0)
+
+    def set_issue_status(self, issue_id: str, status: str) -> dict[str, Any]:
+        if status not in ("open", "ignored", "resolved"):
+            raise ValueError("无效的问题状态")
+        with self.transaction() as conn:
+            cur = conn.execute("UPDATE issue_log SET status=?, last_seen_at=? WHERE id=?", (status, now_iso(), issue_id))
+            if cur.rowcount == 0:
+                raise KeyError("问题记录不存在")
+            row = conn.execute("SELECT * FROM issue_log WHERE id=?", (issue_id,)).fetchone()
+            return dict(row)
+
+    def issue_summary(self) -> dict[str, Any]:
+        rows = self.fetchall("SELECT status, category, COUNT(*) AS c FROM issue_log GROUP BY status, category")
+        by_status = {"open": 0, "ignored": 0, "resolved": 0}
+        by_category: dict[str, int] = {}
+        for r in rows:
+            st = r["status"]
+            cnt = int(r["c"])
+            by_status[st] = by_status.get(st, 0) + cnt
+            if st == "open":
+                cat = r["category"]
+                by_category[cat] = by_category.get(cat, 0) + cnt
+        return {
+            "open": by_status["open"],
+            "ignored": by_status["ignored"],
+            "resolved": by_status["resolved"],
+            "total": sum(by_status.values()),
+            "by_category": by_category,
+        }
+
+    def list_issues(
+        self,
+        *,
+        status: str = "open",
+        category: str = "",
+        q: str = "",
+        limit: int = 200,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        conds = ["1=1"]
+        params: list[Any] = []
+        if status and status != "all":
+            conds.append("status=?")
+            params.append(status)
+        if category:
+            conds.append("category=?")
+            params.append(category)
+        if q.strip():
+            like = "%" + q.strip().replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+            conds.append("(rel_path LIKE ? ESCAPE '!' OR file_name LIKE ? ESCAPE '!' OR detail LIKE ? ESCAPE '!')")
+            params.extend([like, like, like])
+        where = " AND ".join(conds)
+        total = int((self.fetchone(f"SELECT COUNT(*) AS c FROM issue_log WHERE {where}", tuple(params)) or {"c": 0})["c"])
+        items = self.fetchall(
+            f"SELECT * FROM issue_log WHERE {where} ORDER BY last_seen_at DESC, rel_path ASC LIMIT ? OFFSET ?",
+            (*params, max(1, min(limit, 2000)), max(0, offset)),
+        )
+        return {"total": total, "items": items, "summary": self.issue_summary()}
 
     def list_batches(self) -> list[dict[str, Any]]:
         return self.fetchall(

@@ -15,17 +15,36 @@ import shutil
 import sqlite3
 import stat as file_stat
 import tempfile
+import uuid
 import zipfile
 from contextlib import closing
 from pathlib import Path
+
 from typing import Any
 
 from ..config import AppSettings
-from ..database import Database, now_iso
+from ..database import Database, compute_rel_dir, now_iso
 from .library import JPG_EXTS, RAW_EXTS
+from .media_store import _validate_webp
 
 ARCHIVE = "AutoSelectZP-index-v1.zip"  # Legacy v1 archive read compatibility
 TABLES = ("persons", "photos", "faces")
+_MIN_FREE_BYTES = 256 * 1024 * 1024
+
+
+class PublishPlanMismatch(ValueError):
+    """Raised when a confirmed publish plan_id has expired or local/NAS state drifted."""
+
+
+def _check_local_disk_space(target_dir: Path, required_bytes: int, min_free_bytes: int = _MIN_FREE_BYTES) -> None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    free = shutil.disk_usage(target_dir).free
+    need = max(0, int(required_bytes)) + max(0, int(min_free_bytes))
+    if free < need:
+        raise ValueError(
+            f"本机磁盘剩余空间不足：当前可用 {free / (1024 * 1024):.0f} MB，"
+            f"本次同步至少需要 {need / (1024 * 1024):.0f} MB（含安全余量），请清理磁盘后再重试"
+        )
 
 
 def signature(jpg: Path | None, raw: Path | None) -> str:
@@ -114,7 +133,7 @@ _STORED = {t: [k for k in _COLUMNS[t].split() if k not in _WIRE_DEFAULTS[t]] for
 def _require_catalog(db: Database, settings: AppSettings, role: str) -> None:
     if not settings.photo_root.strip() or not settings.index_share.strip():
         raise ValueError("请先在设置中填写原片和索引目录")
-    if settings.catalog_role != role or db.library_dir.resolve() != settings.active_dir.resolve():
+    if (role == "publisher" and settings.is_readonly) or db.library_dir.resolve() != settings.active_dir.resolve():
         raise ValueError("索引角色与本机数据库不匹配")
 
 
@@ -286,7 +305,7 @@ def _prepare(db: Database, settings: AppSettings, stage):
         if path.is_file():
             previous_bytes += path.stat().st_size
     info: dict[str, Any] = dict(version=2, revision=old.get("revision", 0) + 1, published_at=now_iso())
-    changed: dict[str, tuple[Path, list[Any]]] = {}
+    changed: dict[str, tuple[Path | None, list[Any]]] = {}
     wanted: set[str] = set()
     media_bytes = 0
     with closing(sqlite3.connect(db.db_path)) as conn, gzip.GzipFile(
@@ -315,11 +334,17 @@ def _prepare(db: Database, settings: AppSettings, stage):
                 if key:
                     rel = row["thumb_rel_path" if table == "photos" else "crop_rel_path"]
                     path = db.library_dir / rel
-                    if path not in local:
-                        raise ValueError("本机缓存缺失或路径无效")
-                    cached = previous.get(path)
-                    fp = cached[1] if cached and cached[0] == local[path] else _fingerprint(_webp(path))
-                    verified[path] = (local[path], fp)
+                    if path in local:
+                        cached = previous.get(path)
+                        fp = cached[1] if cached and cached[0] == local[path] else _fingerprint(_webp(path))
+                        verified[path] = (local[path], fp)
+                    else:
+                        # Keep preview read-only and avoid duplicating synced BLOBs on disk.
+                        path = None
+                        blob = conn.execute("SELECT data FROM catalog_media WHERE key=?", (key,)).fetchone()
+                        if not blob or not _validate_webp(blob[0]):
+                            raise ValueError("本机缓存缺失或路径无效")
+                        fp = _fingerprint(blob[0])
                     record["m"] = fp
                     media_bytes += fp[0]
                     wanted.add(key)
@@ -457,14 +482,6 @@ def _plan_key(db, folder):
             *(stamp(db.library_dir / "cache" / name) for name in ("thumbs", "faces")))
 
 
-def _discard(stage=None):
-    global _PREPARED_PLAN
-    with _plan_lock:
-        if _PREPARED_PLAN and (stage is None or stage is _PREPARED_PLAN[2]):
-            _PREPARED_PLAN[2].close()
-            _PREPARED_PLAN = None
-
-
 def preview(db: Database, settings: AppSettings) -> dict[str, Any]:
     global _PREPARED_PLAN
     _discard()
@@ -472,33 +489,47 @@ def preview(db: Database, settings: AppSettings) -> dict[str, Any]:
     stage = tempfile.TemporaryFile(dir=db.library_dir)
     try:
         plan = _prepare(db, settings, stage)
+        plan_id = uuid.uuid4().hex[:16]
         timer = threading.Timer(120, _discard, (stage,))
         timer.daemon = True
         with _plan_lock:
             if _PREPARED_PLAN:
-                _PREPARED_PLAN[2].close()
-            _PREPARED_PLAN = (key, time.monotonic() + 120, stage, plan)
+                _PREPARED_PLAN[3].close()
+            _PREPARED_PLAN = (plan_id, key, time.monotonic() + 120, stage, plan)
         timer.start()
-        return {**plan[0], **plan[1]}
+        return {**plan[0], **plan[1], "plan_id": plan_id}
     except Exception:
         _discard(stage)
         stage.close()
         raise
 
 
+def _discard(stage=None):
+    global _PREPARED_PLAN
+    with _plan_lock:
+        if _PREPARED_PLAN and (stage is None or stage is _PREPARED_PLAN[3]):
+            _PREPARED_PLAN[3].close()
+            _PREPARED_PLAN = None
+
+
 @contextmanager
-def _prepared(db, settings, folder):
+def _prepared(db, settings, folder, expected_plan_id: str | None = None):
     global _PREPARED_PLAN
     with _plan_lock:
         cached, _PREPARED_PLAN = _PREPARED_PLAN, None
     if cached:
-        key, expiry, stage, plan = cached
+        plan_id, key, expiry, stage, plan = cached
         with stage:
             _require_catalog(db, settings, "publisher")
-            if (time.monotonic() < expiry and key == _plan_key(db, folder)
+            valid_id = (expected_plan_id is None) or (plan_id == expected_plan_id)
+            if (valid_id and time.monotonic() < expiry and key == _plan_key(db, folder)
                     and stage.snapshot == (_cache_stamps(db.library_dir), _remote_stamps(_inventory(folder)))):
                 yield stage, plan
                 return
+            if expected_plan_id is not None:
+                raise PublishPlanMismatch("发布预览已过期，或期间本机/NAS 数据及删除数量已发生变化，请重新预览确认后再保存")
+    elif expected_plan_id is not None:
+        raise PublishPlanMismatch("发布预览已过期或未找到对应确认计划，请重新预览确认后再保存")
     with tempfile.TemporaryFile(dir=db.library_dir) as stage:
         yield stage, _prepare(db, settings, stage)
 
@@ -520,9 +551,9 @@ def _replace(path: Path, source) -> None:
 
 
 @_transfer("publish")
-def publish(db: Database, settings: AppSettings) -> dict[str, Any]:
+def publish(db: Database, settings: AppSettings, *, expected_plan_id: str | None = None) -> dict[str, Any]:
     folder = Path(settings.index_share)
-    with _prepared(db, settings, folder) as (stage, plan):
+    with _prepared(db, settings, folder, expected_plan_id=expected_plan_id) as (stage, plan):
         info, estimate, changed, orphaned = plan
         if not info["photos"] and not (
             estimate["has_existing_index"]
@@ -550,9 +581,15 @@ def publish(db: Database, settings: AppSettings) -> dict[str, Any]:
                 local_root = db.library_dir.resolve()
                 def upload(key):
                     path, fp = changed[key]
-                    if path.resolve() != local_root / path.relative_to(db.library_dir):
-                        raise ValueError("本机缓存路径无效")
-                    data = _webp(path)
+                    if path is None:
+                        blob = db.fetchone("SELECT data FROM catalog_media WHERE key=?", (key,))
+                        if not blob:
+                            raise ValueError("本机缓存缺失")
+                        data = blob["data"]
+                    else:
+                        if path.resolve() != local_root / path.relative_to(db.library_dir):
+                            raise ValueError("本机缓存路径无效")
+                        data = _webp(path)
                     if _fingerprint(data) != fp:
                         db.media_hashes = {}
                         raise ValueError("缓存已变化，请重新保存")
@@ -605,6 +642,7 @@ def _sync_v2(db: Database, folder: Path) -> dict[str, Any]:
                     for t, n in {**counts, "catalog_media": info["media_count"]}.items())):
         return dict(info, downloaded_media_count=0, resumed_media_count=0,
                     reused_media_count=info["media_count"], unchanged=True)
+    _check_local_disk_space(db.library_dir, info["catalog_bytes"] * 2)
     media_dir = _media_dir(folder)
     with tempfile.TemporaryFile(dir=db.library_dir) as stage:
         with (folder / CATALOG).open("rb") as src:
@@ -684,6 +722,8 @@ def _sync_v2(db: Database, folder: Path) -> dict[str, Any]:
 
         try:
             sizes = {k: fp[0] for k, fp in missing.items() if k not in resumed}
+            if sizes:
+                _check_local_disk_space(db.library_dir, sum(sizes.values()) * 2 + info["catalog_bytes"] * 2)
             for key, data, byte_size, sha in _media_io(sizes, download):
                 batch.append((key, data, byte_size, sha))
                 buffered += len(data)
@@ -713,12 +753,14 @@ def _sync_v2(db: Database, folder: Path) -> dict[str, Any]:
                 return {**result, "unchanged": True}
             conn.execute("DELETE FROM photos")
             conn.execute("DELETE FROM persons")
-            columns = _STORED
+            columns = {**_STORED, "photos": [*_STORED["photos"], "rel_dir"]}
             sql = {
                 t: f"INSERT INTO {t} ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})"
                 for t, cols in columns.items()
             }
             for table, row, _ in _entries(stage):
+                if table == "photos":
+                    row["rel_dir"] = compute_rel_dir(row["jpg_rel_path"], row["raw_rel_path"])
                 conn.execute(sql[table], [row[k] for k in columns[table]])
             conn.executemany("DELETE FROM catalog_media WHERE key=?", [(k,) for k in local.keys() - wanted])
             conn.executemany(

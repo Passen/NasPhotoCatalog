@@ -52,7 +52,7 @@ def test_nas_two_phase_import_and_resume(client, tmp_path, monkeypatch):
     assert info2["library_stats"]["pending_analysis_count"] == 0
 
     configure(client, tmp_path, "reader")
-    assert client.post("/api/photos/analyze-pending").status_code == 403
+    job_result(client, client.post("/api/photos/analyze-pending"))
 
 
 def test_reveal_photo_in_folder_works_for_publisher_and_reader(client, tmp_path, monkeypatch):

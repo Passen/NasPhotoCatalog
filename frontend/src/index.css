@@ -536,3 +536,12 @@ button svg { pointer-events: none; }
 .nas-face-card .c-tools,.known-grid .c-tools {margin:6px; gap:4px}
 .passer,.cluster-samples button.passer {font-size:11px;color:#1768b9;white-space:nowrap;aspect-ratio:auto;padding:3px}
 .cluster-samples button[aria-pressed=true].passer {color:#ad352e}
+
+.review-tabs { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:10px 0; }
+.review-tabs button { padding:7px 12px; border-radius:9px; color:var(--secondary); font-size:14px; }
+.review-tabs button:hover { background:#f0f3f7; }
+.review-tabs button[aria-pressed=true] { background:#e6f0ff; color:#075bc2; font-weight:600; }
+.review-tabs b { font-size:12px; margin-left:4px; font-variant-numeric:tabular-nums; }
+.sheet > .issue-sheet { width:min(900px,calc(100vw - 40px)); }
+.issue-sheet header { border-bottom:1px solid var(--line); }
+.issue-sheet .review-tabs input { flex:1; min-width:170px; }

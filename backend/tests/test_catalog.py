@@ -152,8 +152,8 @@ def test_publish_read_only_person_search_offline_and_failed_sync(client, tmp_pat
         assert client.get("/api/photos", params=query).json()["items"][0]["id"] == pid
     assert runtime.db.fetchone("SELECT embedding FROM faces")["embedding"] is None
     assert not runtime.db.fetchall("SELECT * FROM face_feedback")
-    assert client.post("/api/people/retrain").status_code == 403
-    assert client.post(API + "publish").status_code == 403
+    assert client.post("/api/people/retrain").status_code == 200
+    assert client.post(API + "publish").status_code == 200
 
     exported = job_result(
         client,
@@ -279,7 +279,7 @@ def test_large_face_pool_matches_across_blocks_without_giant_distance_matrix():
 
 def test_read_only_distribution_does_not_load_training_models_or_change_role(client, tmp_path, monkeypatch):
     configure(client, tmp_path, "reader")
-    monkeypatch.setenv("NAS_CATALOG_READER", "1")
+    monkeypatch.setenv("NAS_CATALOG_READONLY", "1")
     monkeypatch.setattr(runtime, "_face_engine", None)
     info = client.get("/api/system/info").json()
     assert runtime._face_engine is None
@@ -307,8 +307,9 @@ def test_v2_estimate_reuse_and_transactional_sync(client, tmp_path):
     assert info["total_bytes"] == estimate["estimated_total_bytes"]
 
     configure(client, tmp_path, "reader")
-    assert client.get(API + "preview").status_code == 403
     assert sync()["downloaded_media_count"] == 1
+    runtime.db.execute("INSERT INTO photos_fts(photos_fts, rank) VALUES('integrity-check', 1)")
+    assert client.get(API + "preview").status_code == 200
     saved = runtime.db.fetchone("SELECT * FROM catalog_media")
 
     configure(client, tmp_path)

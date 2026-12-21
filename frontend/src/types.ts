@@ -66,11 +66,15 @@ export interface PeopleStats {
   auto_faces: number
   manual_faces: number
   pending_faces: number
+  frequent_cluster_count: number
+  singleton_cluster_count: number
   cluster_count: number
   hard_negatives: number
 }
 
 export interface ClusterOut {
+  photo_count: number
+  date_span: string
   cluster_id: number
   face_count: number
   sample_faces: FaceBox[]
@@ -113,9 +117,14 @@ export interface LearningStatus {
 }
 
 export interface SystemInfo {
+  desktop_mode: boolean
+  ai_available: boolean
   reader_only: boolean
   settings: {
-    catalog_role: 'publisher' | 'reader'
+    device_name: string
+    check_updates_on_start: boolean
+    sync_embeddings: boolean
+    catalog_role: 'workspace' | 'publisher' | 'reader'
     photo_root: string
     nas_source_folders: string[]
     index_share: string
@@ -136,6 +145,12 @@ export interface SystemInfo {
     embedding_dim: number
   }
   library_stats: {
+    open_issues_count: number
+    pending_ops_count: number
+    open_conflicts_count: number
+    active_dir: string
+    sync_revision: number
+    device_name: string
     learning_status?: LearningStatus
     library_dir: string
     photo_count: number
@@ -144,4 +159,65 @@ export interface SystemInfo {
     empty_removal?: boolean
     excluded_folders?: string[]
   }
+}
+
+export interface SyncCheckStatus {
+  configured: boolean
+  connected: boolean
+  protocol: number
+  local_revision: number
+  remote_revision: number
+  behind_count: number
+  pending_ops: number
+  open_conflicts: number
+  has_update: boolean
+  remote_device: string
+  remote_published_at: string
+  error: string
+}
+
+export interface SyncConflict {
+  id: string
+  summary: string
+  local: { value: unknown }
+  remote: { value: unknown }
+}
+
+export interface SyncRunResult {
+  status: 'synced' | 'empty' | 'conflicts'
+  revision: number
+  pulled_ops: number
+  pushed_ops: number
+  auto_merged: number
+  conflicts: SyncConflict[]
+  unchanged?: boolean
+  bootstrapped_local?: boolean
+  bootstrapped_remote?: boolean
+  message?: string
+}
+
+export interface SyncRevision {
+  revision: number
+  commit_id: string
+  published_at: string
+  device_name: string
+}
+
+export type MergeCandidate = {
+  cluster_a: ClusterOut & {rep_face_id:string}
+  cluster_b: ClusterOut & {rep_face_id:string}
+  similarity:number
+}
+export type IssueStatus = 'open'|'ignored'|'resolved'
+export type IssuePage = {
+  items: {id:string; file_name:string; rel_path:string; category:string; detail:string; file_size:number; retry_count:number; status:IssueStatus}[]
+  total:number
+  summary:Record<IssueStatus,number>
+}
+
+export interface PhotoPage {
+  items: PhotoSummary[]
+  total?: number | null
+  next_cursor?: string | null
+  has_more?: boolean
 }

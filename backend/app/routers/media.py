@@ -1,20 +1,15 @@
-from hashlib import blake2b
+from fastapi import HTTPException, Response
 
-from fastapi import Response
-from fastapi.responses import FileResponse
+from ..config import config_manager
+from ..services.media_store import MediaStore
 
 
-def media_response(request, *, media=None, path=None):
-    private = "private, max-age=0, must-revalidate"
-    if media is not None:
-        digest = media["sha256"] or blake2b(media["data"], digest_size=16).hexdigest()
-    else:
-        st = path.stat()
-        digest = f"{st.st_size}-{st.st_mtime_ns}"
-    headers = {"ETag": f'"{digest}"', "Cache-Control": private}
-    if request.headers.get("if-none-match") == headers["ETag"]:
+def media_response(request, db, key, rel):
+    result = MediaStore(db, config_manager.settings.index_share).read_with_etag(key, rel)
+    if not result:
+        raise HTTPException(404, "缩略图不存在")
+    data, etag = result
+    headers = {"ETag": etag, "Cache-Control": "private, max-age=0, must-revalidate"}
+    if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers=headers)
-    if media is not None:
-        return Response(media["data"], media_type="image/webp", headers=headers)
-    headers["Cache-Control"] = "public, max-age=3600"
-    return FileResponse(str(path), media_type="image/webp", headers=headers)
+    return Response(data, media_type="image/webp", headers=headers)

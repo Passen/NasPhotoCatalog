@@ -1,6 +1,8 @@
 import type {
+  PhotoPage,
+  SyncCheckStatus, SyncConflict, SyncRevision, SyncRunResult,
   BatchInfo,
-  ClusterOut,
+  ClusterOut, MergeCandidate, IssuePage, IssueStatus,
   FaceBox,
   JobState,
   PendingItem,
@@ -25,7 +27,21 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>
 }
 
+function post<T>(url: string, body: unknown) {
+  return request<T>(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+}
+
 export const api = {
+  syncCheck: () => request<SyncCheckStatus>('/api/system/sync/check'),
+  syncRun: (include_embeddings?: boolean | null) => post<SyncRunResult>('/api/system/sync/run', { include_embeddings }),
+  syncConflicts: () => request<{ conflicts: SyncConflict[] }>('/api/system/sync/conflicts'),
+  resolveConflict: (id: string, choice: 'keep_local' | 'keep_remote') =>
+    post('/api/system/sync/conflicts/' + encodeURIComponent(id) + '/resolve', { choice }),
+  syncRevisions: () => request<{ revisions: SyncRevision[] }>('/api/system/sync/revisions'),
+  rollbackRevision: (revision: number) => post('/api/system/sync/rollback', { revision }),
+  publishCatalog: (planId?: string) =>
+    request<{ photos: number; persons: number; published_at: string; unchanged?: boolean }>(
+      '/api/system/catalog/publish' + (planId ? '?plan_id=' + encodeURIComponent(planId) : ''), { method: 'POST' }),
   similar: (file: File, folder: string, signal: AbortSignal) => {
     const body = new FormData()
     body.set('file', file)
@@ -42,7 +58,7 @@ export const api = {
   }>('/api/system/catalog/progress'),
   cancelCatalogTransfer: () => request<{ cancelled: boolean }>('/api/system/catalog/cancel', { method: 'POST' }),
   previewCatalog: () => request<{
-    index_share: string; photos: number; persons: number; faces: number
+    plan_id: string; index_share: string; photos: number; persons: number; faces: number
     has_existing_index: boolean; existing_revision: number
     estimated_total_bytes: number; existing_nas_bytes: number; catalog_bytes: number
     delta_upload_bytes: number; new_media_count: number; reused_media_count: number; removed_media_count: number
@@ -90,6 +106,8 @@ export const api = {
     personIds?: string[]
     q?: string
     limit?: number
+    cursor?: string
+    include_total?: boolean
     offset?: number
   }, signal?: AbortSignal) => {
     const sp = new URLSearchParams()
@@ -104,7 +122,9 @@ export const api = {
     if (params.q) sp.set('q', params.q)
     if (params.limit) sp.set('limit', String(params.limit))
     if (params.offset) sp.set('offset', String(params.offset))
-    return request<{ total: number; items: PhotoSummary[] }>(`/api/photos?${sp.toString()}`, { signal })
+    if (params.cursor) sp.set('cursor', params.cursor)
+    if (params.include_total !== undefined) sp.set('include_total', String(params.include_total))
+    return request<PhotoPage>(`/api/photos?${sp.toString()}`, { signal })
   },
   analyzePending: () => request<JobState>('/api/photos/analyze-pending', { method: 'POST' }),
   revealPhoto: (id: string) =>
@@ -140,8 +160,30 @@ export const api = {
   getPersonFaces: (id: string, limit = 0, offset = 0, signal?: AbortSignal) =>
     request<FaceBox[]>(`/api/people/${id}/faces?limit=${limit}&offset=${offset}`, { signal }),
   listPending: (limit = 80, offset = 0, signal?: AbortSignal) => request<PendingItem[]>(`/api/people/pending?limit=${limit}&offset=${offset}`, { signal }),
-  listClusters: (minSize = 1, limit = 0, offset = 0, sample_limit = 16, signal?: AbortSignal, clusterId?: number) =>
-    request<ClusterOut[]>(`/api/people/clusters?min_size=${minSize}&limit=${limit}&offset=${offset}&sample_limit=${sample_limit}${clusterId == null ? '' : '&cluster_id=' + clusterId}`, { signal }),
+  getClusterMergeCandidates: (signal?:AbortSignal) =>
+    request<{candidates:MergeCandidate[]}>('/api/people/clusters/merge-candidates', {signal}),
+  mergeClusters: (target_cluster_id:number, source_cluster_id:number, person_name='') =>
+    post('/api/people/clusters/merge', {target_cluster_id, source_cluster_id, person_name}),
+  rejectMerge: (rep_face_a:string, rep_face_b:string) =>
+    post('/api/people/clusters/reject-merge', {rep_face_a, rep_face_b}),
+  dismissClusters: (cluster_ids:number[]) => post('/api/people/clusters/dismiss', {cluster_ids}),
+  issues: (status:IssueStatus, category:string, q:string, offset:number, signal?:AbortSignal) =>
+    request<IssuePage>('/api/system/issues?' + new URLSearchParams({status,category,q,offset:String(offset),limit:'50'}), {signal}),
+  auditIssues: () => post<JobState>('/api/system/issues/audit', {}),
+  retryIssues: (issue_ids:string[]=[]) => post<JobState>('/api/system/issues/retry', {issue_ids}),
+  revealIssue: (id:string) => post('/api/system/issues/'+id+'/reveal', {}),
+  issueStatus: (id:string,status:IssueStatus) => post('/api/system/issues/'+id+'/status', {status}),
+  exportIssues: async (category:string) => {
+    const res = await fetch('/api/system/issues/export.csv?category='+encodeURIComponent(category))
+    if (!res.ok) throw new Error('导出失败')
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(await res.blob())
+    a.download = 'issues.csv'
+    a.click()
+    setTimeout(()=>URL.revokeObjectURL(a.href), 30000)
+  },
+  listClusters: (minSize = 1, limit = 0, offset = 0, sample_limit = 16, signal?: AbortSignal, clusterId?: number, tier: 'all'|'frequent'|'singletons' = 'all') =>
+    request<ClusterOut[]>(`/api/people/clusters?tier=${tier}&min_size=${minSize}&limit=${limit}&offset=${offset}&sample_limit=${sample_limit}${clusterId == null ? '' : '&cluster_id=' + clusterId}`, { signal }),
   assignFace: (faceId: string, body: { person_id?: string; person_name?: string; role_tag?: string; retrain?: boolean; async_retrain?: boolean }) =>
     request(`/api/people/faces/${faceId}/assign`, {
       method: 'POST',

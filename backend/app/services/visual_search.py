@@ -137,7 +137,7 @@ class Thumb(NamedTuple):
 
 def _read(db: Database, thumb: Thumb, reader: bool):
     try:
-        if reader:
+        if thumb.stamp.startswith(f"{VERSION}blob:"):
             row = db.fetchone("SELECT data FROM catalog_media WHERE key=?", ("thumb-" + thumb.pid,))
             if not row:
                 return None
@@ -161,9 +161,9 @@ def _candidates(db: Database, reader: bool, folder: str, people: str):
         conditions.append("p.id IN (SELECT photo_id FROM faces WHERE person_id=? AND is_background=0)")
         params.append(person)
 
-    media = "JOIN catalog_media m ON m.key='thumb-'||p.id" if reader else ""
-    stamp_col = "m.rowid" if reader else "0"
-    inventory = {} if reader else _inventory(db.library_dir)
+    media = "LEFT JOIN catalog_media m ON m.key='thumb-'||p.id"
+    stamp_col = "m.rowid"
+    inventory = _inventory(db.library_dir)
     key = (db.data_token(), reader, folder, people)
     cached_plan = db.visual_cache.get(key)
     if cached_plan and cached_plan[0] == inventory:
@@ -176,7 +176,7 @@ def _candidates(db: Database, reader: bool, folder: str, people: str):
             WHERE {' AND '.join(conditions)}""", params).fetchall()
     available, missing = [], []
     for pid, rel, rowid, cached, ph, dh, vec in rows:
-        stamp = f"{VERSION}blob:{rowid}:{rel}" if reader else inventory.get(rel)
+        stamp = inventory.get(rel) or (f"{VERSION}blob:{rowid}:{rel}" if rowid else None)
         if not stamp:
             continue
         if cached == stamp and len(ph) == len(dh) == 8 and len(vec) == 336:
