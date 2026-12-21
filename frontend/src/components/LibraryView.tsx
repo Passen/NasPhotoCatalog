@@ -1,7 +1,8 @@
-import React from 'react'
-import { FolderPlus, Sparkles, X } from 'lucide-react'
+import React, { useEffect, useState } from 'react'
+import { Calendar, FolderPlus, Sparkles, X } from 'lucide-react'
+import { api } from '../api'
 import { EmptyAlbum, PhotoGrid } from './PhotoGrid'
-import type { PersonOut, PhotoSummary } from '../types'
+import type { PersonOut, PhotoSummary, TimelineYear } from '../types'
 
 interface LibraryViewProps {
   filters: {
@@ -12,6 +13,8 @@ interface LibraryViewProps {
   }
   selectionKey:string
   canClear:boolean
+  selectedIds?: string[]
+  onSelectionChange?: (ids: string[]) => void
   onExportIds:(ids:string[])=>void
   reader: boolean
   publisher: boolean
@@ -32,8 +35,14 @@ interface LibraryViewProps {
   onOpenImport: () => void
 }
 
+function monthRange(ym: string): [string, string] {
+  const [y, m] = ym.split('-').map(Number)
+  const lastDay = new Date(y, m, 0).getDate()
+  return [`${ym}-01`, `${ym}-${String(lastDay).padStart(2, '0')}`]
+}
+
 export const LibraryView: React.FC<LibraryViewProps> = ({
-  filters:f,selectionKey,canClear,onExportIds,reader,
+  filters:f,selectionKey,canClear,onSelectionChange,onExportIds,reader,
   publisher,
   total,
   loadingMore,
@@ -52,9 +61,23 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onOpenImport,
 }) => {
   const [selected,setSelected] = React.useState(new Set<string>())
+  const [timeline, setTimeline] = useState<TimelineYear[]>([])
+  const [expandedYear, setExpandedYear] = useState('')
   const anchor = React.useRef('')
-  const clear = React.useCallback(()=>{anchor.current='';setSelected(new Set())},[])
+  const updateSelected = React.useCallback((next: Set<string>) => {
+    setSelected(next)
+    onSelectionChange?.([...next])
+  }, [onSelectionChange])
+  const clear = React.useCallback(()=>{anchor.current='';updateSelected(new Set())},[updateSelected])
   React.useLayoutEffect(clear,[selectionKey,clear])
+  useEffect(() => {
+    if (banner || !hasPhotos) { setTimeline([]); return }
+    const ctrl = new AbortController()
+    api.getTimeline(activeFolder, selectedPersons.map(p => p.id), f.personMode, ctrl.signal)
+      .then(res => { if (!ctrl.signal.aborted) setTimeline(res.years) })
+      .catch(() => {})
+    return () => ctrl.abort()
+  }, [banner, hasPhotos, activeFolder, selectedPersons.map(p => p.id).join(','), f.personMode])
   React.useEffect(()=>{
     if (!canClear || !selected.size) return
     const key=(e:KeyboardEvent)=>{if(e.key==='Escape' && !document.querySelector('dialog[open]')) clear()}
@@ -71,7 +94,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       else next.add(id)
       anchor.current=id
     }
-    setSelected(next)
+    updateSelected(next)
   }
   if (!banner && !hasPhotos && !photos.length) {
     return (
@@ -96,6 +119,9 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     ? selectedPersons.map((p) => p.name).join(' + ') + (activeFolder ? ` · ${activeFolder}` : '')
     : (activeFolder || '所有照片')
 
+  const hasExtraFilters = Boolean(f.dateFrom || f.dateTo || f.onlyRaw)
+  const activeYearObj = timeline.find(y => y.year === expandedYear)
+
   return (
     <main className="album-scroll" key={banner ? "visual" : JSON.stringify([activeFolder, selectedPersons.map(p => p.id)])}>
       {banner ?? <div className="page-heading">
@@ -110,6 +136,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           </div>
         </div>
         <div className="page-actions">
+          {selectedPersons.length > 0 && hasExtraFilters && (
+            <button
+              className="control subtle text-amber-800"
+              onClick={() => { f.setDateFrom(''); f.setDateTo(''); f.setOnlyRaw(false); setExpandedYear('') }}
+            >
+              <X size={14} /> 清除附加日期/RAW筛选
+            </button>
+          )}
           {selectedPersons.length > 0 && onClearPersons && (
             <button className="control subtle" onClick={onClearPersons}>
               <X size={14} /> 清除人物筛选
@@ -127,13 +161,64 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         <button onClick={()=>f.setSortOrder(f.sortOrder==='desc'?'asc':'desc')}>{f.sortOrder==='desc'?'最新拍摄':'最早拍摄'}</button>
         <input aria-label="起始日期" type="date" max={f.dateTo} value={f.dateFrom} onChange={e=>f.setDateFrom(e.target.value)}/>至
         <input aria-label="结束日期" type="date" min={f.dateFrom} value={f.dateTo} onChange={e=>f.setDateTo(e.target.value)}/>
-        {(f.dateFrom||f.dateTo)&&<button onClick={()=>{f.setDateFrom('');f.setDateTo('')}}>清除日期</button>}
+        {(f.dateFrom||f.dateTo)&&<button onClick={()=>{f.setDateFrom('');f.setDateTo('');setExpandedYear('')}}>清除日期</button>}
         <button aria-pressed={f.onlyRaw} onClick={()=>f.setOnlyRaw(!f.onlyRaw)}>仅 RAW</button>
         {selectedPersons.length>1 && <button onClick={()=>f.setPersonMode(f.personMode==='all'?'any':'all')}>{f.personMode==='all'?'合照(全部)':'任一人物'}</button>}
       </div>}
+
+      {!banner && timeline.length > 1 && (
+        <div className="px-6 pb-2 space-y-1.5 text-xs">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-gray-500 flex items-center gap-1"><Calendar size={12} /> 时间轴：</span>
+            <button
+              type="button"
+              className={`px-2 py-0.5 rounded-full border ${!f.dateFrom && !f.dateTo ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'}`}
+              onClick={() => { f.setDateFrom(''); f.setDateTo(''); setExpandedYear('') }}
+            >
+              全部
+            </button>
+            {timeline.map((yr) => {
+              const active = f.dateFrom.startsWith(yr.year) && f.dateTo.startsWith(yr.year)
+              return (
+                <button
+                  key={yr.year}
+                  type="button"
+                  className={`px-2 py-0.5 rounded-full border ${active ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'}`}
+                  onClick={() => {
+                    setExpandedYear(prev => prev === yr.year ? '' : yr.year)
+                    f.setDateFrom(`${yr.year}-01-01`)
+                    f.setDateTo(`${yr.year}-12-31`)
+                  }}
+                >
+                  {yr.year}年 ({yr.count.toLocaleString()})
+                </button>
+              )
+            })}
+          </div>
+          {activeYearObj && activeYearObj.months.length > 0 && (
+            <div className="flex items-center gap-1.5 flex-wrap pl-14">
+              {activeYearObj.months.map((m) => {
+                const [from, to] = monthRange(m.ym)
+                const active = f.dateFrom === from && f.dateTo === to
+                return (
+                  <button
+                    key={m.ym}
+                    type="button"
+                    className={`px-2 py-0.5 rounded-full border ${active ? 'bg-blue-100 text-blue-800 border-blue-300 font-medium' : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'}`}
+                    onClick={() => { f.setDateFrom(from); f.setDateTo(to) }}
+                  >
+                    {m.month}月 ({m.count})
+                  </button>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {!!selected.size && <div className="c-tools selection-bar">
         <span>已选 {selected.size} 张</span>
-        <button onClick={()=>setSelected(new Set(photos.map(p=>p.id)))}>全选已加载</button>
+        <button onClick={()=>updateSelected(new Set(photos.map(p=>p.id)))}>全选已加载</button>
         <button disabled={jobBusy} onClick={()=>onExportIds([...selected])}>导出已选</button>
         <button onClick={clear}>取消选择</button>
       </div>}

@@ -90,20 +90,33 @@ def write_media_packs(
     return pack_ids, index
 
 
+_PACK_INDEX_CACHE: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+
+
 def load_pack_index(packs_dir: Path, pack_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
     merged: dict[str, dict[str, Any]] = {}
+    root_key = str(packs_dir.resolve()) if packs_dir.exists() else str(packs_dir)
     for pid in pack_ids:
         if not isinstance(pid, str) or not pid.replace("-", "").isalnum():
             raise ValueError("无效的媒体包编号")
-        idx_path = packs_dir / f"{pid}.idx.json"
-        if not idx_path.is_file():
-            continue
-        doc = json.loads(idx_path.read_text(encoding="utf-8"))
-        entries = doc.get("entries") or {}
-        for key, meta in entries.items():
-            if meta.get("pack") != pid or not 0 < int(meta["length"]) <= 4194304:
-                raise ValueError("媒体包索引无效")
-            merged[key] = meta
+        cache_key = (root_key, pid)
+        cached = _PACK_INDEX_CACHE.get(cache_key)
+        if cached is None:
+            idx_path = packs_dir / f"{pid}.idx.json"
+            if not idx_path.is_file():
+                continue
+            doc = json.loads(idx_path.read_text(encoding="utf-8"))
+            entries = doc.get("entries") or {}
+            validated: dict[str, dict[str, Any]] = {}
+            for key, meta in entries.items():
+                if meta.get("pack") != pid or not 0 < int(meta["length"]) <= 4194304:
+                    raise ValueError("媒体包索引无效")
+                validated[key] = meta
+            if len(_PACK_INDEX_CACHE) >= 512:
+                _PACK_INDEX_CACHE.clear()
+            _PACK_INDEX_CACHE[cache_key] = validated
+            cached = validated
+        merged.update(cached)
     return merged
 
 
@@ -206,6 +219,24 @@ def write_embeddings_shard(
         "bytes": len(compressed),
         "sha256": sha,
     }
+
+
+def read_embeddings_shard_ids(emb_root: Path, meta: dict[str, Any]) -> list[str]:
+    """Read ONLY the header face_ids from a shard without unpacking float16 matrices."""
+    model_fp = str(meta["model_fp"])
+    shard = str(meta["shard"])
+    if any(bad in model_fp + shard for bad in ("/", "\\", "..")):
+        raise ValueError("无效的特征包路径")
+    path = emb_root / model_fp / shard
+    with gzip.open(path, "rb") as gz:
+        raw_len = gz.read(4)
+        if len(raw_len) < 4:
+            return []
+        (hlen,) = struct.unpack("<I", raw_len)
+        header = json.loads(gz.read(hlen).decode("utf-8"))
+    if header.get("model_fp") != model_fp or int(header.get("dim") or 0) != int(meta.get("dim") or 0):
+        raise ValueError("特征包模型或维度不匹配")
+    return [str(fid) for fid in header.get("face_ids") or []]
 
 
 def read_embeddings_shard(emb_root: Path, meta: dict[str, Any]) -> list[tuple[str, bytes, int]]:

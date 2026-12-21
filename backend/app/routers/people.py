@@ -287,9 +287,10 @@ def merge_persons(target_person_id: str, req: MergeRequest) -> dict[str, Any]:
         raise HTTPException(400, "不能合并同一个人")
     db = runtime.db
     with db.transaction() as conn:
-        if not db.fetchone("SELECT 1 FROM persons WHERE id=?", (target_person_id,)):
+        target_row = conn.execute("SELECT id, name, role_tag FROM persons WHERE id=?", (target_person_id,)).fetchone()
+        if not target_row:
             raise HTTPException(404, "目标人物不存在")
-        if not db.fetchone("SELECT 1 FROM persons WHERE id=?", (req.source_person_id,)):
+        if not conn.execute("SELECT 1 FROM persons WHERE id=?", (req.source_person_id,)).fetchone():
             raise HTTPException(404, "源人物不存在")
         conn.execute(
             "UPDATE faces SET person_id=? WHERE person_id=?",
@@ -300,12 +301,19 @@ def merge_persons(target_person_id: str, req: MergeRequest) -> dict[str, Any]:
             (target_person_id, req.source_person_id),
         )
         conn.execute("UPDATE faces SET suggested_person_id=? WHERE suggested_person_id=?", (target_person_id, req.source_person_id))
+        conn.execute("DELETE FROM face_feedback WHERE person_id=?", (req.source_person_id,))
+        conn.execute("INSERT OR REPLACE INTO tombstones VALUES ('person',?,?,?)",
+                     (req.source_person_id, now_iso(), ""))
         conn.execute("DELETE FROM persons WHERE id=?", (req.source_person_id,))
         db.refresh_person_cover_in(conn, target_person_id)
         conn.execute("INSERT OR REPLACE INTO person_merges VALUES (?,?,?)",
                      (req.source_person_id, target_person_id, now_iso()))
-        _record(db, conn, "person.merge", req.source_person_id,
-                {"source_person_id": req.source_person_id, "target_person_id": target_person_id})
+        _record(db, conn, "person.merge", target_person_id, {
+            "source_person_id": req.source_person_id,
+            "target_person_id": target_person_id,
+            "target_name": target_row["name"],
+            "target_role_tag": target_row["role_tag"] or "",
+        })
     stats = trigger_learning(db, config_manager.settings, retrain=True, async_retrain=req.async_retrain)
     return {"merged_into": target_person_id, "learning": stats}
 
@@ -334,6 +342,41 @@ def get_person_faces(person_id: str, limit: int = 0, offset: int = 0) -> list[di
         fb["photo_thumb_url"] = f"/api/photos/{r['photo_id']}/thumb"
         out.append(fb)
     return out
+
+
+@router.get("/background")
+def list_background_faces(limit: int = Query(80, ge=1, le=200), offset: int = Query(0, ge=0)) -> dict[str, Any]:
+    """List hidden/passerby faces that have crops so users can inspect and recover accidental markings."""
+    db = runtime.db
+    total = int(
+        (
+            db.fetchone(
+                """SELECT COUNT(*) AS c FROM faces f INDEXED BY idx_faces_bg
+                   JOIN photos p ON p.id=f.photo_id AND p.archived=0
+                   WHERE f.is_background=1 AND f.crop_rel_path != ''"""
+            )
+            or {"c": 0}
+        )["c"]
+    )
+    rows = db.fetchall(
+        f"""
+        SELECT {_FACE_LIGHT_COLS}, ph.file_name AS photo_file_name, ph.captured_at AS photo_captured_at
+        FROM faces f INDEXED BY idx_faces_bg
+        JOIN photos ph ON f.photo_id=ph.id AND ph.archived=0
+        WHERE f.is_background=1 AND f.crop_rel_path != ''
+        ORDER BY f.salience_score DESC, f.id ASC
+        LIMIT ? OFFSET ?
+        """,
+        (limit, offset),
+    )
+    items = []
+    for r in rows:
+        fb = _row_to_facebox(r).model_dump()
+        fb["photo_file_name"] = r["photo_file_name"]
+        fb["photo_captured_at"] = r["photo_captured_at"]
+        fb["photo_thumb_url"] = f"/api/photos/{r['photo_id']}/thumb"
+        items.append(fb)
+    return {"total": total, "items": items}
 
 
 @router.get("/pending")

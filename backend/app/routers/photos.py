@@ -26,7 +26,7 @@ from ..models import ExportRequest, ImportRequest
 from ..runtime import runtime
 from ..services import issue_tracker, nas_folders, visual_search
 from ..services.catalog import indexed_source, signature
-from ..services.exporter import export_photos, resolve_source_path
+from ..services.exporter import estimate_export, export_photos, resolve_source_path
 from ..services.face_engine import FaceModelUnavailable
 from ..services.face_learning import face_learner_scheduler
 from ..services.folder_picker import reveal_in_explorer
@@ -273,6 +273,49 @@ def _run_analyze_batch(ids, cancel):
 @router.get("/batches")
 def list_batches() -> list[dict[str, Any]]:
     return runtime.db.list_batches()
+
+
+@router.get("/timeline")
+def photo_timeline(folder: str = "", person_ids: str = "", person_mode: Literal["all", "any"] = "all") -> dict[str, Any]:
+    """Fast year/month photo count summary for quick timeline jump (uses idx_photos_archived_captured)."""
+    db = runtime.db
+    conds = ["p.archived=0", "length(p.captured_at) >= 7"]
+    params: list[Any] = []
+    if folder:
+        try:
+            nas_folders.folder_filter(folder, conds, params)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    pids = list(dict.fromkeys(s.strip() for s in person_ids.split(",") if s.strip()))
+    if pids:
+        if person_mode == "any":
+            ph = ",".join("?" for _ in pids)
+            conds.append(f"p.id IN (SELECT f.photo_id FROM faces f WHERE f.person_id IN ({ph}) AND f.is_background=0)")
+            params.extend(pids)
+        else:
+            for pid in pids:
+                conds.append("p.id IN (SELECT f.photo_id FROM faces f WHERE f.person_id=? AND f.is_background=0)")
+                params.append(pid)
+    where = " AND ".join(conds)
+    cache_key = f"timeline:{where}:{repr(params)}"
+
+    def _query(conn):
+        rows = conn.execute(
+            f"SELECT substr(p.captured_at, 1, 7) AS ym, COUNT(*) AS c FROM photos p WHERE {where} GROUP BY ym ORDER BY ym DESC",
+            tuple(params),
+        ).fetchall()
+        years: dict[str, dict[str, Any]] = {}
+        for ym, cnt in rows:
+            ym_s = str(ym or "")
+            if len(ym_s) != 7 or ym_s[4] != "-":
+                continue
+            y, m = ym_s[:4], ym_s[5:7]
+            bucket = years.setdefault(y, {"year": y, "count": 0, "months": []})
+            bucket["count"] += int(cnt)
+            bucket["months"].append({"month": m, "ym": ym_s, "count": int(cnt)})
+        return {"years": list(years.values())}
+
+    return db.cached_query(cache_key, _query)
 
 
 def _encode_cursor(captured_at: str, file_name: str, photo_id: str) -> str:
@@ -608,18 +651,30 @@ def get_thumb(photo_id: str, request: Request) -> Response:
 @router.get("/{photo_id}/preview")
 def get_preview(
     photo_id: str,
+    request: Request,
     max_side: int = Query(1800, ge=320, le=3200),
 ) -> Response:
     db = runtime.db
     row = db.fetchone("SELECT * FROM visible_photos WHERE id=?", (photo_id,))
     if not row:
         raise HTTPException(404, "照片不存在")
-    src = resolve_source_path(row)
     key = f"{photo_id}:{row.get('source_signature','')}:{'raw' if row.get('use_raw') else 'jpg'}"
+    etag = f'"{hashlib.blake2b(f"{key}:{max_side}".encode(), digest_size=12).hexdigest()}"'
+    headers = {"ETag": etag, "Cache-Control": "private, max-age=60"}
+    cached = preview_cache.get_cached_jpeg(key, max_side=max_side, quality=88)
+    is_unc = config_manager.settings.photo_root.strip().startswith("\\\\")
+    # For SMB/UNC shares (or conditional ETag revalidation), serve warm L1 cache without extra SMB roundtrips.
+    if cached is not None and (is_unc or request.headers.get("if-none-match") == etag):
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers=headers)
+        return Response(content=cached, media_type="image/jpeg", headers=headers)
+    src = resolve_source_path(row)
     payload = preview_cache.get_or_encode_jpeg(
         key, src, max_side=max_side, quality=88,
         orig_w=int(row.get("width") or 0), orig_h=int(row.get("height") or 0))
-    return Response(content=payload, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return Response(content=payload, media_type="image/jpeg", headers=headers)
 
 
 @router.post("/import")
@@ -668,12 +723,24 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
         pending_scan: list[tuple[str, str]] = []
         hidden = 0
 
-        previous = {
-            (r["jpg_rel_path"], r["raw_rel_path"]): r
-            for r in runtime.db.fetchall(
+        if targets and all(t != root for t in targets):
+            prev_rows: list[dict[str, Any]] = []
+            for t in targets:
+                pref = t.relative_to(root).as_posix() + "/"
+                upper = pref[:-1] + "0"
+                prev_rows.extend(
+                    runtime.db.fetchall(
+                        """SELECT id,jpg_rel_path,raw_rel_path,source_signature,scanned,batch_name
+                           FROM photos INDEXED BY idx_photos_archived_reldir
+                           WHERE archived=0 AND rel_dir >= ? COLLATE NOCASE AND rel_dir < ? COLLATE NOCASE""",
+                        (pref, upper),
+                    )
+                )
+        else:
+            prev_rows = runtime.db.fetchall(
                 "SELECT id,jpg_rel_path,raw_rel_path,source_signature,scanned,batch_name FROM visible_photos"
             )
-        }
+        previous = {(r["jpg_rel_path"], r["raw_rel_path"]): r for r in prev_rows}
         for idx, (jpg_p, raw_p) in enumerate(pairs, start=1):
             if cancel_ev.is_set():
                 break
@@ -807,6 +874,16 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
 
     job = job_manager.start("import", work, f"开始扫描 {batch_name}")
     return job.model_dump()
+
+
+@router.post("/export/estimate")
+def estimate_export_photos(req: ExportRequest) -> dict[str, Any]:
+    if req.folder:
+        try:
+            nas_folders.relative_folder(Path(), req.folder)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    return estimate_export(runtime.db, req)
 
 
 @router.post("/export")

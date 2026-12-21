@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Check, Cpu, Loader2, Sliders, X } from 'lucide-react'
 import { api } from '../api'
-import type { IssuePage, IssueStatus, SyncRevision, SyncConflict, JobState, PersonOut, PhotoSummary, SystemInfo } from '../types'
+import type { ExportEstimate, IssuePage, IssueStatus, SyncRevision, SyncConflict, JobState, PersonOut, PhotoSummary, SystemInfo } from '../types'
 
 export function Sheet({ onClose, children }: { onClose: () => void; children: React.ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null)
@@ -88,7 +88,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   onClose,
   onJobStarted,
 }) => {
-  const resultIds = photoIds ?? visualIds
+  const [useCheckedOnly, setUseCheckedOnly] = useState(Boolean(photoIds?.length))
+  const activePhotoIds = useCheckedOnly && photoIds?.length ? photoIds : undefined
+  const resultIds = activePhotoIds ?? visualIds
   const explicit = single || resultIds
   const [format,setFormat] = useState<'both'|'jpg'|'raw'>('both')
   const [structure,setStructure] = useState(false)
@@ -97,6 +99,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     catch { return '' }
   })
   const [groupByPerson, setGroupByPerson] = useState(false)
+  const [useHardlinks, setUseHardlinks] = useState(false)
+  const [est, setEst] = useState<ExportEstimate | null>(null)
   const [err, setErr] = useState('')
   const picker = useFolderPicker('选择原片导出目录', setOutputDir, setErr)
   const scope = [
@@ -105,6 +109,27 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     selectedPersonIds.length > 0 && `人物：${persons.filter((p) => selectedPersonIds.includes(p.id)).map((p) => p.name).join(personMode==='any'?' 或 ':' + ')}`,
     query && `搜索「${query}」`,
   ].filter(Boolean).join(' · ')
+
+  useEffect(() => {
+    const ctrl = new AbortController()
+    const timer = window.setTimeout(() => {
+      api.estimateExport({
+        output_dir: outputDir.trim(),
+        folder: explicit ? '' : folder,
+        q: explicit ? '' : query,
+        photo_ids: single ? [single.id] : resultIds ?? [],
+        person_ids: explicit ? [] : selectedPersonIds,
+        group_by_person: groupByPerson,
+        preserve_structure: structure,
+        file_format: format,
+        use_hardlinks: useHardlinks,
+        ...(!explicit && { date_from: dateFrom, date_to: dateTo, person_mode: personMode, only_raw: onlyRaw }),
+      }, ctrl.signal).then(setEst).catch(() => {})
+    }, 150)
+    return () => { window.clearTimeout(timer); ctrl.abort() }
+  }, [outputDir, explicit, folder, query, single, resultIds, selectedPersonIds, groupByPerson, structure, format, useHardlinks, dateFrom, dateTo, personMode, onlyRaw])
+
+  const fmtSize = (b: number) => b >= 1073741824 ? (b / 1073741824).toFixed(2) + ' GB' : (b / 1048576).toFixed(1) + ' MB'
 
   const submit = async () => {
     setErr('')
@@ -118,6 +143,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         photo_ids: single ? [single.id] : resultIds ?? [],
         person_ids: explicit ? [] : selectedPersonIds,
         group_by_person: groupByPerson, preserve_structure:structure,file_format:format,
+        use_hardlinks: useHardlinks,
         ...(!explicit && {date_from:dateFrom,date_to:dateTo,person_mode:personMode,only_raw:onlyRaw}),
       })
       try { localStorage.setItem('npc_last_export_dir',outputDir.trim()) } catch {}
@@ -139,11 +165,25 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           <button onClick={onClose} aria-label="关闭" className="icon-control"><X size={18} /></button>
         </div>
         <div className="p-5 space-y-4 text-sm">
-          <div className="bg-gray-100 rounded-lg px-3 py-2 text-xs text-gray-700">
-            {single
-              ? `当前照片：${single.file_name}（导出原始 JPG / RAW 文件，不重新压缩）`
-              : resultIds ? `${photoIds?'指定照片':'本次搜图结果'} · ${resultIds.length} 张原片（需连接 NAS）`
-              : `范围：${scope || '全部照片'}（按原字节复制 JPG 与同名 RAW，需连接 NAS）`}
+          <div className="bg-gray-100 rounded-lg px-3 py-2 text-xs text-gray-700 space-y-1.5">
+            <div>
+              {single
+                ? `当前照片：${single.file_name}（导出原始 JPG / RAW 文件，不重新压缩）`
+                : resultIds ? `${activePhotoIds?'已勾选照片':'本次搜图结果'} · ${resultIds.length} 张原片（需连接 NAS）`
+                : `范围：${scope || '全部照片'}（按原字节复制 JPG 与同名 RAW，需连接 NAS）`}
+            </div>
+            {!single && !!photoIds?.length && !visualIds && (
+              <label className="flex items-center gap-2 text-blue-800 font-medium">
+                <input type="checkbox" checked={useCheckedOnly} onChange={(e) => setUseCheckedOnly(e.target.checked)} />
+                仅导出已勾选的 {photoIds.length} 张照片（取消勾选则导出当前筛选全部）
+              </label>
+            )}
+            {est && (
+              <div className={est.fits ? 'text-gray-600' : 'text-amber-800 font-medium'}>
+                预计：{est.eligible_photos} 张照片 · {est.file_count} 个文件 · 约 {fmtSize(est.estimated_bytes)}
+                {est.free_bytes != null && `（目标盘可用 ${fmtSize(est.free_bytes)}${est.fits ? '' : ' · 空间可能不足！'}）`}
+              </div>
+            )}
           </div>
 
           <div className="space-y-1.5">
@@ -172,6 +212,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               <input type="checkbox" checked={groupByPerson} onChange={(e) => setGroupByPerson(e.target.checked)} />
               按人物姓名自动分文件夹保存
             </label>
+            {groupByPerson && (
+              <label className="flex items-center gap-2 pl-5 text-gray-500">
+                <input type="checkbox" checked={useHardlinks} onChange={(e) => setUseHardlinks(e.target.checked)} />
+                多人合照使用硬链接节省磁盘空间（默认关闭：各人物文件夹保存互不影响的独立副本）
+              </label>
+            )}
           </div>
 
           {err && <div role="alert" className="text-xs text-red-700 bg-red-50 px-3 py-2 rounded-lg">{err}</div>}
@@ -298,7 +344,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
               <input className="ml-3 border rounded px-3 py-2" value={deviceName} onChange={e => setDeviceName(e.target.value)} />
             </label>
             <label className="block"><input type="checkbox" checked={updates} onChange={e => setUpdates(e.target.checked)} /> 启动时检查 NAS 更新</label>
-            <label className="block"><input type="checkbox" checked={embeddings} onChange={e => setEmbeddings(e.target.checked)} /> 同步人脸特征向量用于跨机 AI 分类</label>
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <label className="flex items-center gap-1.5">
+                <input type="checkbox" checked={embeddings} onChange={e => setEmbeddings(e.target.checked)} />
+                同步人脸特征向量用于跨机 AI 分类（默认关闭，仅受信任局域网建议开启）
+              </label>
+              {!sysInfo.reader_only && (
+                <button
+                  type="button"
+                  className="control secondary"
+                  disabled={saving || indexShare !== s.index_share}
+                  onClick={async () => {
+                    if (!window.confirm('确认删除 NAS 共享目录中已上传的历史人脸向量包？本机已识别的人脸向量不受影响。')) return
+                    setSaving(true)
+                    try {
+                      const res = await api.purgeSyncEmbeddings()
+                      setMsg(`已清理 ${res.removed_shards} 个历史向量分片（释放 ${(res.freed_bytes / 1048576).toFixed(2)} MB）`)
+                    } catch (e: any) { setMsg(e.message) }
+                    finally { setSaving(false) }
+                  }}
+                >
+                  清理 NAS 历史向量包
+                </button>
+              )}
+            </div>
             {!sysInfo.reader_only && <>
               <details onToggle={e => { if (e.currentTarget.open) void loadHistory() }}>
                 <summary className="cursor-pointer">历史版本与回退</summary>
@@ -488,8 +557,8 @@ function suggestedIndex(root: string) {
   return root.trim() ? root.trim().replace(/[\\/]+$/, '') + '\\_NasPhotoCatalog' : ''
 }
 
-export function NasSetup({ settings, busy, onSaved, onJobStarted }: {
-  settings: SystemInfo['settings']; busy: boolean; onSaved: () => Promise<void>; onJobStarted: (job: JobState) => void
+export function NasSetup({ settings, busy, onSaved, onJobStarted, onSyncExisting }: {
+  settings: SystemInfo['settings']; busy: boolean; onSaved: () => Promise<void>; onJobStarted: (job: JobState) => void; onSyncExisting?: () => Promise<void>
 }) {
   const [root, setRoot] = useState(settings.photo_root)
   const [folders, setFolders] = useState<string[]>([])
@@ -497,6 +566,7 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted }: {
   const [share, setShare] = useState(settings.index_share || suggestedIndex(settings.photo_root))
   const [err, setError] = useState('')
   const [saving, setSaving] = useState(false)
+  const [syncing, setSyncing] = useState(false)
   const changeRoot = (value: string) => {
     if (!share.trim() || share === suggestedIndex(root)) setShare(suggestedIndex(value))
     setFolders([])
@@ -504,9 +574,27 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted }: {
   }
   const source = useFolderPicker('选择 NAS 原片路径', changeRoot, setError)
   const target = useFolderPicker('选择 NAS 索引保存路径', setShare, setError)
+  const syncFromNas = async () => {
+    if (busy || saving || syncing) return
+    setSyncing(true)
+    setError('')
+    try {
+      await api.updateSettings({ photo_root: root.trim(), index_share: share.trim(), nas_source_folders: [] })
+      if (onSyncExisting) {
+        await onSyncExisting()
+      } else {
+        await api.syncRun()
+        await onSaved()
+      }
+    } catch (e: any) {
+      setError(e.message)
+    } finally {
+      setSyncing(false)
+    }
+  }
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
-    if (busy || saving) return
+    if (busy || saving || syncing) return
     setSaving(true)
     setError('')
     try {
@@ -523,8 +611,8 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted }: {
     <main className="nas-setup">
       <form onSubmit={submit}>
         <h1>连接你的 NAS 图库</h1>
-        <p>扫描原片并按人脸归组，原片留在 NAS。各工作站通过共享索引查找照片。</p>
-        <fieldset disabled={busy || saving || source.picking || target.picking}>
+        <p>所有工作站共享同一份 NAS 索引与原片。若 NAS 已有其他电脑建立的共享索引，请直接同步免重扫。</p>
+        <fieldset disabled={busy || saving || syncing || source.picking || target.picking}>
           <label htmlFor="nas-source">NAS 原片路径</label>
           <div>
             <input
@@ -535,7 +623,7 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted }: {
             />
             <BrowseButton {...source} />
           </div>
-          <label htmlFor="nas-share">NAS 索引保存路径</label>
+          <label htmlFor="nas-share">NAS 共享索引路径</label>
           <div>
             <input
               id="nas-share"
@@ -545,10 +633,21 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted }: {
             />
             <BrowseButton {...target} />
           </div>
-          <p>请选择专用索引目录。扫描完成后，到「人物」打标签，再点「保存到 NAS」。</p>
+          <div className="rounded-lg bg-blue-50 border border-blue-200 p-3 space-y-2 text-xs text-blue-900">
+            <strong>新电脑接入已有图库（推荐）</strong>
+            <p>如果团队其他电脑已经扫描并同步过该共享目录，直接点击下方按钮拉取现有索引与人物标签，避免重复扫描原片。</p>
+            <button
+              type="button"
+              className="control primary"
+              disabled={!root.trim() || !share.trim() || syncing}
+              onClick={() => void syncFromNas()}
+            >
+              {syncing ? '正在从 NAS 同步现有图库…' : '直接从 NAS 同步现有图库（免重扫）'}
+            </button>
+          </div>
           <section className="setup-folders">
             <div className="flex justify-between items-center">
-              <b>{folders.length ? '只扫描以下 ' + folders.length + ' 个目录' : '扫描整个根目录'}</b>
+              <b>{folders.length ? '只扫描以下 ' + folders.length + ' 个目录' : '首次建库：扫描整个根目录'}</b>
               <button type="button" disabled={!root.trim() || !share.trim()} onClick={() => setAdding(true)}>
                 ＋ 添加子文件夹
               </button>
@@ -570,8 +669,8 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted }: {
             )}
           </section>
           {err && <p role="alert">{err}</p>}
-          <button className="control primary" disabled={!root.trim() || !share.trim()}>
-            {busy ? '正在建立索引…' : saving ? '正在连接…' : '保存路径并开始建立索引与人脸分类'}
+          <button className="control secondary" disabled={!root.trim() || !share.trim()}>
+            {busy ? '正在建立索引…' : saving ? '正在连接…' : '首次建库：保存路径并扫描原片与人脸'}
           </button>
         </fieldset>
       </form>
@@ -616,15 +715,33 @@ export function SyncConflictsModal({ onClose, onContinue }: { onClose: () => voi
       </div>
       {error && <p role="alert" className="text-red-700">{error}</p>}
       {!items && !error && <p>正在读取冲突…</p>}
-      {items?.map(item => <section key={item.id} className="border-t py-3 space-y-2 text-sm">
-        <strong>{item.summary}</strong>
-        <div className="grid grid-cols-2 gap-4 break-all">
-          <div>本机 · {JSON.stringify(item.local.value)}<br />
-            <button disabled={busy} className="control secondary" onClick={() => void resolve(item.id, 'keep_local')}>保留本机</button></div>
-          <div>NAS · {JSON.stringify(item.remote.value)}<br />
-            <button disabled={busy} className="control secondary" onClick={() => void resolve(item.id, 'keep_remote')}>采用 NAS</button></div>
-        </div>
-      </section>)}
+      {items?.map(item => {
+        const crop = item.local.face_crop_url || item.remote.face_crop_url
+        const photoName = item.local.photo_file_name || item.remote.photo_file_name
+        const localText = item.local.display_label || (typeof item.local.value === 'string' ? item.local.value : JSON.stringify(item.local.value))
+        const remoteText = item.remote.display_label || (typeof item.remote.value === 'string' ? item.remote.value : JSON.stringify(item.remote.value))
+        return <section key={item.id} className="border-t py-3 space-y-2 text-sm">
+          <div className="flex items-start gap-3">
+            {crop && <img src={crop} alt="" className="w-14 h-14 rounded-lg object-cover border border-gray-200 shrink-0" />}
+            <div className="min-w-0 flex-1 space-y-1">
+              <strong className="block">{item.summary}</strong>
+              {photoName && <span className="text-xs text-gray-500">涉及照片：{photoName}</span>}
+            </div>
+          </div>
+          <div className="grid grid-cols-2 gap-4 break-all">
+            <div className="rounded-lg bg-gray-50 p-2.5 space-y-2">
+              <div className="text-xs text-gray-500">本机修改</div>
+              <div className="font-medium text-gray-900">{localText}</div>
+              <button disabled={busy} className="control secondary" onClick={() => void resolve(item.id, 'keep_local')}>保留本机</button>
+            </div>
+            <div className="rounded-lg bg-blue-50 p-2.5 space-y-2">
+              <div className="text-xs text-blue-700">NAS 远端修改</div>
+              <div className="font-medium text-blue-950">{remoteText}</div>
+              <button disabled={busy} className="control secondary" onClick={() => void resolve(item.id, 'keep_remote')}>采用 NAS</button>
+            </div>
+          </div>
+        </section>
+      })}
       {items?.length === 0 && <button className="control primary" onClick={onContinue}>继续同步</button>}
     </div>
   </Sheet>

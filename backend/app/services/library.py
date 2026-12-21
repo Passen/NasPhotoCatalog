@@ -377,6 +377,14 @@ class PreviewImageCache:
                 self._cache.popitem(last=False)
             return scaled.copy()
 
+    def get_cached_jpeg(self, key: str, max_side: int = 1800, quality: int = 88) -> bytes | None:
+        ekey = (key, max_side, quality)
+        with self._lock:
+            hit = self._encoded.get(ekey)
+            if hit is not None:
+                self._encoded.move_to_end(ekey)
+            return hit
+
     def get_or_encode_jpeg(
         self,
         key: str,

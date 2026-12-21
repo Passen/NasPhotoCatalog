@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import stat
+from ..database import now_iso
 from pathlib import Path
 
 
@@ -82,8 +83,9 @@ def scan_paths(settings, folder: Path, scope: dict | None = None) -> list[Path]:
     root = Path(settings.photo_root)
     share = Path(settings.index_share)
     scope = scope or {}
-    selected = [root / f for f in settings.nas_source_folders]
-    if not selected and scope.get("selected") == []:
+    selected = [root / f for f in settings.nas_source_folders
+                if not any((root / f).is_relative_to(root / skip) for skip in scope.get("excluded", []))]
+    if not selected and (scope.get("selected") == [] or settings.nas_source_folders):
         raise ValueError("已移出全部指定目录。请添加文件夹，或在引导页明确选择扫描整个根目录")
     if any(folder.is_relative_to(root / f) for f in scope.get("excluded", [])):
         raise ValueError("该文件夹已移出图库，请先重新添加")
@@ -143,19 +145,108 @@ def directory_counts(db, settings, *, nested: bool = False) -> list[dict]:
 
 def archive_missing(db, paths: list[Path], root: Path, seen: set[str], cancel) -> int:
     """Called once after a successful recursive inventory, including an empty one."""
-    prefixes = tuple(p.relative_to(root).as_posix().casefold() + "/" for p in paths if p != root)
     with db.transaction() as conn:
-        stale = [
-            (pid,)
-            for pid, rel in conn.execute(
-                "SELECT id,coalesce(nullif(jpg_rel_path,''),raw_rel_path) FROM visible_photos"
-            )
-            if pid not in seen and (not prefixes or rel.replace("\\", "/").casefold().startswith(prefixes))
-        ]
+        stale: list[tuple[str]] = []
+        if paths and all(p != root for p in paths):
+            for p in paths:
+                pref = p.relative_to(root).as_posix() + "/"
+                upper = pref[:-1] + "0"
+                for (pid,) in conn.execute(
+                    """SELECT id FROM photos INDEXED BY idx_photos_archived_reldir
+                       WHERE archived=0 AND rel_dir >= ? COLLATE NOCASE AND rel_dir < ? COLLATE NOCASE""",
+                    (pref, upper),
+                ):
+                    if pid not in seen:
+                        stale.append((pid,))
+        else:
+            prefixes = tuple(p.relative_to(root).as_posix().casefold() + "/" for p in paths if p != root)
+            stale = [
+                (pid,)
+                for pid, rel in conn.execute(
+                    "SELECT id,coalesce(nullif(jpg_rel_path,''),raw_rel_path) FROM visible_photos"
+                )
+                if pid not in seen and (not prefixes or rel.replace("\\", "/").casefold().startswith(prefixes))
+            ]
         if cancel.is_set():
             return 0
         conn.executemany("UPDATE photos SET archived=1 WHERE id=?", stale)
         return len(stale)
+
+
+def cleanup_cache(db, discard):
+    local = db.library_dir.resolve()
+    for path in discard:
+        target = local / path
+        try:
+            if path.suffix.lower() == ".webp" and target.resolve() == target and not target.is_symlink():
+                target.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
+def purge_photos(conn, db, targets, discard, stamp, commit=""):
+    if targets:
+        conn.execute("CREATE TEMP TABLE IF NOT EXISTS removed_ids(id TEXT PRIMARY KEY)")
+        conn.execute("DELETE FROM removed_ids")
+        conn.executemany("INSERT INTO removed_ids VALUES (?)", targets)
+        for table, id_col, col, kind in (
+            ("photos", "id", "thumb_rel_path", "thumbs"),
+            ("faces", "photo_id", "crop_rel_path", "faces"),
+        ):
+            for (rel,) in conn.execute(f"SELECT {col} FROM {table} WHERE {id_col} IN (SELECT id FROM removed_ids)"):
+                if rel and Path(rel).parent == Path("cache") / kind and ":" not in rel:
+                    discard.add(Path(rel))
+        affected = [r[0] for r in conn.execute(
+            "SELECT DISTINCT person_id FROM faces WHERE photo_id IN removed_ids AND person_id IS NOT NULL")]
+        conn.execute("DELETE FROM sync_pushed_photos WHERE photo_id IN removed_ids")
+        conn.execute("INSERT OR REPLACE INTO tombstones SELECT 'photo',id,?,? FROM removed_ids",
+                     (stamp, commit))
+        conn.execute("DELETE FROM face_id_aliases WHERE canonical_face_id IN (SELECT id FROM faces WHERE photo_id IN removed_ids)")
+        conn.execute("DELETE FROM sync_pushed_embeddings WHERE face_id IN (SELECT id FROM faces WHERE photo_id IN removed_ids)")
+        conn.execute("DELETE FROM photos WHERE id IN (SELECT id FROM removed_ids)")
+        conn.execute("DELETE FROM photo_visual_sigs WHERE photo_id IN (SELECT id FROM removed_ids)")
+        for (rel,) in conn.execute(
+            "SELECT thumb_rel_path FROM photos UNION ALL SELECT crop_rel_path FROM faces"
+        ):
+            if rel:
+                discard.discard(Path(rel))
+        for pid in affected:
+            db.refresh_person_cover_in(conn, pid)
+        db.cluster_labels.clear()
+
+
+def replay_scope(conn, db, payload, discard, stamp, commit):
+    def normalize(value):
+        raw = value.replace("\\", "/")
+        if raw.startswith("/") or ":" in raw or ".." in raw.split("/") or not raw.strip("/."):
+            raise ValueError("同步目录必须是安全的相对路径")
+        return raw.strip("/")
+
+    row = conn.execute("SELECT value FROM nas_state WHERE key='source_scope'").fetchone()
+    scope = json.loads(row[0]) if row else {}
+    removed = payload.get("removed")
+    if removed:
+        folder = normalize(removed)
+        prefix = folder + "/"
+        upper = prefix[:-1] + "0"
+        targets = [(pid,) for pid, rel, jpg, raw in conn.execute(
+            """SELECT id,rel_dir,jpg_rel_path,raw_rel_path FROM photos
+               WHERE (rel_dir COLLATE NOCASE >= ? AND rel_dir COLLATE NOCASE < ?) OR rel_dir=''""",
+            (prefix, upper))
+            if (rel or jpg or raw or "").replace("\\", "/").casefold().startswith(prefix.casefold())]
+        purge_photos(conn, db, targets, discard, stamp, commit)
+        excluded = scope.setdefault("excluded", [])
+        if folder not in excluded:
+            excluded.append(folder)
+        if scope.get("selected") is not None:
+            scope["selected"] = [v for v in scope["selected"]
+                                 if not (v + "/").casefold().startswith(prefix.casefold())]
+    elif not conn.execute("SELECT 1 FROM sync_ops WHERE status='pending' AND operation='folder.scope'").fetchone():
+        for key in ("selected", "excluded"):
+            if key in payload:
+                values = payload[key]
+                scope[key] = None if values is None and key == "selected" else [normalize(v) for v in values]
+    save_scope(conn, scope.get("selected"), scope.get("excluded", []))
 
 
 def change_scope(
@@ -187,23 +278,7 @@ def change_scope(
                         targets.append((pid,))
                 if removed:
                     removed_count = len(targets)
-                    conn.execute("CREATE TEMP TABLE IF NOT EXISTS removed_ids(id TEXT PRIMARY KEY)")
-                    conn.execute("DELETE FROM removed_ids")
-                    conn.executemany("INSERT INTO removed_ids VALUES (?)", targets)
-                    for table, id_col, col, kind in (
-                        ("photos", "id", "thumb_rel_path", "thumbs"),
-                        ("faces", "photo_id", "crop_rel_path", "faces"),
-                    ):
-                        for (rel,) in conn.execute(f"SELECT {col} FROM {table} WHERE {id_col} IN (SELECT id FROM removed_ids)"):
-                            if rel and Path(rel).parent == Path("cache") / kind and ":" not in rel:
-                                discard.add(Path(rel))
-                    conn.execute("DELETE FROM photos WHERE id IN (SELECT id FROM removed_ids)")
-                    conn.execute("DELETE FROM photo_visual_sigs WHERE photo_id IN (SELECT id FROM removed_ids)")
-                    for (rel,) in conn.execute(
-                        "SELECT thumb_rel_path FROM photos UNION ALL SELECT crop_rel_path FROM faces"
-                    ):
-                        if rel:
-                            discard.discard(Path(rel))
+                    purge_photos(conn, db, targets, discard, now_iso())
                     if removed_count and not conn.execute("SELECT 1 FROM visible_photos LIMIT 1").fetchone():
                         conn.execute(
                             "INSERT OR REPLACE INTO nas_state(key,value) VALUES ('empty_removal',?)",
@@ -222,12 +297,5 @@ def change_scope(
         if manager.settings is not settings:
             manager.update({"nas_source_folders": settings.nas_source_folders})
         raise
-    local = db.library_dir.resolve()
-    for path in discard:
-        target = local / path
-        try:
-            if path.suffix.lower() == ".webp" and target.resolve() == target and not target.is_symlink():
-                target.unlink(missing_ok=True)
-        except OSError:
-            continue
+    cleanup_cache(db, discard)
     return removed_count

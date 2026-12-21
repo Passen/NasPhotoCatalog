@@ -80,7 +80,8 @@ def test_mutations_are_atomic(client, album, monkeypatch):
             assert json.loads(row["before_json"])["name"] == "Alice"
     assert db.pending_ops_count() == 9
     assert db.fetchone("SELECT source_person_id FROM person_merges")["source_person_id"] == y
-    assert db.fetchone("SELECT entity_id FROM tombstones")["entity_id"] == x
+    # Both the merged source and the deleted target must be tombstoned, in any order.
+    assert {r["entity_id"] for r in db.fetchall("SELECT entity_id FROM tombstones WHERE entity_type='person'")} == {x, y}
 
 
 def test_media_order(client, tmp_path):

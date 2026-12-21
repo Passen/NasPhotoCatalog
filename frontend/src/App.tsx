@@ -69,12 +69,15 @@ export default function App() {
   const [onlyRaw,setOnlyRaw] = useState(false)
   const [personMode,setPersonMode] = useState<'all'|'any'>('all')
   const [photoIds,setPhotoIds] = useState<string[]>()
+  const [checkedPhotoIds, setCheckedPhotoIds] = useState<string[]>([])
   const [showExport, setShowExport] = useState(false)
   const [status, setStatus] = useState<Awaited<ReturnType<typeof api.syncCheck>>>()
   const [showSettings, setShowSettings] = useState(false)
   const [showIssues,setShowIssues] = useState(false)
   const [activeJob, setActiveJob] = useState<JobState | null>(null)
   const [toast, setToast] = useState('')
+  const [toastAction, setToastAction] = useState<{ label: string; onClick: () => void | Promise<void> } | null>(null)
+  const [syncMode, setSyncMode] = useState<'v3' | 'v2'>('v3')
 
   const role = sysInfo?.settings.catalog_role
   const reader = sysInfo?.reader_only === true
@@ -120,9 +123,18 @@ export default function App() {
 
   const trackJob = (job: JobState) => setActiveJob({ ...job, status: 'queued' })
 
-  const showToast = useCallback((msg: string) => {
+  const showToast = useCallback((msg: string, action?: { label: string; onClick: () => void | Promise<void> }) => {
     setToast(msg)
-    window.setTimeout(() => setToast((cur) => (cur === msg ? '' : cur)), 5000)
+    setToastAction(action ?? null)
+    window.setTimeout(() => {
+      setToast((cur) => {
+        if (cur === msg) {
+          setToastAction(null)
+          return ''
+        }
+        return cur
+      })
+    }, action ? 8000 : 5000)
   }, [])
 
   const infoSeq = React.useRef(0)
@@ -208,7 +220,12 @@ export default function App() {
       hasMore.current = p.has_more ?? (offset + p.items.length < (p.total ?? Infinity))
       if (p.total != null) setTotal(p.total)
       loadedLimit.current = Math.max(120, offset + p.items.length)
-      setPhotos((prev) => (offset ? [...new Map([...prev, ...p.items].map((item) => [item.id, item])).values()] : p.items))
+      setPhotos((prev) => {
+        if (!offset) return p.items
+        const seen = new Set(prev.map((item) => item.id))
+        const added = p.items.filter((item) => !seen.has(item.id))
+        return added.length ? [...prev, ...added] : prev
+      })
     } catch (err: any) {
       if (err?.name === 'AbortError') return
       throw err
@@ -260,7 +277,7 @@ export default function App() {
     }
   }
 
-  const [progress, setProgress] = useState<Awaited<ReturnType<typeof api.getCatalogProgress>> | null>(null)
+  const [progress, setProgress] = useState<Awaited<ReturnType<typeof api.syncProgress>> | null>(null)
   useEffect(() => {
     if (!transfer) return
     let stopped = false
@@ -270,7 +287,7 @@ export default function App() {
       if (pending) return
       pending = true
       try {
-        const state = await api.getCatalogProgress()
+        const state = syncMode === 'v3' ? await api.syncProgress() : await api.getCatalogProgress()
         failures = 0
         if (!stopped) setProgress(state.active ? state : null)
       } catch {
@@ -284,21 +301,30 @@ export default function App() {
       window.clearInterval(timer)
       setProgress(null)
     }
-  }, [transfer, showToast])
+  }, [transfer, syncMode, showToast])
 
   const transferStatus = transfer && progress && (
     <div className="flex items-center gap-2 text-blue-700">
-      {progress.message}
+      <span>{progress.message}</span>
       <progress aria-label="索引传输进度" max={progress.total || 1} value={progress.total ? progress.current : undefined} />
       {progress.total > 0 && <span>{progress.current}/{progress.total}</span>}
-      <button type="button" disabled={progress.cancelled || progress.phase === 'commit'}
-        onClick={() => void api.cancelCatalogTransfer().catch(e => showToast(e.message))}>取消传输</button>
+      {progress.bytes_done > 0 && (
+        <span className="text-xs text-gray-500">
+          {(progress.bytes_done / 1048576).toFixed(1)} MB
+          {progress.speed_bps ? ` (${(progress.speed_bps / 1048576).toFixed(1)} MB/s)` : ''}
+        </span>
+      )}
+      <button type="button" disabled={progress.cancelled || progress.phase === 'commit' || progress.cancellable === false}
+        onClick={() => void (syncMode === 'v3' ? api.cancelSync() : api.cancelCatalogTransfer()).catch(e => showToast(e.message))}>
+        {syncMode === 'v3' ? '取消同步' : '取消传输'}
+      </button>
     </div>
   )
 
   const transferIndex = async (confirmed = false, pulling = reader) => {
     if (pulling && publisher && (sysInfo?.library_stats.photo_count || sysInfo?.library_stats.pending_ops_count)
       && !window.confirm('同步索引会用 NAS 版本替换本机图库，未保存的修改会丢失。继续同步？')) return
+    setSyncMode('v2')
     setTransfer(true)
     setActiveJob(null)
     try {
@@ -454,6 +480,7 @@ export default function App() {
   const pending = status?.pending_ops ?? sysInfo?.library_stats.pending_ops_count ?? 0
   const syncNow = async () => {
     setConflicts(false)
+    setSyncMode('v3')
     setTransfer(true)
     try {
       const result = await api.syncRun()
@@ -651,11 +678,14 @@ export default function App() {
               disabled={visual.result?.total === 0}
               onClick={() => {
                 setExportTarget(null)
+                if (view === 'library' && !visual.result && checkedPhotoIds.length > 0) {
+                  setPhotoIds(checkedPhotoIds)
+                }
                 setShowExport(true)
               }}
               className={reader ? 'control secondary' : 'control primary'}
             >
-              <Share size={16} /> 导出原片
+              <Share size={16} /> {view === 'library' && !visual.result && checkedPhotoIds.length > 0 ? `导出已选 (${checkedPhotoIds.length})` : '导出原片'}
             </button>
             <button
               onClick={() => setShowSettings(true)}
@@ -683,12 +713,15 @@ export default function App() {
             busy={jobBusy}
             onSaved={async () => { await Promise.all([loadSystem(), loadPeople()]); refreshView() }}
             onJobStarted={trackJob}
+            onSyncExisting={async () => { await syncNow() }}
           />
         )}
         {view === 'library' && !setup && (
           <LibraryView
             selectionKey={JSON.stringify([activeFolder,selectedPersonIds,searchQuery,dateFrom,dateTo,onlyRaw,personMode,sortOrder,visual.result?.items.map(p=>p.id)])}
             canClear={allowPaste && !visual.open}
+            selectedIds={checkedPhotoIds}
+            onSelectionChange={setCheckedPhotoIds}
             onExportIds={ids=>{setPhotoIds(ids);setShowExport(true)}}
             filters={{sortOrder,setSortOrder,dateFrom,setDateFrom,dateTo,setDateTo,onlyRaw,setOnlyRaw,personMode,setPersonMode}}
             publisher={publisher}
@@ -740,10 +773,12 @@ export default function App() {
 
         {viewerIndex >= 0 && (
           <NasPhotoViewer
-            
             readOnly={jobBusy}
             photos={viewerPhotos}
             index={viewerIndex}
+            total={view === 'library' && !visual.result ? total : viewerPhotos.length}
+            hasMore={view === 'library' && !visual.result && photos.length < total}
+            onLoadMore={async () => { await loadPhotos(photos.length) }}
             publisher={publisher}
             persons={persons}
             suspended={showExport || showSettings}
@@ -783,7 +818,22 @@ export default function App() {
                 </button>
               </div>
             ) : toast ? (
-              <span className="text-blue-700 truncate" title={toast}>{toast}</span>
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-blue-700 truncate" title={toast}>{toast}</span>
+                {toastAction && (
+                  <button
+                    type="button"
+                    className="shrink-0 underline font-medium text-blue-800"
+                    onClick={() => {
+                      const fn = toastAction.onClick
+                      setToastAction(null)
+                      void fn()
+                    }}
+                  >
+                    {toastAction.label}
+                  </button>
+                )}
+              </div>
             ) : activeJob?.status === 'done' && activeJob.result?.output_dir ? (
               <div className="flex items-center gap-2 text-blue-700">
                 <CheckCircle2 size={12} />

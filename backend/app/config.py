@@ -20,8 +20,8 @@ DEFAULT_CONFIG_PATH = Path(
 
 
 def is_reader_env() -> bool:
-    """Only honor explicit read-only override; unified desktop workspaces are editable on every workstation."""
-    return os.environ.get("NAS_CATALOG_READONLY") == "1"
+    """Honor explicit read-only / legacy reader environment overrides cleanly."""
+    return any(os.environ.get(k) == "1" for k in ("NAS_CATALOG_READONLY", "NAS_CATALOG_READER", "AUTOSELECTZP_READER"))
 
 
 def _default_device_name() -> str:
@@ -43,7 +43,7 @@ class AppSettings(BaseModel):
     nas_source_folders: list[str] = Field(default_factory=list)
     models_dir: str = str(ROOT_DIR / "models")
     check_updates_on_start: bool = True
-    sync_embeddings: bool = True
+    sync_embeddings: bool = False
     passerby_min_rel_size: float = 0.022
     passerby_min_sharpness: float = 16.0
     passerby_max_yaw: float = 68.0
@@ -118,13 +118,14 @@ class AppSettings(BaseModel):
         # Zero-rescan compatibility: preserve legacy Publisher & Reader local DB paths automatically.
         root_key = os.path.normcase(os.path.normpath(self.photo_root))
         pub_dir = base / ("nas-publisher-" + hashlib.sha256(root_key.encode()).hexdigest()[:16])
-        if (pub_dir / "library.db").is_file():
-            return pub_dir
         reader_key = root_key + "|" + os.path.normcase(os.path.normpath(self.index_share))
         reader_dir = base / ("nas-reader-" + hashlib.sha256(reader_key.encode()).hexdigest()[:16])
-        if (reader_dir / "library.db").is_file():
+        # Read-only / legacy reader mode MUST remain strictly isolated from an editable workspace DB.
+        if self.is_readonly or self.catalog_role == "reader":
             return reader_dir
-        if self.catalog_role == "reader" and self.is_readonly:
+        if (pub_dir / "library.db").is_file():
+            return pub_dir
+        if (reader_dir / "library.db").is_file():
             return reader_dir
         return pub_dir
 

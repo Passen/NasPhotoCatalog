@@ -23,7 +23,7 @@ interface PeopleStudioProps {
   onPreviewPhotoId:(photoId:string)=>void
   onViewPersonPhotos: (personId: string) => void
   onRevealPhoto?: (photoId: string, fileName?: string) => void
-  onToast: (msg: string) => void
+  onToast: (msg: string, action?: { label: string; onClick: () => void | Promise<void> }) => void
 }
 
 export const PeopleStudio: React.FC<PeopleStudioProps> = ({
@@ -37,7 +37,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
   onRevealPhoto,
   onToast,
 }) => {
-  const [subTab, setSubTab] = useState<'wall' | 'clusters' | 'pending' | 'known'>(
+  const [subTab, setSubTab] = useState<'wall' | 'clusters' | 'pending' | 'known' | 'background'>(
     reader || persons.length > 0 ? 'wall' : 'clusters'
   )
   const [tier,setTier] = useState<'frequent'|'merge'|'singletons'>('frequent')
@@ -45,13 +45,15 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
   const [selected,setSelected] = useState<number[]>([])
   const [clusters, setClusters] = useState<ClusterOut[]>([])
   const [pending, setPending] = useState<PendingItem[]>([])
+  const [bgFaces, setBgFaces] = useState<(FaceBox & { photo_file_name?: string })[]>([])
+  const [bgTotal, setBgTotal] = useState(0)
   const [personId, setPersonId] = useState('')
   const selectedPerson = persons.find(p => p.id === personId)
 
-  const [pages, setPages] = useState({wall:0, clusters:0, pending:0, known:0})
+  const [pages, setPages] = useState({wall:0, clusters:0, pending:0, known:0, background:0})
   const pageSize = subTab === 'clusters' ? 20 : 80
   const total = subTab === 'clusters' ? (tier==='merge' ? 0 : tier==='frequent' ? stats.frequent_cluster_count : stats.singleton_cluster_count) : subTab === 'pending' ? stats.pending_faces
-    : subTab === 'known' ? selectedPerson?.face_count ?? 0 : 0
+    : subTab === 'known' ? selectedPerson?.face_count ?? 0 : subTab === 'background' ? bgTotal : 0
   const lastPage = Math.max(0, Math.ceil(total / pageSize) - 1)
   const page = Math.min(pages[subTab], lastPage)
   const offset = page * pageSize
@@ -114,6 +116,9 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
         } else if (subTab === 'pending') {
           const rows = await api.listPending(pageSize, offset, signal)
           if (!signal.aborted) setPending(rows)
+        } else if (subTab === 'background') {
+          const res = await api.listBackgroundFaces(pageSize, offset, signal)
+          if (!signal.aborted) { setBgFaces(res.items); setBgTotal(res.total) }
         } else if (personId) {
           const rows = await api.getPersonFaces(personId, pageSize, offset, signal)
           if (!signal.aborted) setPersonFaces(rows)
@@ -234,7 +239,20 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     await onPeopleUpdated()
   })
   const passer=(id:string)=><button type="button" className="passer" disabled={busyFaceIds.has(id)||busyFaceIds.has('batch')}
-    onClick={()=>run(id,async()=>{await api.toggleFaceBackground(id,true);reload();await onPeopleUpdated()})}>标为路人</button>
+    onClick={()=>run(id,async()=>{
+      await api.toggleFaceBackground(id,true)
+      reload()
+      await onPeopleUpdated()
+      onToast('已标为路人', {
+        label: '撤销',
+        onClick: async () => {
+          await api.toggleFaceBackground(id, true)
+          reload()
+          await onPeopleUpdated()
+          onToast('已撤销路人标记')
+        },
+      })
+    })}>标为路人</button>
   const confirmPending = async (item: PendingItem) => {
     await api.assignFace(item.face.id, { person_id: item.suggested_person.id, async_retrain: true })
     setPending(rows => rows.filter(r => r.face.id !== item.face.id))
@@ -295,6 +313,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
             <button onClick={() => setSubTab('clusters')} aria-pressed={subTab === 'clusters'}>待命名<span>{stats.cluster_count}</span></button>
             <button onClick={() => setSubTab('pending')} aria-pressed={subTab === 'pending'}>待确认<span>{stats.pending_faces}</span></button>
             <button onClick={() => setSubTab('known')} aria-pressed={subTab === 'known'}>核对与纠错<span>{persons.length}</span></button>
+            <button onClick={() => setSubTab('background')} aria-pressed={subTab === 'background'}>已隐藏路人<span>{stats.bg_faces}</span></button>
           </div>
         )}
         {!reader && subTab==='clusters' && <div className="review-tabs">
@@ -751,6 +770,42 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Tab 4: Hidden / Passerby Faces Recovery */}
+      {!reader && subTab === 'background' && (
+        <div className="people-scroll pt-5">
+          {notice || (bgFaces.length === 0 ? (
+            <div className="text-center py-20 text-gray-500 text-sm">暂无可恢复的已隐藏路人人脸。</div>
+          ) : (
+            <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-3">
+              {bgFaces.map((f) => (
+                <div key={f.id} className="bg-white border border-gray-200 rounded-xl overflow-hidden flex flex-col">
+                  <button type="button" onClick={() => onPreviewPhotoId(f.photo_id)} aria-label="预览原片" className="aspect-square bg-gray-100 overflow-hidden">
+                    <img src={f.crop_url} alt="" loading="lazy" className="w-full h-full object-cover" />
+                  </button>
+                  <div className="p-2 space-y-1.5 text-xs">
+                    <div className="text-gray-500 truncate" title={f.photo_file_name}>{f.photo_file_name || f.photo_id.slice(0, 8)}</div>
+                    <button
+                      type="button"
+                      disabled={busyFaceIds.has(f.id)}
+                      onClick={() => run(f.id, async () => {
+                        await api.toggleFaceBackground(f.id, true)
+                        setBgFaces(rows => rows.filter(r => r.id !== f.id))
+                        setBgTotal(n => Math.max(0, n - 1))
+                        await onPeopleUpdated()
+                        onToast('已恢复为前景人脸（后台重新归类后会回到待命名或人物列表）')
+                      })}
+                      className="w-full py-1 rounded bg-blue-50 hover:bg-blue-100 text-blue-700 font-medium"
+                    >
+                      恢复为前景
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ))}
         </div>
       )}
     </div>

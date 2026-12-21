@@ -778,6 +778,14 @@ def _sync_v2(db: Database, folder: Path) -> dict[str, Any]:
 
 def sync(db: Database, settings: AppSettings) -> dict[str, Any]:
     _require_catalog(db, settings, "reader")
+    if not settings.is_readonly and settings.catalog_role != "reader":
+        has_local_edits = db.pending_ops_count() > 0 or (
+            db.fetchone("SELECT 1 FROM visible_photos LIMIT 1") is not None
+            and db.fetchone("SELECT 1 FROM nas_state WHERE key='synced_sha'") is None
+            and db.fetchone("SELECT 1 FROM catalog_media LIMIT 1") is None
+        )
+        if has_local_edits:
+            raise ValueError("当前工作站包含本机图库或未同步的修改，请使用「双向同步 NAS」以免覆盖本机标注")
     folder = Path(settings.index_share)
     if (folder / MANIFEST).is_file():
         return _sync_v2(db, folder)

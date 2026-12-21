@@ -98,6 +98,7 @@ class ExportRequest(BaseModel):
     group_by_person: bool = False
     preserve_structure: bool = False
     file_format: Literal["both", "jpg", "raw"] = "both"
+    use_hardlinks: bool = False
 
 
 class JobState(BaseModel):

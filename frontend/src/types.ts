@@ -173,14 +173,68 @@ export interface SyncCheckStatus {
   has_update: boolean
   remote_device: string
   remote_published_at: string
+  remote_photos?: number
+  remote_persons?: number
   error: string
+}
+
+export interface SyncProgress {
+  active: boolean
+  action: string
+  phase: string
+  direction?: string
+  current: number
+  total: number
+  bytes_done: number
+  bytes_total: number
+  speed_bps?: number
+  message: string
+  cancelled: boolean
+  cancellable?: boolean
+}
+
+export interface SyncConflictSide {
+  value: unknown
+  display_label?: string
+  photo_file_name?: string
+  face_crop_url?: string
+  device_name?: string
 }
 
 export interface SyncConflict {
   id: string
+  entity_type?: string
+  field_name?: string
   summary: string
-  local: { value: unknown }
-  remote: { value: unknown }
+  local: SyncConflictSide
+  remote: SyncConflictSide
+}
+
+export interface ExportEstimate {
+  photo_count: number
+  eligible_photos: number
+  skipped_format: number
+  file_count: number
+  estimated_bytes: number
+  free_bytes: number | null
+  fits: boolean
+  use_hardlinks: boolean
+}
+
+export interface TimelineYear {
+  year: string
+  count: number
+  months: { month: string; ym: string; count: number }[]
+}
+
+export interface BackgroundFacesPage {
+  total: number
+  items: (FaceBox & { photo_file_name?: string; photo_captured_at?: string; photo_thumb_url?: string })[]
+}
+
+export interface ToastAction {
+  label: string
+  onClick: () => void | Promise<void>
 }
 
 export interface SyncRunResult {

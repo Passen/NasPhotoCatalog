@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import threading
@@ -383,6 +384,7 @@ class FaceEngine:
                 embeddings = [None] * len(aligned_faces)
 
             results: list[dict[str, Any]] = []
+            used_face_ids: set[str] = set()
             for (bbox, det_score, kps5), sharpness, emb in zip(raw_dets, sharp_values, embeddings):
                 x1, y1, x2, y2 = [float(v) for v in bbox]
                 bw, bh = x2 - x1, y2 - y1
@@ -407,7 +409,14 @@ class FaceEngine:
                     4,
                 )
 
-                face_id = uuid.uuid4().hex[:16]
+                qx, qy, qw, qh = int(round(nx * 50.0)), int(round(ny * 50.0)), int(round(nw * 50.0)), int(round(nh * 50.0))
+                ordinal = 0
+                while True:
+                    face_id = hashlib.sha256(f"{photo_id}:{qx}:{qy}:{qw}:{qh}:{ordinal}".encode("utf-8")).hexdigest()[:16]
+                    if face_id not in used_face_ids:
+                        used_face_ids.add(face_id)
+                        break
+                    ordinal += 1
                 pad = max(bw, bh) * 0.32
                 cx0 = max(0, int(round(x1 - pad)))
                 cy0 = max(0, int(round(y1 - pad * 1.15)))

@@ -1,6 +1,9 @@
 import type {
+  BackgroundFacesPage,
+  ExportEstimate,
   PhotoPage,
-  SyncCheckStatus, SyncConflict, SyncRevision, SyncRunResult,
+  SyncCheckStatus, SyncConflict, SyncProgress, SyncRevision, SyncRunResult,
+  TimelineYear,
   BatchInfo,
   ClusterOut, MergeCandidate, IssuePage, IssueStatus,
   FaceBox,
@@ -33,6 +36,9 @@ function post<T>(url: string, body: unknown) {
 
 export const api = {
   syncCheck: () => request<SyncCheckStatus>('/api/system/sync/check'),
+  syncProgress: () => request<SyncProgress>('/api/system/sync/progress'),
+  cancelSync: () => post<{ cancelled: boolean }>('/api/system/sync/cancel', {}),
+  purgeSyncEmbeddings: () => post<{ removed_shards: number; freed_bytes: number; revision: number }>('/api/system/sync/purge-embeddings', {}),
   syncRun: (include_embeddings?: boolean | null) => post<SyncRunResult>('/api/system/sync/run', { include_embeddings }),
   syncConflicts: () => request<{ conflicts: SyncConflict[] }>('/api/system/sync/conflicts'),
   resolveConflict: (id: string, choice: 'keep_local' | 'keep_remote') =>
@@ -95,6 +101,13 @@ export const api = {
   cancelJob: (jobId: string) => request(`/api/system/jobs/${jobId}/cancel`, { method: 'POST' }),
 
   listBatches: () => request<BatchInfo[]>('/api/photos/batches'),
+  getTimeline: (folder = '', personIds: string[] = [], personMode: 'all' | 'any' = 'all', signal?: AbortSignal) => {
+    const sp = new URLSearchParams()
+    if (folder) sp.set('folder', folder)
+    if (personIds.length) sp.set('person_ids', personIds.join(','))
+    if (personMode) sp.set('person_mode', personMode)
+    return request<{ years: TimelineYear[] }>(`/api/photos/timeline?${sp.toString()}`, { signal })
+  },
   listPhotos: (params: {
     sort?: 'asc' | 'desc'
     dateFrom?: string
@@ -131,11 +144,25 @@ export const api = {
     request<{ revealed: string; folder: string; file_name: string }>(`/api/photos/${id}/reveal`, { method: 'POST' }),
   getPhoto: (id: string, includeBg = false) =>
     request<PhotoSummary>(`/api/photos/${id}?include_bg=${includeBg ? 'true' : 'false'}`),
+  estimateExport: (body: {
+    output_dir: string; folder?: string; q?: string; batch_name?: string
+    photo_ids?: string[]; person_ids?: string[]; group_by_person?: boolean
+    date_from?: string; date_to?: string; person_mode?: 'any'|'all'
+    only_raw?: boolean; preserve_structure?: boolean; file_format?: 'both'|'jpg'|'raw'
+    use_hardlinks?: boolean
+  }, signal?: AbortSignal) =>
+    request<ExportEstimate>('/api/photos/export/estimate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    }),
   startExport: (body: {
     output_dir: string; folder?: string; q?: string; batch_name?: string
     photo_ids?: string[]; person_ids?: string[]; group_by_person?: boolean
     date_from?: string; date_to?: string; person_mode?: 'any'|'all'
     only_raw?: boolean; preserve_structure?: boolean; file_format?: 'both'|'jpg'|'raw'
+    use_hardlinks?: boolean
   }) =>
     request<JobState>('/api/photos/export', {
       method: 'POST',
@@ -160,6 +187,8 @@ export const api = {
   getPersonFaces: (id: string, limit = 0, offset = 0, signal?: AbortSignal) =>
     request<FaceBox[]>(`/api/people/${id}/faces?limit=${limit}&offset=${offset}`, { signal }),
   listPending: (limit = 80, offset = 0, signal?: AbortSignal) => request<PendingItem[]>(`/api/people/pending?limit=${limit}&offset=${offset}`, { signal }),
+  listBackgroundFaces: (limit = 80, offset = 0, signal?: AbortSignal) =>
+    request<BackgroundFacesPage>(`/api/people/background?limit=${limit}&offset=${offset}`, { signal }),
   getClusterMergeCandidates: (signal?:AbortSignal) =>
     request<{candidates:MergeCandidate[]}>('/api/people/clusters/merge-candidates', {signal}),
   mergeClusters: (target_cluster_id:number, source_cluster_id:number, person_name='') =>

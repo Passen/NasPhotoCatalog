@@ -154,6 +154,35 @@ def _read(db: Database, thumb: Thumb, reader: bool):
     return None
 
 
+def _stat_one(library: Path, rel: str) -> str | None:
+    if not rel or ":" in rel or ".." in Path(rel).parts:
+        return None
+    p = library / rel
+    try:
+        st = p.stat(follow_symlinks=False)
+        if p.is_file() and not p.is_symlink():
+            return _stamp(rel, st)
+    except OSError:
+        return None
+    return None
+
+
+def _dir_mtime_ns(library: Path) -> int:
+    try:
+        return (library / "cache" / "thumbs").stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _mask_pack(pack, allowed_ids: set[str]):
+    thumbs, ph, dh, vectors = pack
+    idx = [i for i, t in enumerate(thumbs) if t.pid in allowed_ids]
+    if not idx:
+        return None
+    arr = np.asarray(idx, dtype=np.intp)
+    return [thumbs[i] for i in idx], ph[arr], dh[arr], vectors[arr]
+
+
 def _candidates(db: Database, reader: bool, folder: str, people: str):
     conditions, params = ["p.archived=0"], []
     folder_filter(folder, conditions, params)
@@ -161,19 +190,54 @@ def _candidates(db: Database, reader: bool, folder: str, people: str):
         conditions.append("p.id IN (SELECT photo_id FROM faces WHERE person_id=? AND is_background=0)")
         params.append(person)
 
+    token = db.data_token()
+    dir_mtime = _dir_mtime_ns(db.library_dir)
+    full_entry = db.visual_cache.get("full")
+
+    # Fast path 1: Reuse the single cached full-library matrix!
+    # On large libraries (>= 1000 photos), validate with O(1) directory mtime + data_token (ZERO 130k scandir!).
+    if full_entry and full_entry["token"] == token and full_entry["reader"] == reader:
+        full_count = len(full_entry["pack"][0])
+        full_valid = (
+            (full_count >= 1000 and full_entry["dir_mtime"] == dir_mtime)
+            or (full_count < 1000 and full_entry["inventory"] == _inventory(db.library_dir))
+        )
+        if full_valid:
+            if not folder and not people:
+                return full_entry["pack"]
+            cursor = db._read_conn().cursor()
+            cursor.row_factory = None
+            allowed = {
+                r[0]
+                for r in cursor.execute(
+                    f"SELECT p.id FROM photos p WHERE {' AND '.join(conditions)}", params
+                ).fetchall()
+            }
+            if not allowed:
+                return None
+            return _mask_pack(full_entry["pack"], allowed)
+
     media = "LEFT JOIN catalog_media m ON m.key='thumb-'||p.id"
     stamp_col = "m.rowid"
-    inventory = _inventory(db.library_dir)
-    key = (db.data_token(), reader, folder, people)
-    cached_plan = db.visual_cache.get(key)
-    if cached_plan and cached_plan[0] == inventory:
-        return cached_plan[1]
     cursor = db._read_conn().cursor()
     cursor.row_factory = None
     rows = cursor.execute(
         f"""SELECT p.id,p.thumb_rel_path,{stamp_col},s.thumb_sig,s.phash,s.dhash,s.vec
             FROM photos p {media} LEFT JOIN photo_visual_sigs s ON s.photo_id=p.id
             WHERE {' AND '.join(conditions)}""", params).fetchall()
+
+    # For scoped queries (folder/people), stat ONLY the matched rows instead of walking 130k thumbs!
+    scoped = bool(folder or people)
+    if scoped and len(rows) <= 2000:
+        inventory: dict[str, str] = {}
+        for _, rel, rowid, *_ in rows:
+            if rel and rel not in inventory:
+                st_str = _stat_one(db.library_dir, rel)
+                if st_str:
+                    inventory[rel] = st_str
+    else:
+        inventory = _inventory(db.library_dir)
+
     available, missing = [], []
     for pid, rel, rowid, cached, ph, dh, vec in rows:
         stamp = inventory.get(rel) or (f"{VERSION}blob:{rowid}:{rel}" if rowid else None)
@@ -200,10 +264,16 @@ def _candidates(db: Database, reader: bool, folder: str, people: str):
     ph, dh, vectors = (np.frombuffer(b"".join(row[i] for row in available), dtype).reshape(len(available), -1)
                        for i, dtype in enumerate(("u1", "u1", "<f2"), 3))
     result = thumbs, ph, dh, vectors.astype(np.float32)
-    if len(available) == len(rows):
-        if len(db.visual_cache) >= 4:
-            db.visual_cache.pop(next(iter(db.visual_cache)))
-        db.visual_cache[(db.data_token(), reader, folder, people)] = inventory, result
+    # Retain ONLY ONE single full-library feature matrix in memory (prevents 4x RAM duplication!).
+    if not scoped and len(available) == len(rows):
+        db.visual_cache.clear()
+        db.visual_cache["full"] = {
+            "token": db.data_token(),
+            "reader": reader,
+            "dir_mtime": _dir_mtime_ns(db.library_dir),
+            "inventory": inventory if len(available) < 1000 else None,
+            "pack": result,
+        }
     return result
 
 

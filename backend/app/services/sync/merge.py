@@ -7,6 +7,7 @@ import uuid
 from typing import Any
 
 from ...database import Database, compute_rel_dir, now_iso
+from ..nas_folders import cleanup_cache, replay_scope
 
 
 def _loads(raw: Any) -> dict[str, Any]:
@@ -59,12 +60,76 @@ def _ensure_person(
     return resolved
 
 
-def _record_pushed_photo_sigs(conn: sqlite3.Connection, photos) -> None:
+_SIG_FIELDS = (("source_signature", ""), ("scanned", 0), ("tags", ""), ("archived", 0),
+               ("file_name", ""), ("jpg_rel_path", ""), ("raw_rel_path", ""), ("batch_name", ""))
+_SIG_SQL = "'v2|' || " + " || '|' || ".join(f"coalesce({k},{v!r})" for k, v in _SIG_FIELDS)
+
+
+def _record_pushed_photo_sigs(conn, photos):
     conn.executemany("INSERT OR REPLACE INTO sync_pushed_photos VALUES (?,?)", (
-        (p["id"], "|".join(str(p.get(k) or default) for k, default in
-                           (("source_signature", ""), ("scanned", 0), ("tags", ""), ("archived", 0))))
+        (p["id"], "v2|" + "|".join(str(p.get(k) or default) for k, default in _SIG_FIELDS))
         for p in photos
     ))
+
+
+def _resolve_face_alias(conn, fid):
+    if not fid or conn is None:
+        return fid
+    row = conn.execute("SELECT canonical_face_id FROM face_id_aliases WHERE alias_face_id=?", (fid,)).fetchone()
+    return row[0] if row else fid
+
+
+def _bbox_iou(a, b) -> float:
+    def overlap(axis, size):
+        return max(0, min(a[axis]+a[size], b[axis]+b[size]) - max(a[axis], b[axis]))
+    area = overlap("x", "w") * overlap("y", "h")
+    union = a["w"]*a["h"] + b["w"]*b["h"] - area
+    return area / union if union > 0 else 0.0
+
+
+def _import_faces(conn, db, faces, feedback, affected):
+    inserted = set()
+    for f in faces:
+        fid = _resolve_face_alias(conn, f["id"])
+        existing = conn.execute("SELECT * FROM faces WHERE id=?", (fid,)).fetchone()
+        if not existing:
+            candidates = conn.execute(
+                "SELECT id,x,y,w,h,person_id,assignment_source,is_background FROM faces WHERE photo_id=?",
+                (f["photo_id"],))
+            best = max((r for r in candidates if r["id"] not in inserted), key=lambda r: _bbox_iou(f, r), default=None)
+            if best and _bbox_iou(f, best) >= .55:
+                existing = best
+                fid = best["id"]
+                conn.execute("INSERT OR REPLACE INTO face_id_aliases VALUES (?,?,?)", (f["id"], fid, now_iso()))
+        pid = _resolve_merged_person(conn, f.get("person_id"))
+        manual = pid and f.get("assignment_source") == "manual"
+        if existing:
+            if not manual or existing["assignment_source"] == "manual" or existing["is_background"]:
+                continue
+            if existing["person_id"]:
+                affected.add(existing["person_id"])
+            conn.execute("""UPDATE faces SET person_id=?,suggested_person_id=NULL,cluster_id=NULL,
+                         assignment_source='manual',confidence=1 WHERE id=?""", (pid, fid))
+        else:
+            inserted.add(fid)
+            fields = ("id photo_id x y w h det_score sharpness salience_score yaw pitch is_background "
+                      "crop_rel_path person_id suggested_person_id cluster_id assignment_source confidence").split()
+            data = dict(f, id=fid, person_id=pid,
+                        suggested_person_id=_resolve_merged_person(conn, f.get("suggested_person_id")))
+            cols = [k for k in fields if k in data]
+            conn.execute(f"INSERT INTO faces ({','.join(cols)}) VALUES ({','.join('?' for _ in cols)})",
+                         tuple(data[k] for k in cols))
+        if pid:
+            affected.add(pid)
+        if manual:
+            db.add_feedback_in(conn, fid, pid, "confirmed")
+    for item in feedback:
+        fid = _resolve_face_alias(conn, item["face_id"])
+        pid = _resolve_merged_person(conn, item["person_id"])
+        row = conn.execute("SELECT person_id,assignment_source FROM faces WHERE id=?", (fid,)).fetchone()
+        if row and (row[1] != "manual" or (row[0] == pid) == (item["feedback_type"] == "confirmed")):
+            conn.execute("INSERT OR IGNORE INTO face_feedback VALUES (?,?,?,?,?)",
+                         (item["id"], fid, pid, item["feedback_type"], item["created_at"]))
 
 
 def _apply_single_op_in(
@@ -73,6 +138,7 @@ def _apply_single_op_in(
     op: dict[str, Any],
     *,
     affected_persons: set[str],
+    discard=None,
 ) -> None:
     """Apply ONE operation directly via targeted delta SQL (zero full-table rebuild!)."""
     etype = str(op.get("entity_type") or "")
@@ -81,6 +147,8 @@ def _apply_single_op_in(
     payload = _loads(op.get("payload_json") if "payload_json" in op else op.get("payload"))
     created_at = str(op.get("created_at") or now_iso())
 
+    if etype == "face":
+        eid = _resolve_face_alias(conn, eid)
     if etype == "person":
         pid = _resolve_merged_person(conn, eid) or eid
         if operation == "person.create":
@@ -108,15 +176,18 @@ def _apply_single_op_in(
                 sets = ",".join(f"{k}=?" for k in updates)
                 conn.execute(f"UPDATE persons SET {sets} WHERE id=?", (*updates.values(), pid))
         elif operation == "person.set_cover":
-            fid = payload.get("face_id")
+            fid = _resolve_face_alias(conn, payload.get("face_id"))
             if fid:
                 conn.execute("UPDATE persons SET manual_cover_face_id=?, cover_face_id=? WHERE id=?", (fid, fid, pid))
             else:
                 conn.execute("UPDATE persons SET manual_cover_face_id=NULL WHERE id=?", (pid,))
             affected_persons.add(pid)
         elif operation == "person.merge":
-            src_id = str(payload.get("source_person_id") or "")
-            tgt_id = _resolve_merged_person(conn, pid) or pid
+            src = str(payload.get("source_person_id") or "")
+            tgt = str(payload.get("target_person_id") or pid)
+            src_id = _resolve_merged_person(conn, src) or src
+            tgt_id = _resolve_merged_person(conn, tgt) or tgt
+
             if src_id and tgt_id and src_id != tgt_id:
                 if payload.get("target_name"):
                     _ensure_person(conn, tgt_id, str(payload["target_name"]), str(payload.get("target_role_tag") or ""), created_at)
@@ -124,6 +195,7 @@ def _apply_single_op_in(
                 conn.execute("UPDATE faces SET person_id=? WHERE person_id=?", (tgt_id, src_id))
                 conn.execute("UPDATE faces SET suggested_person_id=? WHERE suggested_person_id=?", (tgt_id, src_id))
                 conn.execute("UPDATE OR IGNORE face_feedback SET person_id=? WHERE person_id=?", (tgt_id, src_id))
+                conn.execute("DELETE FROM face_feedback WHERE person_id=?", (src_id,))
                 conn.execute("DELETE FROM persons WHERE id=?", (src_id,))
                 conn.execute("INSERT OR REPLACE INTO tombstones(entity_type, entity_id, deleted_at, commit_id) VALUES ('person',?,?,?)", (src_id, created_at, str(op.get("commit_id") or "")))
                 affected_persons.add(tgt_id)
@@ -234,6 +306,7 @@ def _apply_single_op_in(
         if not target_pid:
             return
         for fid in payload.get("assigned_face_ids") or []:
+            fid = _resolve_face_alias(conn, fid)
             if not conn.execute("SELECT 1 FROM faces WHERE id=?", (fid,)).fetchone():
                 continue
             conn.execute(
@@ -243,16 +316,25 @@ def _apply_single_op_in(
             )
             db.add_feedback_in(conn, fid, target_pid, "confirmed")
         for fid in payload.get("excluded_face_ids") or []:
+            fid = _resolve_face_alias(conn, fid)
             if not conn.execute("SELECT 1 FROM faces WHERE id=?", (fid,)).fetchone():
                 continue
             db.add_feedback_in(conn, fid, target_pid, "rejected")
             conn.execute("UPDATE faces SET cluster_id=NULL WHERE id=?", (fid,))
         affected_persons.add(target_pid)
 
+    elif etype == "folder" and operation == "folder.scope":
+        replay_scope(conn, db, payload, discard, created_at, op.get("commit_id") or "")
     elif etype == "photo" and operation == "photo.upsert":
         p = payload.get("photo") or {}
         if p.get("id"):
             p = dict(p, rel_dir=compute_rel_dir(p.get("jpg_rel_path"), p.get("raw_rel_path")))
+            if conn.execute("SELECT 1 FROM tombstones WHERE entity_type='photo' AND entity_id=?", (p["id"],)).fetchone():
+                return
+            scope = conn.execute("SELECT value FROM nas_state WHERE key='source_scope'").fetchone()
+            if scope and any(p["rel_dir"].casefold().startswith(folder.casefold() + "/")
+                             for folder in _loads(scope[0]).get("excluded", [])):
+                return
             cols = [
                 "id", "file_name", "rel_dir", "jpg_rel_path", "raw_rel_path", "source_signature",
                 "thumb_rel_path", "batch_name", "stage", "tags", "captured_at",
@@ -267,32 +349,73 @@ def _apply_single_op_in(
             _record_pushed_photo_sigs(conn, [p])
         for person in payload.get("persons") or []:
             pid, name = person["id"], person["name"]
+            if _resolve_merged_person(conn, pid) != pid:
+                continue
             conn.execute("""INSERT OR IGNORE INTO persons(id,name,role_tag,created_at)
                             VALUES (?,?,?,?)""", (pid, name, person["role_tag"], person["created_at"]))
             if not conn.execute("SELECT 1 FROM persons WHERE id=?", (pid,)).fetchone():
                 conn.execute("INSERT INTO persons(id,name,created_at) VALUES (?,?,?)",
                              (pid, f"{name} (NAS {pid})", person["created_at"]))
-        for f in payload.get("faces") or []:
-            if not f.get("id") or not f.get("photo_id"):
-                continue
-            # Never overwrite local manual annotations when merging remote scan batches
-            existing_f = conn.execute("SELECT assignment_source FROM faces WHERE id=?", (f["id"],)).fetchone()
-            if existing_f and existing_f["assignment_source"] == "manual":
-                continue
-            fcols = [
-                "id", "photo_id", "x", "y", "w", "h", "det_score", "sharpness",
-                "salience_score", "yaw", "pitch", "is_background", "crop_rel_path",
-                "person_id", "suggested_person_id", "cluster_id", "assignment_source", "confidence",
-            ]
-            fvals = [f.get(c) for c in fcols]
-            fupd = ",".join(f"{c}=excluded.{c}" for c in fcols if c != "id")
-            conn.execute(
-                f"INSERT INTO faces ({','.join(fcols)}) VALUES ({','.join('?' for _ in fcols)}) ON CONFLICT(id) DO UPDATE SET {fupd}",
-                tuple(fvals),
-            )
+        _import_faces(conn, db, payload.get("faces") or [], payload.get("face_feedback") or [], affected_persons)
 
 
-def _op_targets(op: dict[str, Any]) -> list[tuple[str, str, str, Any]]:
+def _split(op):
+    kind = op["operation"]
+    p = _loads(op.get("payload_json", op.get("payload")))
+    if kind == "cluster.name":
+        parts = [dict(p, assigned_face_ids=[fid] if key == "assigned_face_ids" else [],
+                      excluded_face_ids=[fid] if key == "excluded_face_ids" else [])
+                 for key in ("assigned_face_ids", "excluded_face_ids") for fid in p.get(key) or []]
+    elif kind == "face.batch_action":
+        parts = [dict(p, items=[item]) for item in p.get("items") or []]
+    else:
+        return [op]
+    if len(parts) <= 1:
+        return [op]
+    children = []
+    for i, part in enumerate(parts):
+        part["parent_op_id"] = op["op_id"]
+        child = dict(op, op_id=f"{op['op_id']}:{i}")
+        if "payload_json" in op:
+            child["payload_json"] = json.dumps(part, ensure_ascii=False)
+        else:
+            child.update(payload=part, parent_op_id=op["op_id"])
+        children.append(child)
+    return children
+
+
+def _split_pending(conn, rows):
+    for row in rows:
+        parts = _split(row)
+        if len(parts) > 1:
+            conn.execute("UPDATE sync_ops SET status='dropped' WHERE op_id=?", (row["op_id"],))
+            conn.executemany("""INSERT INTO sync_ops
+                (op_id,device_id,local_seq,base_revision,entity_type,entity_id,operation,before_json,payload_json,created_at)
+                VALUES (:op_id,:device_id,:local_seq,:base_revision,:entity_type,:entity_id,:operation,
+                        :before_json,:payload_json,:created_at)""", parts)
+        yield from parts
+
+
+def _describe(conn, etype, eid, op, value):
+    info = {"op": op, "value": value}
+    if etype == "face":
+        photo = conn.execute("SELECT file_name FROM photos JOIN faces ON faces.photo_id=photos.id WHERE faces.id=?",
+                             (eid,)).fetchone()
+        action, target = value
+        if action == "background":
+            label = "标为路人" if target else "取消路人"
+        else:
+            person = conn.execute("SELECT name FROM persons WHERE id=?", (target,)).fetchone()
+            p = _loads(op.get("payload_json", op.get("payload")))
+            item = (p.get("items") or [{}])[0]
+            name = person[0] if person else p.get("person_name") or p.get("name") or item.get("person_name") or "未知人物"
+            label = ("归类为" if action == "assign" else "排除") + name
+        info.update(display_label=label, photo_file_name=photo[0] if photo else "未知照片",
+                    face_crop_url=f"/api/people/faces/{eid}/crop")
+    return info
+
+
+def _op_targets(op: dict[str, Any], conn=None) -> list[tuple[str, str, str, Any]]:
     """Expand an op into `(entity_type, entity_id, field, target_value)` atoms for 3-way conflict detection."""
     etype = str(op.get("entity_type") or "")
     eid = str(op.get("entity_id") or "")
@@ -307,37 +430,34 @@ def _op_targets(op: dict[str, Any]) -> list[tuple[str, str, str, Any]]:
                     atoms.append(("person", eid, k, payload[k]))
             return atoms
         if operation == "person.set_cover":
-            return [("person", eid, "manual_cover_face_id", payload.get("face_id"))]
+            return [("person", eid, "manual_cover_face_id", _resolve_face_alias(conn, payload.get("face_id")))]
         if operation == "person.delete":
             return [("person", eid, "__delete__", True)]
         if operation == "person.merge":
             src = str(payload.get("source_person_id") or "")
-            return [("person", src, "__merge__", eid), ("person", eid, "__merge_target__", src)]
-    elif etype == "face":
-        if operation == "face.assign":
-            return [("face", eid, "assignment", payload.get("person_id") or payload.get("person_name"))]
-        if operation == "face.reject":
-            return [("face", eid, "assignment", ("reject", payload.get("person_id")))]
-        if operation == "face.set_background":
-            return [("face", eid, "is_background", bool(payload.get("is_background")))]
-        if operation == "face.batch_action":
-            action = str(payload.get("action") or "")
-            atoms = []
-            for item in payload.get("items") or []:
-                fid = str(item.get("face_id") or "")
-                if fid:
-                    if action == "background":
-                        atoms.append(("face", fid, "is_background", True))
-                    else:
-                        atoms.append(("face", fid, "assignment", (action, item.get("person_id"))))
-            return atoms
-    elif etype == "cluster" and operation == "cluster.name":
+            target = str(payload.get("target_person_id") or eid)
+            return [("person", src, "__merge__", target), ("person", target, "__merge_target__", src)]
+
+    def state(fid, action, value):
+        return ("face", _resolve_face_alias(conn, fid), "face_state", (action, value))
+
+    if operation == "face.assign":
+        return [state(eid, "assign", payload.get("person_id") or payload.get("person_name"))]
+    if operation == "face.reject":
+        return [state(eid, "reject", payload.get("person_id"))]
+    if operation == "face.set_background":
+        return [state(eid, "background", bool(payload.get("is_background")))]
+    if operation == "face.batch_action":
+        action = payload.get("action")
+        return [state(item["face_id"], "assign" if action == "confirm" else action,
+                      True if action == "background" else item.get("person_id"))
+                for item in payload.get("items") or []]
+    if operation == "cluster.name":
         pid = payload.get("person_id") or payload.get("name")
-        atoms = []
-        for fid in payload.get("assigned_face_ids") or []:
-            atoms.append(("face", str(fid), "assignment", pid))
-        for fid in payload.get("excluded_face_ids") or []:
-            atoms.append(("face", str(fid), "assignment", ("reject", pid)))
+        atoms = [state(fid, "assign", pid) for fid in payload.get("assigned_face_ids") or []]
+        atoms.extend(state(fid, "reject", pid) for fid in payload.get("excluded_face_ids") or [])
+
+
         return atoms
     return []
 
@@ -368,6 +488,7 @@ def merge_and_apply_remote_ops(
     deduped_count = 0
     new_conflicts: list[dict[str, Any]] = []
     affected_persons: set[str] = set()
+    discard = set()
 
     with db.transaction() as conn:
         already = {
@@ -379,24 +500,37 @@ def merge_and_apply_remote_ops(
             for r in conn.execute("SELECT * FROM sync_ops WHERE status='pending' ORDER BY local_seq ASC").fetchall()
         ]
         local_by_entity: dict[tuple[str, str], list[tuple[dict[str, Any], str, Any]]] = {}
+        pending_rows = list(_split_pending(conn, pending_rows))
         for lop in pending_rows:
-            for etype, eid, field, val in _op_targets(lop):
+            for etype, eid, field, val in _op_targets(lop, conn):
                 local_by_entity.setdefault((etype, eid), []).append((lop, field, val))
 
         conflicted_local_ids: set[str] = set()
         deduped_local_ids: set[str] = set()
 
-        for rop in remote_ops:
+        already.update(r[0] for r in conn.execute("SELECT remote_op_id FROM sync_conflicts WHERE status='open'"))
+        for rop in (part for op in remote_ops if op.get("op_id") not in already for part in _split(op)):
             rop_id = str(rop.get("op_id") or "")
             if not rop_id or rop_id in already:
                 continue
-            r_atoms = _op_targets(rop)
+            # A workstation may know a NAS face by its own independent scan ID.
+            for local_id, aliases in rop.get("face_aliases", {}).items():
+                if conn.execute("SELECT 1 FROM faces WHERE id=?", (local_id,)).fetchone():
+                    continue
+                for alias in aliases:
+                    canonical = _resolve_face_alias(conn, alias)
+                    if conn.execute("SELECT 1 FROM faces WHERE id=?", (canonical,)).fetchone():
+                        conn.execute("INSERT OR IGNORE INTO face_id_aliases VALUES (?,?,?)",
+                                     (local_id, canonical, now_iso()))
+                        break
+            r_atoms = _op_targets(rop, conn)
             has_conflict = False
             for etype, eid, r_field, r_val in r_atoms:
                 local_matches = local_by_entity.get((etype, eid), [])
                 for lop, l_field, l_val in local_matches:
-                    if lop["op_id"] in conflicted_local_ids:
+                    if lop["op_id"] in conflicted_local_ids and etype != "face":
                         continue
+
                     same_field = l_field == r_field
                     delete_vs_edit = "__delete__" in (l_field, r_field) or "__merge__" in (l_field, r_field)
                     if not (same_field or delete_vs_edit):
@@ -413,7 +547,13 @@ def merge_and_apply_remote_ops(
                     has_conflict = True
                     conflicted_local_ids.add(lop["op_id"])
                     cid = uuid.uuid4().hex[:16]
-                    summary = _conflict_summary(etype, eid, r_field if same_field else "__delete__", l_val, r_val)
+                    local = _describe(conn, etype, eid, lop, l_val)
+                    remote = _describe(conn, etype, eid, rop, r_val)
+                    if etype == "face":
+                        summary = (f"照片 {local['photo_file_name']} 中的人脸存在冲突："
+                                   f"本机「{local['display_label']}」，NAS「{remote['display_label']}」")
+                    else:
+                        summary = _conflict_summary(etype, eid, r_field if same_field else "__delete__", l_val, r_val)
                     conn.execute(
                         """INSERT INTO sync_conflicts
                            (id, entity_type, entity_id, field_name, local_op_id, remote_op_id,
@@ -427,8 +567,9 @@ def merge_and_apply_remote_ops(
                             lop["op_id"],
                             rop_id,
                             lop.get("before_json") or "{}",
-                            json.dumps({"op": lop, "value": l_val}, ensure_ascii=False, separators=(",", ":")),
-                            json.dumps({"op": rop, "value": r_val}, ensure_ascii=False, separators=(",", ":")),
+                            json.dumps(local, ensure_ascii=False),
+                            json.dumps(remote, ensure_ascii=False),
+
                             summary,
                             now_iso(),
                         ),
@@ -448,7 +589,7 @@ def merge_and_apply_remote_ops(
                     break
 
             if not has_conflict:
-                _apply_single_op_in(conn, db, rop, affected_persons=affected_persons)
+                _apply_single_op_in(conn, db, rop, affected_persons=affected_persons, discard=discard)
                 conn.execute(
                     "INSERT OR IGNORE INTO sync_applied(op_id, commit_id, revision, applied_at) VALUES (?,?,?,?)",
                     (rop_id, commit_id, revision, now_iso()),
@@ -458,6 +599,14 @@ def merge_and_apply_remote_ops(
                 if not any((etype, eid) in local_by_entity for etype, eid, _, _ in r_atoms) and pending_rows:
                     auto_merged_count += 1
 
+        # A concurrent local selection must retain exclusions just received from NAS.
+        if any(op["operation"] == "folder.scope" for op in pending_rows):
+            scope = conn.execute("SELECT value FROM nas_state WHERE key='source_scope'").fetchone()
+            if scope:
+                for op in pending_rows:
+                    if op["operation"] == "folder.scope" and not _loads(op["payload_json"]).get("removed"):
+                        conn.execute("UPDATE sync_ops SET payload_json=? WHERE op_id=?", (scope[0], op["op_id"]))
+
         for lid in deduped_local_ids:
             conn.execute("UPDATE sync_ops SET status='committed' WHERE op_id=? AND status='pending'", (lid,))
 
@@ -465,6 +614,7 @@ def merge_and_apply_remote_ops(
         for pid in affected_persons:
             db.refresh_person_cover_in(conn, pid)
 
+    cleanup_cache(db, discard)
     return {
         "applied_remote_ops": applied_count,
         "auto_merged": auto_merged_count,

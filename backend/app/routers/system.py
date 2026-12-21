@@ -313,7 +313,10 @@ def cancel_job(job_id: str) -> dict[str, Any]:
 @router.get("/status")
 def desktop_status():
     job = next((j for j in job_manager.list_recent() if j.status in ("queued", "running")), None)
-    return {"busy": job_manager.busy(), "job": job, "transfer": catalog.get_transfer_progress(),
+    v3_prog = sync.get_sync_progress()
+    v2_prog = catalog.get_transfer_progress()
+    transfer = v3_prog if v3_prog.get("active") else v2_prog
+    return {"busy": job_manager.busy(), "job": job, "transfer": transfer,
             "learning": face_learner_scheduler.status(runtime.library_dir)}
 
 
@@ -323,6 +326,8 @@ def shutdown():
         raise HTTPException(403, "仅桌面应用可退出")
     from ..main import trigger_shutdown
 
+    if sync.get_sync_progress()["active"] and not sync.cancel_sync():
+        raise HTTPException(409, "正在原子提交同步版本，请稍后退出")
     if catalog.get_transfer_progress()["active"] and not catalog.cancel_transfer():
         raise HTTPException(409, "正在提交索引，请稍后退出")
     for job in job_manager.list_recent():
@@ -362,6 +367,21 @@ def _writable_settings():
 @router.get("/sync/check")
 def check_sync():
     return _sync_call(sync.check_remote_status, runtime.db, config_manager.settings)
+
+
+@router.get("/sync/progress")
+def sync_progress():
+    return sync.get_sync_progress()
+
+
+@router.post("/sync/cancel")
+def sync_cancel():
+    return {"cancelled": sync.cancel_sync()}
+
+
+@router.post("/sync/purge-embeddings")
+def purge_sync_embeddings():
+    return _sync_call(sync.purge_remote_embeddings, runtime.db, _writable_settings())
 
 
 @router.post("/sync/run")

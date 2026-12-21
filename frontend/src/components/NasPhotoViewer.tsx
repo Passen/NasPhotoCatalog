@@ -6,6 +6,9 @@ import type { FaceBox, PersonOut, PhotoSummary } from '../types'
 interface NasPhotoViewerProps {
   photos: PhotoSummary[]
   index: number
+  total?: number
+  hasMore?: boolean
+  onLoadMore?: () => Promise<void>
   publisher: boolean
   readOnly: boolean
   persons: PersonOut[]
@@ -16,12 +19,15 @@ interface NasPhotoViewerProps {
   onExport: (photo: PhotoSummary) => void
   onPhotoUpdated: (photo: PhotoSummary) => void
   onRefreshPeople: () => Promise<void>
-  onToast: (msg: string) => void
+  onToast: (msg: string, action?: { label: string; onClick: () => void | Promise<void> }) => void
 }
 
 export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
   photos,
   index,
+  total,
+  hasMore = false,
+  onLoadMore,
   publisher,
   readOnly,
   persons,
@@ -67,10 +73,49 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
   useEffect(()=>{
     for(const id of [prev,next]) if(id) new Image().src=preview(id)
   },[prev,next])
+  const [advancing, setAdvancing] = useState(false)
+  const stepNext = React.useCallback(async () => {
+    if (index < photos.length - 1) {
+      onChangeIndex(index + 1)
+      return
+    }
+    if (!hasMore || !onLoadMore || advancing) return
+    setAdvancing(true)
+    const prevLen = photos.length
+    try {
+      await onLoadMore()
+      // Effect below advances automatically once photos.length grows
+      pendingStepRef.current = prevLen
+    } catch (e: any) {
+      onToast(e.message || '加载下一页失败')
+    } finally {
+      setAdvancing(false)
+    }
+  }, [index, photos.length, hasMore, onLoadMore, advancing, onChangeIndex, onToast])
+  const pendingStepRef = React.useRef<number | null>(null)
+  useEffect(() => {
+    if (pendingStepRef.current !== null && photos.length > pendingStepRef.current) {
+      const target = pendingStepRef.current
+      pendingStepRef.current = null
+      onChangeIndex(target)
+    }
+  }, [photos.length, onChangeIndex])
+
   const background=async (id:string)=>{
     if (busyFace || readOnly) return
     setBusyFace(id)
-    try { await api.toggleFaceBackground(id,true); await refreshCurrent() }
+    try {
+      await api.toggleFaceBackground(id,true)
+      await refreshCurrent()
+      onToast('已将该人脸标为路人', {
+        label: '撤销',
+        onClick: async () => {
+          await api.toggleFaceBackground(id, true)
+          await refreshCurrent()
+          onToast('已撤销路人标记')
+        },
+      })
+    }
     catch(e:any){onToast(e.message)}
     finally {setBusyFace('')}
   }
@@ -84,13 +129,13 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
         onClose()
       } else if (e.key === 'ArrowLeft' && index > 0) {
         onChangeIndex(index - 1)
-      } else if (e.key === 'ArrowRight' && index < photos.length - 1) {
-        onChangeIndex(index + 1)
+      } else if (e.key === 'ArrowRight' && (index < photos.length - 1 || hasMore)) {
+        void stepNext()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [suspended, index, photos.length, onChangeIndex, onClose])
+  }, [suspended, index, photos.length, hasMore, stepNext, onChangeIndex, onClose])
 
   if (!photo) return null
 
@@ -136,7 +181,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
     photo.captured_at?.replace("T"," "), photo.width && photo.height ? photo.width+" × "+photo.height : "", photo.rel_path || photo.batch_name,
     !photo.rel_path && photo.file_name,
     photo.person_names.join('、'),
-    `${index + 1} / ${photos.length}`,
+    `${index + 1} / ${Math.max(photos.length, total ?? photos.length)}`,
   ].filter(Boolean).join(' · ')
 
   return (
@@ -200,11 +245,12 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
               style={{left:f.x*100+'%',top:f.y*100+'%',width:f.w*100+'%',height:f.h*100+'%'}}/>)}
           </div>
           {zoom>1 && <button className="zoom-reset" onClick={reset}>{zoom}× · 复位</button>}
-          {index < photos.length - 1 && (
+          {(index < photos.length - 1 || hasMore) && (
             <button
               className="step-photo"
               style={{ right: 16 }}
-              onClick={() => onChangeIndex(index + 1)}
+              disabled={advancing}
+              onClick={() => void stepNext()}
               aria-label="下一张"
             >
               <ChevronRight size={19} />

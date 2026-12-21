@@ -4,6 +4,7 @@ setlocal
 cd /d "%~dp0"
 title 人物分类图库 · 查阅端
 set "PY=backend\.venv\Scripts\python.exe"
+set "NAS_CATALOG_READONLY=1"
 set "NAS_CATALOG_READER=1"
 set "AUTOSELECTZP_READER=1"
 if not defined NAS_CATALOG_CONFIG if not defined AUTOSELECTZP_CONFIG set "NAS_CATALOG_CONFIG=%~dp0reader.json"

@@ -18,6 +18,8 @@ import re
 import shutil
 import io
 import tempfile
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any, Iterable
@@ -27,11 +29,13 @@ from ...database import Database, compute_rel_dir, now_iso
 from .. import catalog as legacy_catalog
 from ..media_store import MediaStore
 from .locking import smb_commit_lock
-from .merge import _record_pushed_photo_sigs, list_conflicts, merge_and_apply_remote_ops
+from .merge import (_op_targets, _SIG_SQL, _import_faces, _record_pushed_photo_sigs, _resolve_face_alias,
+                    _resolve_merged_person, list_conflicts, merge_and_apply_remote_ops)
 from .packs import (
     load_pack_index,
     model_fingerprint,
     read_embeddings_shard,
+    read_embeddings_shard_ids,
     unpack_keys_from_packs,
     write_embeddings_shard,
     write_media_packs,
@@ -41,6 +45,86 @@ V3_DIR = "v3"
 V3_MANIFEST = "manifest.json"
 V3_LOCK = "commit.lock"
 DEFAULT_MIN_FREE_BYTES = 256 * 1024 * 1024  # 256 MB local safety headroom
+
+_sync_lock = threading.Lock()
+_sync_cancel = threading.Event()
+_sync_started_at = 0.0
+_sync_progress: dict[str, Any] = {
+    "active": False,
+    "action": "sync_v3",
+    "phase": "",
+    "direction": "",
+    "current": 0,
+    "total": 0,
+    "bytes_done": 0,
+    "bytes_total": 0,
+    "speed_bps": 0,
+    "message": "",
+    "cancelled": False,
+    "cancellable": True,
+}
+
+
+def get_sync_progress() -> dict[str, Any]:
+    with _sync_lock:
+        snap = _sync_progress.copy()
+        if snap["active"] and _sync_started_at > 0 and snap["bytes_done"] > 0:
+            elapsed = max(0.05, time.monotonic() - _sync_started_at)
+            snap["speed_bps"] = int(snap["bytes_done"] / elapsed)
+        return snap
+
+
+def cancel_sync() -> bool:
+    with _sync_lock:
+        if not _sync_progress["active"] or not _sync_progress["cancellable"] or _sync_progress["phase"] == "commit":
+            return False
+        _sync_cancel.set()
+        _sync_progress.update(cancelled=True, message="正在安全取消同步…")
+        return True
+
+
+def _sync_check_cancel() -> None:
+    if _sync_cancel.is_set():
+        raise ValueError("同步已取消")
+
+
+def _sync_update(**fields: Any) -> None:
+    with _sync_lock:
+        _sync_progress.update(fields)
+
+
+def _sync_add_bytes(n: int, step: int = 0) -> None:
+    with _sync_lock:
+        _sync_progress["bytes_done"] = int(_sync_progress["bytes_done"]) + max(0, int(n))
+        if step:
+            _sync_progress["current"] = int(_sync_progress["current"]) + step
+
+
+def _sync_commit_phase(message: str = "正在原子提交版本清单…") -> None:
+    with _sync_lock:
+        if _sync_cancel.is_set():
+            raise ValueError("同步已取消")
+        _sync_progress.update(phase="commit", direction="commit", cancellable=False, message=message)
+
+
+def _atomic_file(dest: Path, src_path: Path) -> None:
+    """Atomically publish a local file to `dest` by streaming chunks (zero full-file RAM buffer)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".npc-", suffix=".tmp", delete=False) as tmp:
+        pending = Path(tmp.name)
+        try:
+            with src_path.open("rb") as src:
+                while chunk := src.read(1024 * 1024):
+                    _sync_check_cancel()
+                    tmp.write(chunk)
+                    _sync_add_bytes(len(chunk))
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp.close()
+            os.replace(pending, dest)
+        finally:
+            tmp.close()
+            pending.unlink(missing_ok=True)
 
 _SNAP_TABLES = ("persons", "photos", "faces", "face_feedback", "person_merges", "tombstones")
 _SNAP_COLS = {
@@ -257,28 +341,42 @@ def _collect_local_media_for_keys(
 
 
 def _write_snapshot(db: Database, v3: Path) -> tuple[str, str, int, dict[str, int]]:
-    """Write immutable full v3 checkpoint snapshot (`v3/snapshots/<sha>.jsonl.gz`) including feedback & covers."""
+    """Stream immutable full v3 checkpoint snapshot (`v3/snapshots/<sha>.jsonl.gz`) in 2,000-row chunks (<20 MiB RAM)."""
     snaps_dir = v3 / "snapshots"
     snaps_dir.mkdir(parents=True, exist_ok=True)
     counts: dict[str, int] = {}
+    _sync_update(phase="snapshot", direction="push", message="正在流式生成同步快照…")
     with tempfile.NamedTemporaryFile(dir=db.library_dir, prefix=".v3snap-", delete=False) as tf:
         tmp_path = Path(tf.name)
     try:
-        with gzip.GzipFile(tmp_path, "wb", compresslevel=5, mtime=0) as gz:
-            for table in _SNAP_TABLES:
-                cols = _SNAP_COLS[table]
-                rows = db.fetchall(f"SELECT {','.join(cols)} FROM {table}")
-                counts[table] = len(rows)
-                for r in rows:
-                    rec = {"t": table, "d": {c: r[c] for c in cols}}
-                    gz.write((json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
-        raw = tmp_path.read_bytes()
+        def _stream(conn) -> None:
+            with gzip.GzipFile(tmp_path, "wb", compresslevel=5, mtime=0) as gz:
+                for table in _SNAP_TABLES:
+                    cols = _SNAP_COLS[table]
+                    cur = conn.execute(f"SELECT {','.join(cols)} FROM {table}")
+                    cnt = 0
+                    while True:
+                        _sync_check_cancel()
+                        batch = cur.fetchmany(2000)
+                        if not batch:
+                            break
+                        lines: list[bytes] = []
+                        for row in batch:
+                            rec = {"t": table, "d": {c: row[i] for i, c in enumerate(cols)}}
+                            lines.append((json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+                        gz.write(b"".join(lines))
+                        cnt += len(batch)
+                    counts[table] = cnt
+
+        db.read_query(_stream)
+        snap_bytes = tmp_path.stat().st_size
+        with tmp_path.open("rb") as f:
+            sha = hashlib.file_digest(f, "sha256").hexdigest()
+        snap_name = f"{sha[:16]}.jsonl.gz"
+        _atomic_file(snaps_dir / snap_name, tmp_path)
     finally:
         tmp_path.unlink(missing_ok=True)
-    sha = hashlib.sha256(raw).hexdigest()
-    snap_name = f"{sha[:16]}.jsonl.gz"
-    _atomic_bytes(snaps_dir / snap_name, raw)
-    return snap_name, sha, len(raw), counts
+    return snap_name, sha, snap_bytes, counts
 
 
 def _apply_snapshot_bootstrap(
@@ -289,52 +387,163 @@ def _apply_snapshot_bootstrap(
     *,
     min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
 ) -> dict[str, int]:
-    """Bootstrap an empty/fresh workstation from a verified immutable v3 snapshot."""
+    """Stream-bootstrap a workstation from a verified immutable v3 snapshot in bounded 2,000-row batches."""
     if "/" in snap_name or "\\" in snap_name or ".." in snap_name:
         raise ValueError("无效的快照文件名")
     snap_path = v3 / "snapshots" / snap_name
-    raw = snap_path.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != snap_sha:
+    _sync_update(phase="snapshot", direction="pull", message="正在校验并流式导入快照…")
+    snap_size = snap_path.stat().st_size
+    with snap_path.open("rb") as f:
+        actual_sha = hashlib.file_digest(f, "sha256").hexdigest()
+    if actual_sha != snap_sha:
         raise ValueError("NAS v3 快照校验失败，请重试")
-    check_disk_space(db.library_dir, len(raw) * 4, min_free_bytes=min_free_bytes)
+    check_disk_space(db.library_dir, snap_size * 4, min_free_bytes=min_free_bytes)
 
     counts = dict.fromkeys(_SNAP_TABLES, 0)
-    by_table: dict[str, list[dict[str, Any]]] = {t: [] for t in _SNAP_TABLES}
-    with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
-        for line in gz:
-            if not line:
-                continue
-            rec = json.loads(line.decode("utf-8"))
-            t = rec.get("t")
-            d = rec.get("d")
-            if t in by_table and isinstance(d, dict):
-                by_table[t].append(d)
-                counts[t] += 1
+    person_covers: list[tuple[str, str | None, str | None]] = []
 
     with db.transaction() as conn:
-        # Keep both identities when independent workstations chose the same display name.
         names = {r["name"]: r["id"] for r in conn.execute("SELECT id,name FROM persons")}
-        for person in by_table["persons"]:
-            name, pid = person["name"], person["id"]
-            if name in names and names[name] != pid:
-                person["name"] = f"{name} (NAS {pid})"
-            names[person["name"]] = pid
-        for table in _SNAP_TABLES:
-            cols = _SNAP_COLS[table]
-            rows = by_table[table]
-            if not rows:
-                continue
-            if table == "photos":
-                cols = [*cols, "rel_dir"]
-                for row in rows:
-                    row["rel_dir"] = compute_rel_dir(row.get("jpg_rel_path"), row.get("raw_rel_path"))
-            ph = ",".join("?" for _ in cols)
-            if table in ("persons", "photos", "faces", "face_feedback", "person_merges", "tombstones"):
+        deleted = {r[0] for r in conn.execute("SELECT entity_id FROM tombstones WHERE entity_type='photo'")}
+        existing_face_photos = {r[0] for r in conn.execute("SELECT DISTINCT photo_id FROM faces")}
+        merge_map = {r[0]: r[1] for r in conn.execute("SELECT source_person_id, target_person_id FROM person_merges")}
+        alias_map = {r[0]: r[1] for r in conn.execute("SELECT alias_face_id, canonical_face_id FROM face_id_aliases")}
+        affected: set[str] = set()
+        buf_table: str | None = None
+        buf_rows: list[dict[str, Any]] = []
+
+        def resolve_pid(pid: str | None) -> str | None:
+            if not pid or not merge_map:
+                return pid
+            seen: set[str] = set()
+            cur = pid
+            while cur in merge_map and cur not in seen:
+                seen.add(cur)
+                cur = merge_map[cur]
+            return cur
+
+        def flush_buf() -> None:
+            nonlocal buf_rows
+            if not buf_table or not buf_rows:
+                buf_rows = []
+                return
+            t = buf_table
+            rows = buf_rows
+            buf_rows = []
+            if t == "persons":
+                cols = _SNAP_COLS["persons"]
+                for person in rows:
+                    name, pid = person["name"], person["id"]
+                    if name in names and names[name] != pid:
+                        person["name"] = f"{name} (NAS {pid})"
+                    names[person["name"]] = pid
+                    if person.get("cover_face_id") or person.get("manual_cover_face_id"):
+                        person_covers.append((pid, person.get("cover_face_id"), person.get("manual_cover_face_id")))
+                ph = ",".join("?" for _ in cols)
                 conn.executemany(
-                    f"INSERT OR IGNORE INTO {table} ({','.join(cols)}) VALUES ({ph})",
+                    f"INSERT OR IGNORE INTO persons ({','.join(cols)}) VALUES ({ph})",
                     [[r.get(c) for c in cols] for r in rows],
                 )
-        _record_pushed_photo_sigs(conn, by_table["photos"])
+            elif t == "photos":
+                kept = [r for r in rows if r["id"] not in deleted] if deleted else rows
+                if kept:
+                    cols = [*_SNAP_COLS["photos"], "rel_dir"]
+                    for row in kept:
+                        row["rel_dir"] = compute_rel_dir(row.get("jpg_rel_path"), row.get("raw_rel_path"))
+                    ph = ",".join("?" for _ in cols)
+                    conn.executemany(
+                        f"INSERT OR IGNORE INTO photos ({','.join(cols)}) VALUES ({ph})",
+                        [[r.get(c) for c in cols] for r in kept],
+                    )
+                    _record_pushed_photo_sigs(conn, kept)
+            elif t == "faces":
+                kept = [r for r in rows if r["photo_id"] not in deleted] if deleted else rows
+                if kept:
+                    fcols = _SNAP_COLS["faces"]
+                    fast_vals: list[tuple[Any, ...]] = []
+                    fast_manual: list[tuple[str, str]] = []
+                    merge_rows: list[dict[str, Any]] = []
+                    for r in kept:
+                        if r["photo_id"] in existing_face_photos or r["id"] in alias_map:
+                            merge_rows.append(r)
+                            continue
+                        pid = resolve_pid(r.get("person_id"))
+                        spid = resolve_pid(r.get("suggested_person_id"))
+                        fast_vals.append(
+                            tuple(
+                                pid if c == "person_id" else (spid if c == "suggested_person_id" else r.get(c))
+                                for c in fcols
+                            )
+                        )
+                        if pid:
+                            affected.add(pid)
+                            if r.get("assignment_source") == "manual":
+                                fast_manual.append((r["id"], pid))
+                    if fast_vals:
+                        ph = ",".join("?" for _ in fcols)
+                        conn.executemany(
+                            f"INSERT OR IGNORE INTO faces ({','.join(fcols)}) VALUES ({ph})",
+                            fast_vals,
+                        )
+                        for fid, pid in fast_manual:
+                            db.add_feedback_in(conn, fid, pid, "confirmed")
+                    if merge_rows:
+                        _import_faces(conn, db, merge_rows, [], affected)
+                        for r in conn.execute("SELECT alias_face_id, canonical_face_id FROM face_id_aliases"):
+                            alias_map[r[0]] = r[1]
+            elif t == "face_feedback":
+                for fb in rows:
+                    raw_fid = fb.get("face_id")
+                    fid = alias_map.get(raw_fid, raw_fid) if raw_fid else None
+                    pid = resolve_pid(fb.get("person_id"))
+                    ftype = fb.get("feedback_type")
+                    if fid and pid and ftype in ("confirmed", "rejected"):
+                        if (
+                            conn.execute("SELECT 1 FROM faces WHERE id=?", (fid,)).fetchone()
+                            and conn.execute("SELECT 1 FROM persons WHERE id=?", (pid,)).fetchone()
+                        ):
+                            db.add_feedback_in(conn, fid, pid, ftype)
+            elif t in ("person_merges", "tombstones"):
+                cols = _SNAP_COLS[t]
+                ph = ",".join("?" for _ in cols)
+                conn.executemany(
+                    f"INSERT OR IGNORE INTO {t} ({','.join(cols)}) VALUES ({ph})",
+                    [[r.get(c) for c in cols] for r in rows],
+                )
+                if t == "person_merges":
+                    for r in rows:
+                        if r.get("source_person_id") and r.get("target_person_id"):
+                            merge_map[r["source_person_id"]] = r["target_person_id"]
+
+        with gzip.GzipFile(snap_path, "rb") as gz:
+            for line in gz:
+                if not line:
+                    continue
+                _sync_check_cancel()
+                rec = json.loads(line.decode("utf-8"))
+                t = rec.get("t")
+                d = rec.get("d")
+                if t not in counts or not isinstance(d, dict):
+                    continue
+                counts[t] += 1
+                if t != buf_table:
+                    flush_buf()
+                    buf_table = t
+                buf_rows.append(d)
+                if len(buf_rows) >= 2000:
+                    flush_buf()
+            flush_buf()
+
+        for pid, cov, mcov in person_covers:
+            for key, old in (("cover_face_id", cov), ("manual_cover_face_id", mcov)):
+                if old:
+                    conn.execute(
+                        f"UPDATE persons SET {key}=? WHERE id=? AND {key}=?",
+                        (_resolve_face_alias(conn, old), pid, old),
+                    )
+        for pid in affected:
+            db.refresh_person_cover_in(conn, pid)
+    _sync_add_bytes(snap_size)
     return counts
 
 
@@ -345,34 +554,69 @@ def _export_missing_embeddings(
     *,
     backend_name: str = "insightface_buffalo_l",
 ) -> list[dict[str, Any]]:
-    """Export foreground embeddings not yet in remote shards as compact float16 shards."""
-    already_fids: set[str] = set()
+    """Incrementally export ONLY foreground embeddings not yet recorded in `sync_pushed_embeddings`."""
     emb_root = v3 / "embeddings"
-    for sh in existing_shards:
-        try:
-            for fid, _, _ in read_embeddings_shard(emb_root, sh):
-                already_fids.add(fid)
-        except Exception:
-            continue
-
-    rows = db.fetchall(
-        "SELECT id, embedding, embedding_dim FROM visible_faces WHERE is_background=0 AND embedding IS NOT NULL AND embedding_dim > 0"
-    )
-    by_dim: dict[int, list[tuple[str, bytes]]] = {}
-    for r in rows:
-        if r["id"] in already_fids:
-            continue
-        dim = int(r["embedding_dim"])
-        if dim > 0 and r["embedding"]:
-            by_dim.setdefault(dim, []).append((r["id"], r["embedding"]))
+    # Seed local pushed-embeddings index once from remote shard headers (zero matrix decompression!)
+    if existing_shards and not db.fetchone("SELECT 1 FROM sync_pushed_embeddings LIMIT 1"):
+        seed_rows: list[tuple[str, str]] = []
+        for sh in existing_shards:
+            _sync_check_cancel()
+            fp = str(sh.get("model_fp") or "")
+            try:
+                for fid in read_embeddings_shard_ids(emb_root, sh):
+                    seed_rows.append((fid, fp))
+            except Exception:
+                continue
+        if seed_rows:
+            with db.transaction() as conn:
+                conn.executemany("INSERT OR IGNORE INTO sync_pushed_embeddings(face_id, model_fp) VALUES (?,?)", seed_rows)
 
     added: list[dict[str, Any]] = []
-    for dim, pairs in by_dim.items():
-        fp = model_fingerprint(backend_name, dim)
-        for start in range(0, len(pairs), 4096):
-            meta = write_embeddings_shard(emb_root, fp, dim, pairs[start : start + 4096])
+    exported_records: list[tuple[str, str]] = []
+
+    def _collect_and_write(conn) -> None:
+        cur = conn.execute(
+            """SELECT f.id, f.embedding, f.embedding_dim
+               FROM faces f
+               JOIN photos p ON p.id=f.photo_id AND p.archived=0
+               LEFT JOIN sync_pushed_embeddings s ON s.face_id=f.id
+               WHERE f.is_background=0 AND f.embedding IS NOT NULL AND f.embedding_dim > 0
+                 AND s.face_id IS NULL"""
+        )
+        buffers: dict[int, list[tuple[str, bytes]]] = {}
+
+        def flush_dim(dim: int) -> None:
+            pairs = buffers.get(dim)
+            if not pairs:
+                return
+            fp = model_fingerprint(backend_name, dim)
+            meta = write_embeddings_shard(emb_root, fp, dim, pairs)
             if meta:
                 added.append(meta)
+                _sync_add_bytes(int(meta.get("bytes") or 0), step=len(pairs))
+                for fid, _ in pairs:
+                    exported_records.append((fid, fp))
+            buffers[dim] = []
+
+        while True:
+            _sync_check_cancel()
+            batch = cur.fetchmany(2048)
+            if not batch:
+                break
+            for fid, blob, dim_val in batch:
+                dim = int(dim_val or 0)
+                if dim > 0 and blob:
+                    buf = buffers.setdefault(dim, [])
+                    buf.append((str(fid), blob))
+                    if len(buf) >= 4096:
+                        flush_dim(dim)
+        for dim in list(buffers):
+            flush_dim(dim)
+
+    db.read_query(_collect_and_write)
+    if exported_records:
+        with db.transaction() as conn:
+            conn.executemany("INSERT OR REPLACE INTO sync_pushed_embeddings(face_id, model_fp) VALUES (?,?)", exported_records)
     return added
 
 
@@ -383,7 +627,7 @@ def _import_embeddings_shards(
     *,
     allowed_dim: int = 512,
 ) -> int:
-    """Download compatible float16 embedding shards for faces missing local embeddings."""
+    """Download compatible float16 embedding shards ONLY for faces missing local vectors."""
     if not shards:
         return 0
     missing_ids = {
@@ -394,9 +638,10 @@ def _import_embeddings_shards(
         return 0
     emb_root = v3 / "embeddings"
     imported = 0
+    expected_fp = model_fingerprint("insightface_buffalo_l", allowed_dim)
     for sh in shards:
-        if (int(sh.get("dim") or 0) != allowed_dim
-                or sh.get("model_fp") != model_fingerprint("insightface_buffalo_l", allowed_dim)):
+        _sync_check_cancel()
+        if int(sh.get("dim") or 0) != allowed_dim or sh.get("model_fp") != expected_fp:
             continue
         try:
             entries = read_embeddings_shard(emb_root, sh)
@@ -409,19 +654,29 @@ def _import_embeddings_shards(
                     "UPDATE faces SET embedding=?, embedding_dim=? WHERE id=? AND (embedding IS NULL OR embedding_dim <= 0)",
                     updates,
                 )
+                conn.executemany(
+                    "INSERT OR REPLACE INTO sync_pushed_embeddings(face_id, model_fp) VALUES (?,?)",
+                    [(fid, expected_fp) for _, _, fid in updates],
+                )
             imported += len(updates)
+            _sync_add_bytes(int(sh.get("bytes") or 0), step=len(updates))
             for _, _, fid in updates:
                 missing_ids.discard(fid)
+            if not missing_ids:
+                break
     return imported
 
 
-_SIG_SQL = "coalesce(source_signature,'') || '|' || coalesce(scanned,0) || '|' || coalesce(tags,'') || '|' || archived"
-
-
 def _collect_unpushed_photo_ops(db: Database, device_id: str) -> list[dict[str, Any]]:
-    photos = db.fetchall(f"""SELECT {','.join(_SNAP_COLS['photos'])} FROM photos p
+    photos = db.fetchall(f"""SELECT {','.join(_SNAP_COLS['photos'])},rel_dir FROM photos p
         LEFT JOIN sync_pushed_photos s ON s.photo_id=p.id
-        WHERE s.sig IS NOT ({_SIG_SQL}) ORDER BY p.id""")
+        WHERE s.sig IS NOT ({_SIG_SQL})
+        AND NOT EXISTS (SELECT 1 FROM tombstones WHERE entity_type='photo' AND entity_id=p.id)
+        ORDER BY p.id""")
+    scope = db.fetchone("SELECT value FROM nas_state WHERE key='source_scope'")
+    if scope:
+        excluded = tuple(f.casefold() + "/" for f in json.loads(scope["value"]).get("excluded", []))
+        photos = [p for p in photos if not compute_rel_dir(p["jpg_rel_path"], p["raw_rel_path"]).casefold().startswith(excluded)]
     ops = []
     for start in range(0, len(photos), 500):
         batch = photos[start:start + 500]
@@ -466,8 +721,43 @@ def sync_bidirectional(
     Execute unified Pull-Merge-Push bidirectional sync against `settings.index_share / v3`.
     Zero-rescan compatible with existing Publisher DBs and preserves prior revisions immutably.
     """
+    global _sync_started_at
     if settings.is_readonly:
         raise ValueError("当前处于强制只读模式")
+    with _sync_lock:
+        if _sync_progress["active"]:
+            raise ValueError("正在执行 NAS 双向同步，请稍候")
+        _sync_cancel.clear()
+        _sync_started_at = time.monotonic()
+        _sync_progress.update(
+            active=True,
+            action="sync_v3",
+            phase="prepare",
+            direction="check",
+            current=0,
+            total=0,
+            bytes_done=0,
+            bytes_total=0,
+            speed_bps=0,
+            message="正在连接 NAS 并检查版本…",
+            cancelled=False,
+            cancellable=True,
+        )
+    try:
+        return _sync_bidirectional_impl(db, settings, include_embeddings=include_embeddings, min_free_bytes=min_free_bytes)
+    finally:
+        with _sync_lock:
+            _sync_progress.update(active=False, cancellable=True)
+            _sync_cancel.clear()
+
+
+def _sync_bidirectional_impl(
+    db: Database,
+    settings: AppSettings,
+    *,
+    include_embeddings: bool | None = None,
+    min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
+) -> dict[str, Any]:
     v3 = _v3_root(settings)
     check_disk_space(db.library_dir, 0, min_free_bytes)
     v3.mkdir(parents=True, exist_ok=True)
@@ -497,6 +787,7 @@ def sync_bidirectional(
     imported_embeddings = 0
 
     for attempt in range(3):
+        _sync_check_cancel()
         mf = _read_v3_manifest(v3)
         local_rev = db.sync_base_revision()
 
@@ -515,7 +806,14 @@ def sync_bidirectional(
                     "message": "本机与 NAS 均尚无照片，请先导入文件夹后再同步",
                 }
             # Build immutable media packs + full snapshot + optional embeddings shards BEFORE acquiring lock
-            media_items = _collect_local_media_for_keys(db, store, {})
+            _sync_update(phase="media", direction="push", message="正在打包上传缩略图分片包…")
+            def _tracked_media(gen):
+                for key, data, sha in gen:
+                    _sync_check_cancel()
+                    _sync_add_bytes(len(data), step=1)
+                    yield key, data, sha
+
+            media_items = _tracked_media(_collect_local_media_for_keys(db, store, {}))
             new_pack_ids, pack_entries = write_media_packs(packs_dir, media_items)
             snap_name, snap_sha, snap_bytes, snap_counts = _write_snapshot(db, v3)
             emb_shards = _export_missing_embeddings(db, v3, []) if sync_emb else []
@@ -563,8 +861,10 @@ def sync_bidirectional(
                 "faces": snap_counts["faces"],
                 "history": [{"revision": rev_num, "commit_id": commit_id, "file": rev_file, "published_at": rev_doc["published_at"], "device_name": settings.device_name}],
             }
+            _sync_commit_phase("正在原子提交初始同步版本 R1…")
             with smb_commit_lock(v3 / V3_LOCK):
                 if _read_v3_manifest(v3) is not None:
+                    _sync_update(phase="pull", direction="pull", cancellable=True, message="检测到其他电脑已初始化，转为合并同步…")
                     continue  # Another workstation initialized v3 simultaneously -> loop & pull-merge!
                 _atomic_json(revs_dir / rev_file, rev_doc)
                 _atomic_json(v3 / V3_MANIFEST, new_manifest)
@@ -625,11 +925,14 @@ def sync_bidirectional(
                     key_to_rel[k] = r["crop_rel_path"]
             est_media_bytes = sum(int(pack_index[k]["length"]) for k in wanted_keys)
             check_disk_space(db.library_dir, est_media_bytes * 2, min_free_bytes=min_free_bytes)
+            _sync_update(phase="media", direction="pull", current=0, total=len(wanted_keys), bytes_total=est_media_bytes, message="正在下载缩略图分片包…")
             for start in range(0, len(wanted_keys), 512):
+                _sync_check_cancel()
                 unpacked = unpack_keys_from_packs(packs_dir, pack_index, wanted_keys[start:start + 512])
                 for k, data in unpacked.items():
                     if store.put_local(key_to_rel[k], data) is not None:
                         downloaded_media += 1
+                    _sync_add_bytes(len(data), step=1)
             with db.transaction() as conn:
                 db.set_state_in(conn, "sync_v3_revision", str(local_rev))
                 db.set_state_in(conn, "sync_v3_commit_id", str(ckpt["commit_id"]))
@@ -666,12 +969,15 @@ def sync_bidirectional(
                 est_bytes = sum(int(new_entries[k]["length"]) for k in wanted_new)
                 if est_bytes > 0:
                     check_disk_space(db.library_dir, est_bytes * 2, min_free_bytes=min_free_bytes)
+                    _sync_update(phase="media", direction="pull", current=0, total=len(wanted_new), bytes_total=est_bytes, message="正在下载新增缩略图…")
                     for start in range(0, len(wanted_new), 512):
+                        _sync_check_cancel()
                         batch = unpack_keys_from_packs(packs_dir, new_entries, wanted_new[start:start + 512])
                         for k, data in batch.items():
                             rel = store._default_rel_path(k)
                             if rel and store.put_local(rel, data) is not None:
                                 downloaded_media += 1
+                            _sync_add_bytes(len(data), step=1)
 
             merge_res = merge_and_apply_remote_ops(
                 db,
@@ -730,6 +1036,7 @@ def sync_bidirectional(
                 "auto_merged": auto_merged_total,
                 "downloaded_media": downloaded_media,
                 "imported_embeddings": imported_embeddings,
+                "uploaded_embeddings": 0,
                 "conflicts": [],
                 "photos": p_cnt,
                 "persons": pe_cnt,
@@ -740,7 +1047,15 @@ def sync_bidirectional(
         for pop in photo_ops:
             out_ops.append(pop)
         for op in pending_ops:
+            aliases = {}
+            for kind, eid, field, value in _op_targets(op):
+                fid = value if field == "manual_cover_face_id" else eid if kind == "face" else None
+                if fid:
+                    matches = db.fetchall("SELECT alias_face_id FROM face_id_aliases WHERE canonical_face_id=?", (fid,))
+                    if matches:
+                        aliases[fid] = [r["alias_face_id"] for r in matches]
             out_ops.append({
+                "face_aliases": aliases,
                 "op_id": op["op_id"],
                 "device_id": op["device_id"],
                 "entity_type": op["entity_type"],
@@ -822,10 +1137,12 @@ def sync_bidirectional(
             "history": new_history,
         }
 
+        _sync_commit_phase(f"正在原子提交同步版本 R{next_rev}…")
         with smb_commit_lock(v3 / V3_LOCK):
             current = _read_v3_manifest(v3)
             if current is None or int(current["revision"]) != remote_rev or current["commit_id"] != mf["commit_id"]:
                 # Another workstation committed while we were preparing -> release lock and Pull-Merge again!
+                _sync_update(phase="pull", direction="pull", cancellable=True, message="检测到并发提交，正在重新拉取合并…")
                 continue
             _atomic_json(revs_dir / rev_file, rev_doc)
             _atomic_json(v3 / V3_MANIFEST, new_manifest)
@@ -916,3 +1233,84 @@ def rollback_revision(db: Database, settings: AppSettings, target_revision: int)
         }
         _atomic_json(v3 / V3_MANIFEST, rolled)
     return {"rolled_back_to": int(target_revision), "commit_id": rolled["commit_id"]}
+
+
+def purge_remote_embeddings(db: Database, settings: AppSettings) -> dict[str, Any]:
+    """Delete historical float16 embedding shards on NAS and publish an immutable revision clearing them."""
+    if settings.is_readonly:
+        raise ValueError("当前处于强制只读模式")
+    v3 = _v3_root(settings)
+    emb_root = v3 / "embeddings"
+    removed_files = 0
+    freed_bytes = 0
+    new_rev = 0
+    with smb_commit_lock(v3 / V3_LOCK):
+        mf = _read_v3_manifest(v3)
+        if emb_root.is_dir():
+            for path in sorted(emb_root.rglob("*.npce.gz")):
+                try:
+                    freed_bytes += path.stat().st_size
+                    path.unlink(missing_ok=True)
+                    removed_files += 1
+                except OSError:
+                    continue
+            for sub in sorted(emb_root.rglob("*"), reverse=True):
+                if sub.is_dir():
+                    try:
+                        sub.rmdir()
+                    except OSError:
+                        pass
+        if mf is not None and mf.get("embedding_shards"):
+            next_rev = int(mf["revision"]) + 1
+            commit_id = uuid.uuid4().hex[:16]
+            rev_file = f"{next_rev:06d}-{commit_id}.json"
+            pub_at = now_iso()
+            history = list(mf.get("history") or [])
+            history.append({
+                "revision": next_rev,
+                "commit_id": commit_id,
+                "file": rev_file,
+                "published_at": pub_at,
+                "device_name": settings.device_name,
+            })
+            rev_doc = {
+                "protocol": 3,
+                "catalog_id": mf.get("catalog_id", ""),
+                "revision": next_rev,
+                "commit_id": commit_id,
+                "parent_commit": mf["commit_id"],
+                "device_id": settings.device_id,
+                "device_name": settings.device_name,
+                "published_at": pub_at,
+                "snapshot": None,
+                "ops_file": None,
+                "ops_sha256": "",
+                "ops_count": 0,
+                "all_packs": list(mf.get("all_packs") or []),
+                "added_packs": [],
+                "embedding_shards": [],
+                "photos": int(mf.get("photos") or 0),
+                "persons": int(mf.get("persons") or 0),
+                "faces": int(mf.get("faces") or 0),
+            }
+            new_manifest = {
+                **mf,
+                "revision": next_rev,
+                "commit_id": commit_id,
+                "parent_commit": mf["commit_id"],
+                "revision_file": rev_file,
+                "embedding_shards": [],
+                "device_id": settings.device_id,
+                "device_name": settings.device_name,
+                "published_at": pub_at,
+                "history": history,
+            }
+            _atomic_json(v3 / "revisions" / rev_file, rev_doc)
+            _atomic_json(v3 / V3_MANIFEST, new_manifest)
+            new_rev = next_rev
+    with db.transaction() as conn:
+        conn.execute("DELETE FROM sync_pushed_embeddings")
+        if new_rev:
+            db.set_state_in(conn, "sync_v3_revision", str(new_rev))
+            db.set_state_in(conn, "sync_v3_commit_id", commit_id)
+    return {"removed_shards": removed_files, "freed_bytes": freed_bytes, "revision": new_rev}

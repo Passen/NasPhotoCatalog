@@ -244,6 +244,18 @@ CREATE TABLE IF NOT EXISTS issue_log (
 );
 CREATE INDEX IF NOT EXISTS idx_issue_photo ON issue_log(photo_id);
 CREATE INDEX IF NOT EXISTS idx_issue_log_status_cat ON issue_log(status, category, last_seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS face_id_aliases (
+    alias_face_id TEXT PRIMARY KEY,
+    canonical_face_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_face_aliases_canonical ON face_id_aliases(canonical_face_id);
+
+CREATE TABLE IF NOT EXISTS sync_pushed_embeddings (
+    face_id TEXT PRIMARY KEY,
+    model_fp TEXT NOT NULL
+);
 """
 
 

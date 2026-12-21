@@ -102,7 +102,7 @@ async function run() {
 
     await page.goto(url, { waitUntil: 'networkidle' })
     const source = page.getByLabel('NAS 原片路径')
-    const target = page.getByLabel('NAS 索引保存路径')
+    const target = page.getByLabel('NAS 共享索引路径')
     await source.fill(root)
     assert.equal(await page.title(), '人物分类图库')
     assert.equal(await target.inputValue(), share)
@@ -111,7 +111,8 @@ async function run() {
     assert.equal(await target.inputValue(), path.join(temp, 'custom'))
     await source.fill(root)
     await target.fill(share)
-    await btn('保存路径并开始建立索引与人脸分类').click()
+    await btn('直接从 NAS 同步现有图库（免重扫）').waitFor()
+    await btn('首次建库：保存路径并扫描原片与人脸').click()
     await page.locator('.nas-setup').waitFor({ state: 'detached', timeout: 30000 })
     assert.equal(await page.getByRole('button', { name: /精选|重新评估|已筛除|连拍组/ }).count(), 0)
 
@@ -209,7 +210,7 @@ async function run() {
       await page.getByLabel('子文件夹路径').fill(name)
       await btn('加入列表').click()
     }
-    await btn('保存路径并开始建立索引与人脸分类').click()
+    await btn('首次建库：保存路径并扫描原片与人脸').click()
     await untilCount(2)
     await idle()
     assert.equal(await page.getByText('活动相簿', { exact: true }).count(), 0)

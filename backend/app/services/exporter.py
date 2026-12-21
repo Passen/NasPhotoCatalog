@@ -45,6 +45,7 @@ def _copy_originals(
     *,
     file_format: str = "both",
     local_sources: list[Path] | None = None,
+    use_hardlinks: bool = False,
 ) -> tuple[int, list[Path]]:
     """Export original JPG/RAW byte-for-byte. Reuses local copies for multi-person folders to avoid repeat SMB reads."""
     if local_sources is not None:
@@ -52,9 +53,12 @@ def _copy_originals(
         with tempfile.TemporaryDirectory(dir=folder, prefix=".npc-") as tmp:
             for src, dest in zip(local_sources, paths):
                 staged = Path(tmp) / dest.name
-                try:
-                    os.link(src, staged)
-                except OSError:
+                if use_hardlinks:
+                    try:
+                        os.link(src, staged)
+                    except OSError:
+                        shutil.copy2(src, staged)
+                else:
                     shutil.copy2(src, staged)
             for dest in paths:
                 (Path(tmp) / dest.name).rename(dest)
@@ -75,12 +79,7 @@ def _copy_originals(
     return len(files), paths
 
 
-def export_photos(
-    db: Database,
-    req: ExportRequest,
-    progress_cb: Any = None,
-    cancel: Any = None,
-) -> dict[str, Any]:
+def _query_export_photos(db: Database, req: ExportRequest) -> list[dict[str, Any]]:
     conds = ["1=1"]
     params: list[Any] = []
     add_search_filter(req.q, conds, params)
@@ -110,10 +109,72 @@ def export_photos(
                 conds.append("EXISTS (SELECT 1 FROM faces f WHERE f.photo_id=p.id AND f.person_id=? AND f.is_background=0)")
                 params.append(pid)
 
-    photos = db.fetchall(
+    return db.fetchall(
         f"SELECT p.* FROM visible_photos p WHERE {' AND '.join(conds)} ORDER BY p.captured_at ASC, p.file_name ASC, p.id",
         tuple(params),
     )
+
+
+def estimate_export(db: Database, req: ExportRequest) -> dict[str, Any]:
+    """Estimate export photo count, file count, disk space bytes (from DB source_signature, zero SMB I/O) and free space."""
+    import json
+    photos = _query_export_photos(db, req)
+    faces_map = db.get_faces_for_photos([p["id"] for p in photos], include_bg=False) if req.group_by_person else {}
+    total_files = 0
+    estimated_bytes = 0
+    skipped_format = 0
+    for photo in photos:
+        comps = _selected_components(photo, req.file_format)
+        if not comps:
+            skipped_format += 1
+            continue
+        folder_mult = 1
+        if req.group_by_person:
+            names = {f["person_name"] for f in faces_map.get(photo["id"], []) if f.get("person_name")}
+            if names:
+                folder_mult = len(names)
+        total_files += len(comps) * folder_mult
+        size_mult = 1 if req.use_hardlinks else folder_mult
+        try:
+            stamps = json.loads(photo.get("source_signature") or "[]")
+        except (TypeError, ValueError):
+            stamps = []
+        if isinstance(stamps, list) and len(stamps) == 2:
+            for comp_idx, _ in comps:
+                entry = stamps[comp_idx]
+                if isinstance(entry, list) and entry and isinstance(entry[0], int):
+                    estimated_bytes += entry[0] * size_mult
+    free_bytes: int | None = None
+    fits = True
+    out_str = req.output_dir.strip()
+    if out_str:
+        probe = Path(out_str)
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent
+        try:
+            free_bytes = shutil.disk_usage(probe).free
+            fits = free_bytes > estimated_bytes + 128 * 1024 * 1024
+        except OSError:
+            free_bytes = None
+    return {
+        "photo_count": len(photos),
+        "eligible_photos": len(photos) - skipped_format,
+        "skipped_format": skipped_format,
+        "file_count": total_files,
+        "estimated_bytes": estimated_bytes,
+        "free_bytes": free_bytes,
+        "fits": fits,
+        "use_hardlinks": bool(req.use_hardlinks),
+    }
+
+
+def export_photos(
+    db: Database,
+    req: ExportRequest,
+    progress_cb: Any = None,
+    cancel: Any = None,
+) -> dict[str, Any]:
+    photos = _query_export_photos(db, req)
     if not photos:
         return {
             "exported": 0,
@@ -163,6 +224,7 @@ def export_photos(
                     folder,
                     file_format=req.file_format,
                     local_sources=local_first,
+                    use_hardlinks=bool(req.use_hardlinks),
                 )
                 if count == 0:
                     skipped_format += 1
