@@ -36,6 +36,11 @@ export const api = {
   },
   getSystemInfo: (loadEngines = false) =>
     request<SystemInfo>(loadEngines ? '/api/system/info' : '/api/system/info?load_engines=false'),
+  getCatalogProgress: () => request<{
+    active: boolean; action: string; phase: string; current: number; total: number
+    bytes_done: number; bytes_total: number; message: string; cancelled: boolean
+  }>('/api/system/catalog/progress'),
+  cancelCatalogTransfer: () => request<{ cancelled: boolean }>('/api/system/catalog/cancel', { method: 'POST' }),
   previewCatalog: () => request<{
     index_share: string; photos: number; persons: number; faces: number
     has_existing_index: boolean; existing_revision: number
@@ -43,7 +48,7 @@ export const api = {
     delta_upload_bytes: number; new_media_count: number; reused_media_count: number; removed_media_count: number
   }>('/api/system/catalog/preview'),
   transferCatalog: (action: 'sync' | 'publish') =>
-    request<{ photos: number; persons: number; published_at: string }>(`/api/system/catalog/${action}`, { method: 'POST' }),
+    request<{ unchanged?: boolean; photos: number; persons: number; published_at: string }>(`/api/system/catalog/${action}`, { method: 'POST' }),
   updateSettings: (patch: Record<string, any>) =>
     request('/api/system/settings', {
       method: 'PATCH',
@@ -75,6 +80,11 @@ export const api = {
 
   listBatches: () => request<BatchInfo[]>('/api/photos/batches'),
   listPhotos: (params: {
+    sort?: 'asc' | 'desc'
+    dateFrom?: string
+    dateTo?: string
+    onlyRaw?: boolean
+    personMode?: 'all' | 'any'
     batch?: string
     folder?: string
     personIds?: string[]
@@ -83,6 +93,11 @@ export const api = {
     offset?: number
   }, signal?: AbortSignal) => {
     const sp = new URLSearchParams()
+    if (params.sort) sp.set('sort', params.sort)
+    if (params.dateFrom) sp.set('date_from', params.dateFrom)
+    if (params.dateTo) sp.set('date_to', params.dateTo)
+    if (params.onlyRaw) sp.set('only_raw', 'true')
+    if (params.personMode) sp.set('person_mode', params.personMode)
     if (params.folder) sp.set('folder', params.folder)
     if (params.batch) sp.set('batch', params.batch)
     if (params.personIds?.length) sp.set('person_ids', params.personIds.join(','))
@@ -96,7 +111,12 @@ export const api = {
     request<{ revealed: string; folder: string; file_name: string }>(`/api/photos/${id}/reveal`, { method: 'POST' }),
   getPhoto: (id: string, includeBg = false) =>
     request<PhotoSummary>(`/api/photos/${id}?include_bg=${includeBg ? 'true' : 'false'}`),
-  startExport: (body: Record<string, any>) =>
+  startExport: (body: {
+    output_dir: string; folder?: string; q?: string; batch_name?: string
+    photo_ids?: string[]; person_ids?: string[]; group_by_person?: boolean
+    date_from?: string; date_to?: string; person_mode?: 'any'|'all'
+    only_raw?: boolean; preserve_structure?: boolean; file_format?: 'both'|'jpg'|'raw'
+  }) =>
     request<JobState>('/api/photos/export', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -134,8 +154,12 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ person_id: personId || null, retrain: true, async_retrain }),
     }),
-  toggleFaceBackground: (faceId: string) =>
-    request(`/api/people/faces/${faceId}/toggle-background`, { method: 'POST' }),
+  setPersonCover: (personId: string, faceId: string | null) =>
+    request('/api/people/'+personId+'/cover', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({face_id:faceId}) }),
+  batchFaceAction: (action:'confirm'|'reject'|'background', items:{face_id:string; person_id?:string|null}[], asyncRetrain=true) =>
+    request('/api/people/faces/batch-action', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action,items,async_retrain:asyncRetrain}) }),
+  toggleFaceBackground: (faceId: string, asyncRetrain=true) =>
+    request(`/api/people/faces/${faceId}/toggle-background`, { method: 'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({async_retrain:asyncRetrain}) }),
   nameCluster: (clusterId: number, name: string, roleTag: string, excludeFaceIds: string[], reviewedFaceIds: string[], async_retrain = false) =>
     request<{ assigned: number; excluded_as_hard_negatives: number }>(`/api/people/clusters/${clusterId}/name`, {
       method: 'POST',

@@ -4,6 +4,15 @@ import { EmptyAlbum, PhotoGrid } from './PhotoGrid'
 import type { PersonOut, PhotoSummary } from '../types'
 
 interface LibraryViewProps {
+  filters: {
+    sortOrder:'desc'|'asc'; setSortOrder:(v:'desc'|'asc')=>void
+    dateFrom:string; dateTo:string; setDateFrom:(v:string)=>void; setDateTo:(v:string)=>void
+    onlyRaw:boolean; setOnlyRaw:(v:boolean)=>void
+    personMode:'all'|'any'; setPersonMode:(v:'all'|'any')=>void
+  }
+  selectionKey:string
+  canClear:boolean
+  onExportIds:(ids:string[])=>void
   reader: boolean
   publisher: boolean
   total: number
@@ -24,7 +33,7 @@ interface LibraryViewProps {
 }
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
-  reader,
+  filters:f,selectionKey,canClear,onExportIds,reader,
   publisher,
   total,
   loadingMore,
@@ -42,6 +51,28 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onOpenReview,
   onOpenImport,
 }) => {
+  const [selected,setSelected] = React.useState(new Set<string>())
+  const anchor = React.useRef('')
+  const clear = React.useCallback(()=>{anchor.current='';setSelected(new Set())},[])
+  React.useLayoutEffect(clear,[selectionKey,clear])
+  React.useEffect(()=>{
+    if (!canClear || !selected.size) return
+    const key=(e:KeyboardEvent)=>{if(e.key==='Escape' && !document.querySelector('dialog[open]')) clear()}
+    window.addEventListener('keydown',key)
+    return ()=>window.removeEventListener('keydown',key)
+  },[canClear,selected,clear])
+  const pick=(index:number,range:boolean)=>{
+    const next=new Set(selected)
+    const id=photos[index].id
+    const start=range ? photos.findIndex(p=>p.id===anchor.current) : -1
+    if(start>=0) photos.slice(Math.min(start,index),Math.max(start,index)+1).forEach(p=>next.add(p.id))
+    else {
+      if(next.has(id)) next.delete(id)
+      else next.add(id)
+      anchor.current=id
+    }
+    setSelected(next)
+  }
   if (!banner && !hasPhotos && !photos.length) {
     return (
       <EmptyAlbum
@@ -92,13 +123,27 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
       </div>}
 
+      {!banner && <div className="c-tools">
+        <button onClick={()=>f.setSortOrder(f.sortOrder==='desc'?'asc':'desc')}>{f.sortOrder==='desc'?'最新拍摄':'最早拍摄'}</button>
+        <input aria-label="起始日期" type="date" max={f.dateTo} value={f.dateFrom} onChange={e=>f.setDateFrom(e.target.value)}/>至
+        <input aria-label="结束日期" type="date" min={f.dateFrom} value={f.dateTo} onChange={e=>f.setDateTo(e.target.value)}/>
+        {(f.dateFrom||f.dateTo)&&<button onClick={()=>{f.setDateFrom('');f.setDateTo('')}}>清除日期</button>}
+        <button aria-pressed={f.onlyRaw} onClick={()=>f.setOnlyRaw(!f.onlyRaw)}>仅 RAW</button>
+        {selectedPersons.length>1 && <button onClick={()=>f.setPersonMode(f.personMode==='all'?'any':'all')}>{f.personMode==='all'?'合照(全部)':'任一人物'}</button>}
+      </div>}
+      {!!selected.size && <div className="c-tools selection-bar">
+        <span>已选 {selected.size} 张</span>
+        <button onClick={()=>setSelected(new Set(photos.map(p=>p.id)))}>全选已加载</button>
+        <button disabled={jobBusy} onClick={()=>onExportIds([...selected])}>导出已选</button>
+        <button onClick={clear}>取消选择</button>
+      </div>}
       {photos.length === 0 ? banner ? (
         <EmptyAlbum title="没有找到相似的照片" hint="可尝试更完整的参考图，或切换到全部照片。" />
       ) : (
         <EmptyAlbum title="没有符合条件的照片" hint="尝试切换文件夹，或清除人物筛选和搜索词。" />
       ) : (
         <>
-          <PhotoGrid photos={photos} onOpen={onOpenReview} onReveal={onReveal} />
+          <PhotoGrid selected={selected} pick={pick} photos={photos} onOpen={onOpenReview} onReveal={onReveal} />
           {photos.length < total && (
             <button onClick={onMore} disabled={loadingMore} className="control more">
               {loadingMore ? '加载中…' : `继续加载 · 已显示 ${photos.length} / ${total} 张`}

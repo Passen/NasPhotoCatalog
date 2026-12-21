@@ -5,18 +5,20 @@ import json
 import os
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import perf_counter
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException, MultiPartParser
 from starlette.requests import Request
 
+from .media import media_response
 from ..config import config_manager
 from ..database import add_search_filter, now_iso
 from ..models import ExportRequest, ImportRequest
@@ -31,7 +33,10 @@ from ..services.jobs import job_manager
 from ..services.library import (
     compute_dhash,
     decode_fast_thumb_bgr,
-    decode_image_bgr,
+    JPG_EXTS,
+    decode_reduced_bgr,
+    decode_fast_thumb_from_bytes,
+    extract_capture_time_from_bytes,
     extract_capture_time,
     parse_event_folder,
     preview_cache,
@@ -75,6 +80,7 @@ def _photo_summary_dict(row: dict[str, Any], faces: list[dict[str, Any]] | None 
     return {
         "id": row["id"],
         "file_name": row["file_name"],
+        "rel_path": (row.get("jpg_rel_path") or row.get("raw_rel_path") or "").replace("\\", "/"),
         "has_raw": bool(row.get("raw_rel_path")),
         "use_raw": bool(row.get("use_raw")),
         "batch_name": row.get("batch_name", ""),
@@ -116,7 +122,12 @@ def _index_nas_pair_fast(
     if known:
         return known["id"], False, not bool(known["scanned"])
 
-    digest = sha256_file(primary)
+    buf = None
+    if jpg_rel and primary.suffix.lower() in JPG_EXTS:
+        st = primary.stat()
+        if st.st_size <= 64 * 1024 * 1024:
+            buf = primary.read_bytes()
+    digest = hashlib.sha256(buf).hexdigest() if buf is not None else sha256_file(primary)
     if stamp != signature(jpg_path, raw_path):
         raise ValueError("原片在扫描期间发生变化，请重新扫描")
 
@@ -166,11 +177,12 @@ def _index_nas_pair_fast(
         )
         return photo_id, False, not bool(previous["scanned"])
 
-    cap_dt = extract_capture_time(primary)
+    cap_dt = extract_capture_time_from_bytes(buf, st.st_mtime) if buf is not None else extract_capture_time(primary)
     use_raw = not jpg_rel
     decode_path = raw_path if use_raw else jpg_path
     assert decode_path is not None
-    thumb, w, h = decode_fast_thumb_bgr(decode_path, 420)
+    thumb, w, h = (decode_fast_thumb_from_bytes(buf, primary.name, 420)
+                   if buf is not None else decode_fast_thumb_bgr(decode_path, 420))
     gray_thumb = cv2.cvtColor(thumb, cv2.COLOR_BGR2GRAY)
     dhash = compute_dhash(gray_thumb)
     thumb_rel = f"cache/thumbs/{photo_id[:16]}.webp"
@@ -202,17 +214,24 @@ def _index_nas_pair_fast(
     return photo_id, True, True
 
 
-def _analyze_nas_photo(photo_id: str) -> int:
-    """Phase 2: face detection + 512d ArcFace embedding extraction only."""
+def _decode_pending(photo_id):
     db = runtime.db
     settings = config_manager.settings
     lib_dir = runtime.library_dir
     row = db.fetchone("SELECT * FROM visible_photos WHERE id=?", (photo_id,))
     if not row or row.get("scanned"):
-        return 0
+        return None
     src = indexed_source(Path(settings.photo_root), row)
-    img_bgr = decode_image_bgr(src, use_raw_half=True)
-    det_img = resize_limit(img_bgr, 1600)
+    img = decode_reduced_bgr(src, max_side=1600, orig_w=row.get("width", 0),
+                             orig_h=row.get("height", 0), use_raw_half=True)
+    return db, settings, lib_dir, row, src, resize_limit(img, 1600)
+
+
+def _analyze_nas_photo(photo_id: str, future=None) -> int:
+    frame = future.result() if future is not None else _decode_pending(photo_id)
+    if frame is None:
+        return 0
+    db, settings, lib_dir, row, src, det_img = frame
     faces = runtime.face_engine.detect_and_analyze(det_img, photo_id, lib_dir, settings)
     try:
         if indexed_source(Path(settings.photo_root), row) != src:
@@ -232,6 +251,24 @@ def _analyze_nas_photo(photo_id: str) -> int:
     return len(faces)
 
 
+_DEFAULT_ANALYZE_NAS_PHOTO = _analyze_nas_photo
+
+
+def _run_analyze_batch(ids, cancel):
+    if len(ids) <= 2 or _analyze_nas_photo is not _DEFAULT_ANALYZE_NAS_PHOTO:
+        for pid in ids:
+            yield lambda pid=pid: _analyze_nas_photo(pid)
+        return
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = {}
+        for i, pid in enumerate(ids):
+            if cancel.is_set():
+                return
+            for j in range(i + len(pending), min(i + 4, len(ids))):
+                pending[j] = pool.submit(_decode_pending, ids[j])
+            yield lambda pid=pid, future=pending.pop(i): _analyze_nas_photo(pid, future)
+
+
 @router.get("/batches")
 def list_batches() -> list[dict[str, Any]]:
     return runtime.db.list_batches()
@@ -241,10 +278,13 @@ def list_batches() -> list[dict[str, Any]]:
 def list_photos(
     batch: str = "",
     person_ids: str = "",
+    person_mode: Literal["all", "any"] = "all",
     folder: str = "",
     q: str = "",
     date_from: str = "",
     date_to: str = "",
+    only_raw: bool = False,
+    sort: Literal["asc", "desc"] = "asc",
     limit: int = Query(500, ge=1, le=5000),
     offset: int = Query(0, ge=0),
 ) -> dict[str, Any]:
@@ -259,8 +299,10 @@ def list_photos(
         conds.append("p.captured_at >= ?")
         params.append(date_from)
     if date_to:
-        conds.append("p.captured_at <= ?")
-        params.append(date_to + "T23:59:59")
+        conds.append("p.captured_at < date(?, '+1 day')")
+        params.append(date_to)
+    if only_raw:
+        conds.append("p.raw_rel_path != ''")
     if folder:
         try:
             nas_folders.folder_filter(folder, conds, params)
@@ -268,9 +310,15 @@ def list_photos(
             raise HTTPException(400, str(exc)) from exc
 
     pids = list(dict.fromkeys(s.strip() for s in person_ids.split(",") if s.strip()))
-    for pid in pids:
-        conds.append("p.id IN (SELECT f.photo_id FROM faces f WHERE f.person_id=? AND f.is_background=0)")
-        params.append(pid)
+    if pids:
+        if person_mode == "any":
+            ph = ",".join("?" for _ in pids)
+            conds.append(f"p.id IN (SELECT f.photo_id FROM faces f WHERE f.person_id IN ({ph}) AND f.is_background=0)")
+            params.extend(pids)
+        else:
+            for pid in pids:
+                conds.append("p.id IN (SELECT f.photo_id FROM faces f WHERE f.person_id=? AND f.is_background=0)")
+                params.append(pid)
 
     add_search_filter(q, conds, params)
     base_where = " AND ".join(conds)
@@ -279,13 +327,14 @@ def list_photos(
     total = int(total_row["c"]) if total_row else 0
     if offset >= total:
         return {"total": total, "items": []}
+    order = "p.captured_at DESC, p.file_name DESC, p.id DESC" if sort == "desc" else "p.captured_at ASC, p.file_name ASC, p.id ASC"
     rows = db.fetchall(
         f"""
-        SELECT p.id, p.file_name, p.raw_rel_path, p.use_raw, p.batch_name, p.stage, p.tags,
+        SELECT p.id, p.file_name, p.jpg_rel_path, p.raw_rel_path, p.use_raw, p.batch_name, p.stage, p.tags,
                p.captured_at, p.width, p.height, p.scanned
         FROM photos p
         WHERE p.archived=0 AND {base_where}
-        ORDER BY p.captured_at ASC, p.file_name ASC, p.id
+        ORDER BY {order}
         LIMIT ? OFFSET ?
         """,
         tuple(params + [limit, offset]),
@@ -413,7 +462,8 @@ def start_analyze_pending() -> dict[str, Any]:
         analyzed = 0
         faces_found = 0
         errors: list[str] = []
-        for idx, row in enumerate(rows, start=1):
+        tasks = _run_analyze_batch([r["id"] for r in rows], cancel_ev)
+        for idx, (row, analyze) in enumerate(zip(rows, tasks), start=1):
             if cancel_ev.is_set():
                 break
             job_manager.update(
@@ -424,7 +474,7 @@ def start_analyze_pending() -> dict[str, Any]:
                 result={"phase": "analyzing", "analyzed": analyzed, "pending_analysis": total - analyzed},
             )
             try:
-                faces_found += _analyze_nas_photo(row["id"])
+                faces_found += analyze()
                 analyzed += 1
             except FaceModelUnavailable as exc:
                 errors.append(str(exc))
@@ -498,19 +548,19 @@ def reveal_photo_in_folder(photo_id: str) -> dict[str, Any]:
 
 
 @router.get("/{photo_id}/thumb")
-def get_thumb(photo_id: str) -> Response:
+def get_thumb(photo_id: str, request: Request) -> Response:
     if config_manager.settings.catalog_role == "reader":
-        media = runtime.db.fetchone("SELECT data FROM catalog_media WHERE key=?", ("thumb-" + photo_id,))
+        media = runtime.db.fetchone("SELECT data,sha256 FROM catalog_media WHERE key=?", ("thumb-" + photo_id,))
         if not media:
             raise HTTPException(404, "无缩略图")
-        return Response(media["data"], media_type="image/webp", headers={"Cache-Control": "no-cache"})
+        return media_response(request, media=media)
     row = runtime.db.fetchone("SELECT thumb_rel_path FROM visible_photos WHERE id=?", (photo_id,))
     if not row or not row.get("thumb_rel_path"):
         raise HTTPException(404, "缩略图不存在")
     path = runtime.library_dir / row["thumb_rel_path"]
     if not path.exists():
         raise HTTPException(404, "缩略图文件缺失")
-    return FileResponse(str(path), media_type="image/webp", headers={"Cache-Control": "public, max-age=3600"})
+    return media_response(request, path=path)
 
 
 @router.get("/{photo_id}/preview")
@@ -523,12 +573,11 @@ def get_preview(
     if not row:
         raise HTTPException(404, "照片不存在")
     src = resolve_source_path(row)
-    cache_key = f"{photo_id}:{'raw' if row.get('use_raw') else 'jpg'}"
-    img = preview_cache.get_or_load(cache_key, src, max_side=max_side)
-    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
-    if not ok:
-        raise HTTPException(500, "预览生成失败")
-    return Response(content=buf.tobytes(), media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+    key = f"{photo_id}:{row.get('source_signature','')}:{'raw' if row.get('use_raw') else 'jpg'}"
+    payload = preview_cache.get_or_encode_jpeg(
+        key, src, max_side=max_side, quality=88,
+        orig_w=int(row.get("width") or 0), orig_h=int(row.get("height") or 0))
+    return Response(content=payload, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @router.post("/import")
@@ -640,7 +689,8 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
         if req.run_face_scan and not cancel_ev.is_set():
             analyze_list = list(dict(pending_scan).items())
             need = len(analyze_list)
-            for idx, (pid, fname) in enumerate(analyze_list, start=1):
+            tasks = _run_analyze_batch([pid for pid, _ in analyze_list], cancel_ev)
+            for idx, ((pid, fname), analyze) in enumerate(zip(analyze_list, tasks), start=1):
                 if cancel_ev.is_set():
                     break
                 job_manager.update(
@@ -658,7 +708,7 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
                     },
                 )
                 try:
-                    _analyze_nas_photo(pid)
+                    analyze()
                     analyzed += 1
                     changed.add(pid)
                 except FaceModelUnavailable as exc:

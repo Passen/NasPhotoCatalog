@@ -190,6 +190,7 @@ def change_scope(
                             if rel and Path(rel).parent == Path("cache") / kind and ":" not in rel:
                                 discard.add(Path(rel))
                     conn.execute("DELETE FROM photos WHERE id IN (SELECT id FROM removed_ids)")
+                    conn.execute("DELETE FROM photo_visual_sigs WHERE photo_id IN (SELECT id FROM removed_ids)")
                     for (rel,) in conn.execute(
                         "SELECT thumb_rel_path FROM photos UNION ALL SELECT crop_rel_path FROM faces"
                     ):

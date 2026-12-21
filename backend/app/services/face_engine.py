@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 import threading
 import uuid
 from pathlib import Path
@@ -140,6 +141,7 @@ class FaceEngine:
 
         self._det_sess: ort.InferenceSession | None = None
         self._rec_sess: ort.InferenceSession | None = None
+        self._rec_dynamic_batch: bool = False
         self._yunet: Any = None
         self._sface: Any = None
         self._anchor_cache: dict[tuple[int, int, int], np.ndarray] = {}
@@ -153,6 +155,9 @@ class FaceEngine:
         so = ort.SessionOptions()
         so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         so.log_severity_level = 3
+        cpu_threads = max(1, (os.cpu_count() or 4) - 2)
+        so.intra_op_num_threads = cpu_threads
+        so.inter_op_num_threads = 1
         try:
             sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=preferred)
         except Exception:
@@ -173,6 +178,8 @@ class FaceEngine:
                 self._try_fallback()
                 return
             self._det_sess, self._rec_sess = det, rec
+            shape0 = rec.get_inputs()[0].shape[0] if rec.get_inputs() and rec.get_inputs()[0].shape else 1
+            self._rec_dynamic_batch = not isinstance(shape0, int) or shape0 != 1
             self.backend_name = "insightface_buffalo_l"
             self.embedding_dim = 512
             return
@@ -290,6 +297,26 @@ class FaceEngine:
         norm = float(np.linalg.norm(feat))
         return feat / max(norm, 1e-6)
 
+    def _extract_embeddings_arcface_batch(self, aligned_list: list[np.ndarray]) -> list[np.ndarray]:
+        assert self._rec_sess is not None
+        if not aligned_list:
+            return []
+        if len(aligned_list) == 1 or not self._rec_dynamic_batch:
+            return [self._extract_embedding_arcface(img) for img in aligned_list]
+        try:
+            blob = cv2.dnn.blobFromImages(
+                aligned_list, 1.0 / 127.5, (112, 112), (127.5, 127.5, 127.5), swapRB=True
+            )
+            in_name = self._rec_sess.get_inputs()[0].name
+            feats = np.asarray(self._rec_sess.run(None, {in_name: blob})[0], dtype=np.float32)
+            if feats.ndim == 2 and feats.shape[0] == len(aligned_list):
+                norms = np.maximum(np.linalg.norm(feats, axis=1, keepdims=True), 1e-6)
+                feats = feats / norms
+                return [feats[i].copy() for i in range(len(aligned_list))]
+        except Exception:
+            self._rec_dynamic_batch = False
+        return [self._extract_embedding_arcface(img) for img in aligned_list]
+
     def _detect_fallback(self, img_bgr: np.ndarray) -> list[tuple[np.ndarray, float, np.ndarray]]:
         if self._yunet is None:
             return []
@@ -334,28 +361,32 @@ class FaceEngine:
                 return []
 
             max_rel = max(min((b[2] - b[0]) / w, (b[3] - b[1]) / h) for b, _, _ in raw_dets)
-            results: list[dict[str, Any]] = []
-
+            aligned_faces: list[np.ndarray] = []
+            sharp_values: list[float] = []
             for bbox, det_score, kps5 in raw_dets:
-                x1, y1, x2, y2 = [float(v) for v in bbox]
-                bw, bh = x2 - x1, y2 - y1
-                nx, ny, nw, nh = x1 / w, y1 / h, bw / w, bh / h
-
                 m_align = _umeyama_similarity(kps5, ARCFACE_DST)
                 aligned = cv2.warpAffine(img_bgr, m_align, (112, 112), flags=cv2.INTER_LINEAR, borderValue=0)
-
                 gray_face = cv2.cvtColor(aligned[16:96, 16:96], cv2.COLOR_BGR2GRAY)
-                sharpness = float(cv2.Laplacian(gray_face, cv2.CV_64F).var())
+                sharp_values.append(float(cv2.Laplacian(gray_face, cv2.CV_64F).var()))
+                aligned_faces.append(aligned)
 
-                if self._rec_sess is not None:
-                    emb = self._extract_embedding_arcface(aligned)
-                elif self._sface is not None:
+            if self._rec_sess is not None:
+                embeddings: list[np.ndarray | None] = list(self._extract_embeddings_arcface_batch(aligned_faces))
+            elif self._sface is not None:
+                embeddings = []
+                for aligned in aligned_faces:
                     blob = cv2.dnn.blobFromImage(aligned, 1.0, (112, 112), (0, 0, 0), swapRB=True)
                     self._sface.setInput(blob)
                     feat = self._sface.forward().reshape(-1).astype(np.float32)
-                    emb = feat / max(float(np.linalg.norm(feat)), 1e-6)
-                else:
-                    emb = None
+                    embeddings.append(feat / max(float(np.linalg.norm(feat)), 1e-6))
+            else:
+                embeddings = [None] * len(aligned_faces)
+
+            results: list[dict[str, Any]] = []
+            for (bbox, det_score, kps5), sharpness, emb in zip(raw_dets, sharp_values, embeddings):
+                x1, y1, x2, y2 = [float(v) for v in bbox]
+                bw, bh = x2 - x1, y2 - y1
+                nx, ny, nw, nh = x1 / w, y1 / h, bw / w, bh / h
 
                 yaw, pitch = _estimate_pose_from_kps5(kps5)
 

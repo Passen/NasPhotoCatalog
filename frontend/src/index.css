@@ -519,3 +519,20 @@ button svg { pointer-events: none; }
   border: 2px solid currentColor; border-right-color: transparent;
   border-radius: 50%; animation: spin .8s linear infinite; margin-right: 4px;
 }
+.c-tools { display:flex; align-items:center; flex-wrap:wrap; gap:7px; margin:8px 0 14px; font-size:12px; color:#626873 }
+.c-tools button,.c-tools select,.c-tools input[type=date],.zoom-reset { padding:6px 10px; border-radius:9px; background:#f1f4f8; color:#384253; white-space:nowrap }
+.c-tools button:hover,.c-tools button[aria-pressed=true],.selection-bar button:nth-child(2) { background:#0877ec; color:white }
+.selection-bar { position:fixed; bottom:38px; left:50%; transform:translateX(-50%); z-index:16; padding:10px 14px; background:#fffffff2; box-shadow:0 5px 30px #16284324; border:1px solid #e6ebf2; border-radius:18px; max-width:95vw; width:max-content }
+.tile-check { position:absolute; left:8px; top:8px; width:22px; height:22px; border-radius:50%; border:2px solid white; background:#12233938; color:white; opacity:.22; z-index:4; line-height:16px; box-shadow:0 1px 4px #0003 }
+.photo-frame:hover .tile-check,.tile-check:focus,.tile-check[aria-checked=true] {opacity:1}
+.tile-check[aria-checked=true] {background:#0877ec}
+.nas-viewer-stage {container-type:size; overflow:hidden}
+.zoom-photo {position:relative;flex:none; touch-action:none}
+.zoom-photo img {width:100%; height:100%;display:block}
+.face-box {position:absolute;border:1px solid #ffffffbf;border-radius:8%;box-shadow:0 0 0 1px #21365c50}
+.face-box[data-active=true],.nas-face-card[data-active=true] {outline:2px solid #1682ff;background:#1788ff18}
+.zoom-reset,.nas-offline-banner {position:absolute; bottom:14px;z-index:5}
+.zoom-reset {top:14px;bottom:auto}
+.nas-face-card .c-tools,.known-grid .c-tools {margin:6px; gap:4px}
+.passer,.cluster-samples button.passer {font-size:11px;color:#1768b9;white-space:nowrap;aspect-ratio:auto;padding:3px}
+.cluster-samples button[aria-pressed=true].passer {color:#ad352e}

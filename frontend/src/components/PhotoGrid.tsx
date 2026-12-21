@@ -3,20 +3,55 @@ import { FolderOpen } from 'lucide-react'
 import type { PhotoSummary } from '../types'
 
 type GridProps = {
+  selected:Set<string>
+  pick:(i:number,range:boolean)=>void
   photos: PhotoSummary[]
   onOpen: (index: number) => void
   onReveal?: (photo: PhotoSummary) => void
 }
 
-export function PhotoGrid({ photos, onOpen, onReveal }: GridProps) {
+export function PhotoGrid({ selected,pick,photos, onOpen, onReveal }: GridProps) {
+  const grid=React.useRef<HTMLDivElement>(null)
+  const virtual=photos.length>200
+  const [windowRows,setRows]=React.useState({start:0,end:100,top:0,bottom:0})
+  React.useLayoutEffect(()=>{
+    if(!virtual) return
+    const el=grid.current!
+    const root=el.closest('.album-scroll')!
+    let frame=0
+    const update=()=>{
+      frame=0
+      const style=getComputedStyle(el)
+      const widths=style.gridTemplateColumns.split(' ')
+      const cols=widths.length
+      // Each tile has a 3:2 frame and a 30px caption with 2px margin.
+      const pitch=parseFloat(widths[0])*2/3+32+parseFloat(style.rowGap)
+      if(!pitch) return
+      const y=root.getBoundingClientRect().top-el.getBoundingClientRect().top
+      const rows=Math.ceil(photos.length/cols)
+      const first=Math.min(rows-1,Math.max(0,Math.floor(y/pitch)-4))
+      const last=Math.min(rows,first+Math.floor(149/cols),Math.max(first+1,Math.ceil((y+root.clientHeight)/pitch)+4))
+      const next={start:first*cols,end:last*cols,top:first*pitch,bottom:(rows-last)*pitch}
+      setRows(prev=>prev.start===next.start && prev.end===next.end && prev.top===next.top && prev.bottom===next.bottom ? prev : next)
+    }
+    const schedule=()=>{if(!frame) frame=requestAnimationFrame(update)}
+    const observer=new ResizeObserver(schedule)
+    observer.observe(el)
+    observer.observe(root)
+    root.addEventListener('scroll',schedule)
+    update()
+    return ()=>{observer.disconnect();root.removeEventListener('scroll',schedule);cancelAnimationFrame(frame)}
+  },[virtual,photos.length])
+  const {start,end,top,bottom}=windowRows
   return (
-    <div className="photo-grid">
-      {photos.map((photo, index) => {
+    <div ref={grid} className="photo-grid" style={virtual?{paddingTop:top,paddingBottom:bottom,overflowAnchor:'none'}:undefined}>
+      {(virtual?photos.slice(start,end):photos).map((photo, i) => {
+        const index=virtual?start+i:i
         const people = photo.person_names.join('、')
         const status = !photo.scanned ? '待后台识别人脸' : ''
         const detail = [photo.batch_name, photo.file_name, people, status].filter(Boolean).join('\n')
         return (
-          <article key={photo.id} className="photo-tile">
+          <article data-pick={selected.has(photo.id)?'P':undefined} key={photo.id} className="photo-tile">
             <div className="photo-frame">
               <button className="photo-open" type="button" onClick={() => onOpen(index)} title={detail}>
                 <img
@@ -27,6 +62,8 @@ export function PhotoGrid({ photos, onOpen, onReveal }: GridProps) {
                   className={photo.height > 0 && Math.abs(photo.width / photo.height - 1.5) > 0.08 ? 'uncropped' : ''}
                 />
               </button>
+              <button className="tile-check" role="checkbox" aria-checked={selected.has(photo.id)} aria-label={'选择 '+photo.file_name}
+                onClick={e=>{e.stopPropagation();pick(index,e.shiftKey)}}>{selected.has(photo.id)?'✓':''}</button>
               {onReveal && (
                 <div className="tile-actions nas-actions">
                   <button

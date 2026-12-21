@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import sqlite3
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import FileResponse, Response
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import Response
+from .media import media_response
 from pydantic import BaseModel, Field
 
 from ..config import config_manager
@@ -21,6 +22,7 @@ def _build_person_out(row: dict[str, Any]) -> PersonOut:
         name=row["name"],
         role_tag=row.get("role_tag", ""),
         cover_face_id=row.get("cover_face_id"),
+        cover_locked=bool(row.get("manual_cover_face_id")),
         cover_url=f"/api/people/faces/{row['cover_face_id']}/crop" if row.get("cover_face_id") else "",
         face_count=int(row.get("face_count", 0)),
         confirmed_count=int(row.get("confirmed_count", 0)),
@@ -341,19 +343,19 @@ def list_clusters(
 
 
 @router.get("/faces/{face_id}/crop")
-def get_face_crop(face_id: str) -> Response:
+def get_face_crop(face_id: str, request: Request) -> Response:
     if config_manager.settings.catalog_role == "reader":
-        media = runtime.db.fetchone("SELECT data FROM catalog_media WHERE key=?", ("face-" + face_id,))
+        media = runtime.db.fetchone("SELECT data,sha256 FROM catalog_media WHERE key=?", ("face-" + face_id,))
         if not media:
             raise HTTPException(404, "无人物封面")
-        return Response(media["data"], media_type="image/webp", headers={"Cache-Control": "no-cache"})
+        return media_response(request, media=media)
     row = runtime.db.fetchone("SELECT crop_rel_path FROM visible_faces WHERE id=?", (face_id,))
     if not row or not row.get("crop_rel_path"):
         raise HTTPException(404, "人脸缩略图不存在")
     path = runtime.library_dir / row["crop_rel_path"]
     if not path.exists():
         raise HTTPException(404, "人脸缩略图文件缺失")
-    return FileResponse(str(path), media_type="image/webp", headers={"Cache-Control": "public, max-age=86400"})
+    return media_response(request, path=path)
 
 
 class AssignFaceRequest(BaseModel):
@@ -524,6 +526,119 @@ def name_cluster(cluster_id: int, req: NameClusterRequest) -> dict[str, Any]:
         "excluded_as_hard_negatives": excluded_count,
         "learning": learning,
     }
+
+
+class PinCoverRequest(BaseModel):
+    face_id: str | None = None
+
+
+@router.post("/{person_id}/cover")
+def set_person_cover(person_id: str, req: PinCoverRequest) -> dict[str, Any]:
+    db = runtime.db
+    with db.transaction() as conn:
+        person = db.fetchone("SELECT * FROM persons WHERE id=?", (person_id,))
+        if not person:
+            raise HTTPException(404, "人物不存在")
+        if req.face_id:
+            face = conn.execute(
+                """SELECT f.id FROM faces f JOIN photos p ON p.id=f.photo_id AND p.archived=0
+                   WHERE f.id=? AND f.person_id=? AND f.is_background=0 AND f.crop_rel_path!='' LIMIT 1""",
+                (req.face_id, person_id),
+            ).fetchone()
+            if not face:
+                raise HTTPException(400, "该人脸不属于当前人物或缺少头像")
+            conn.execute(
+                "UPDATE persons SET manual_cover_face_id=?, cover_face_id=? WHERE id=?",
+                (req.face_id, req.face_id, person_id),
+            )
+        else:
+            conn.execute("UPDATE persons SET manual_cover_face_id=NULL WHERE id=?", (person_id,))
+            db.refresh_person_cover_in(conn, person_id)
+        updated = dict(conn.execute("SELECT * FROM persons WHERE id=?", (person_id,)).fetchone())
+    return _build_person_out(updated).model_dump()
+
+
+class BatchFaceItem(BaseModel):
+    face_id: str
+    person_id: str | None = None
+
+
+class BatchFaceActionRequest(BaseModel):
+    action: Literal["confirm", "reject", "background"]
+    items: list[BatchFaceItem] = Field(default_factory=list, max_length=200)
+    retrain: bool = True
+    async_retrain: bool = True
+
+
+@router.post("/faces/batch-action")
+def batch_face_action(req: BatchFaceActionRequest) -> dict[str, Any]:
+    if not req.items:
+        return {"processed": 0, "learning": {}}
+    db = runtime.db
+    affected_persons: set[str] = set()
+    processed = 0
+    with db.transaction() as conn:
+        for item in req.items:
+            row = conn.execute(
+                "SELECT id, person_id, suggested_person_id, is_background, assignment_source FROM faces WHERE id=?",
+                (item.face_id,),
+            ).fetchone()
+            if not row:
+                raise HTTPException(404, "人脸不存在")
+            old_pid = row["person_id"]
+            sug_pid = row["suggested_person_id"]
+            if req.action == "confirm":
+                target_pid = item.person_id or sug_pid or old_pid
+                if not target_pid:
+                    raise HTTPException(400, "缺少确认人物")
+                if not conn.execute("SELECT 1 FROM persons WHERE id=?", (target_pid,)).fetchone():
+                    raise HTTPException(404, "人物不存在")
+                prev = old_pid or sug_pid
+                if prev and prev != target_pid:
+                    db.add_feedback_in(conn, item.face_id, prev, "rejected")
+                conn.execute(
+                    """UPDATE faces SET person_id=?, suggested_person_id=NULL, cluster_id=NULL,
+                       assignment_source='manual', confidence=1.0, is_background=0 WHERE id=?""",
+                    (target_pid, item.face_id),
+                )
+                db.add_feedback_in(conn, item.face_id, target_pid, "confirmed")
+                affected_persons.add(target_pid)
+                if old_pid and old_pid != target_pid:
+                    affected_persons.add(old_pid)
+                processed += 1
+            elif req.action == "reject":
+                if item.person_id and old_pid and old_pid != item.person_id and row["assignment_source"] == "manual":
+                    # Face was manually reassigned to a different person after this stale batch was queued.
+                    continue
+                rej_pid = item.person_id or old_pid or sug_pid
+                if rej_pid:
+                    db.add_feedback_in(conn, item.face_id, rej_pid, "rejected")
+                if not item.person_id or old_pid == item.person_id or sug_pid == item.person_id:
+                    conn.execute(
+                        """UPDATE faces SET person_id=NULL, suggested_person_id=NULL,
+                           assignment_source='unassigned', confidence=0.0 WHERE id=?""",
+                        (item.face_id,),
+                    )
+                    if old_pid:
+                        affected_persons.add(old_pid)
+                processed += 1
+            elif req.action == "background":
+                conn.execute(
+                    """UPDATE faces SET is_background=1, person_id=NULL, suggested_person_id=NULL,
+                       cluster_id=NULL, assignment_source='unassigned', confidence=0.0 WHERE id=?""",
+                    (item.face_id,),
+                )
+                if old_pid:
+                    affected_persons.add(old_pid)
+                processed += 1
+        for pid in affected_persons:
+            db.refresh_person_cover_in(conn, pid)
+    learning = (
+        trigger_learning(db, config_manager.settings, retrain=req.retrain, async_retrain=req.async_retrain)
+        if processed > 0
+        else {}
+    )
+    return {"processed": processed, "learning": learning}
 
 
 @router.post("/retrain")

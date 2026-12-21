@@ -1,3 +1,4 @@
+import { Sheet } from './Modals'
 import React, { useEffect, useState } from 'react'
 import {
   Check,
@@ -8,7 +9,6 @@ import {
   SlidersHorizontal,
   Trash2,
   UserX,
-  X,
 } from 'lucide-react'
 import { api } from '../api'
 import type { ClusterOut, FaceBox, LearningStatus, PendingItem, PeopleStats, PersonOut } from '../types'
@@ -20,6 +20,7 @@ interface PeopleStudioProps {
   learningStatus?: LearningStatus
   onPeopleUpdated: () => Promise<void>
   onRefresh: () => void
+  onPreviewPhotoId:(photoId:string)=>void
   onViewPersonPhotos: (personId: string) => void
   onRevealPhoto?: (photoId: string, fileName?: string) => void
   onToast: (msg: string) => void
@@ -32,7 +33,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
   learningStatus,
   onPeopleUpdated,
   onRefresh,
-  onViewPersonPhotos,
+  onPreviewPhotoId,onViewPersonPhotos,
   onRevealPhoto,
   onToast,
 }) => {
@@ -201,6 +202,18 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     )
   }
 
+  const [deleting,setDeleting]=useState(false)
+  const [checked,setChecked]=useState<string[]>([])
+  useEffect(()=>setChecked([]),[pending,viewKey])
+  const batch=(action:'confirm'|'reject')=>run('batch',async()=>{
+    const items=pending.filter(i=>checked.includes(i.face.id)).map(i=>({face_id:i.face.id,person_id:i.suggested_person.id}))
+    await api.batchFaceAction(action,items)
+    setChecked([])
+    reload()
+    await onPeopleUpdated()
+  })
+  const passer=(id:string)=><button type="button" className="passer" disabled={busyFaceIds.has(id)||busyFaceIds.has('batch')}
+    onClick={()=>run(id,async()=>{await api.toggleFaceBackground(id,true);reload();await onPeopleUpdated()})}>标为路人</button>
   const confirmPending = async (item: PendingItem) => {
     await api.assignFace(item.face.id, { person_id: item.suggested_person.id, async_retrain: true })
     setPending(rows => rows.filter(r => r.face.id !== item.face.id))
@@ -382,13 +395,17 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                       {cl.sample_faces.map((f) => {
                         const excluded = exSet.has(f.id)
                         return (
-                          <button
-                            key={f.id}
+                          <div key={f.id}>
+                            <button type="button" onClick={()=>onPreviewPhotoId(f.photo_id)} aria-label="预览原片">
+                              <img src={f.crop_url} alt="" loading="lazy" />
+                            </button>
+                            {passer(f.id)}
+                            <button type="button" className="passer"
                             onClick={() => toggleExcludeInCluster(cl.cluster_id, f.id)}
                             title={excluded ? '恢复这张人脸' : '排除这张人脸'} aria-pressed={excluded}>
-                            <img src={f.crop_url} alt="" loading="lazy" />
-                            {excluded && <X size={18} />}
-                          </button>
+                            {excluded ? '恢复':'排除'}
+                            </button>
+                          </div>
                         )
                       })}
                     </div>
@@ -414,9 +431,17 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
             </div>
           ) : (
             <div className="pending-grid">
+              <div className="c-tools col-span-full">
+                <button onClick={()=>setChecked(checked.length===pending.length?[]:pending.map(i=>i.face.id))}>全选本页</button>
+                <button disabled={!checked.length||!!busyFaceIds.size} onClick={()=>batch('confirm')}>批量确认 ({checked.length})</button>
+                <button disabled={!checked.length||!!busyFaceIds.size} onClick={()=>batch('reject')}>批量剔除 ({checked.length})</button>
+              </div>
               {pending.map((item) => (
                 <div key={item.face.id} className="bg-white border border-gray-200 rounded-xl p-4 space-y-3">
                   <div className="flex items-center justify-between gap-2 text-xs">
+                    <input aria-label={'选择 '+item.photo_file_name} type="checkbox" checked={checked.includes(item.face.id)}
+                      onChange={e=>setChecked(e.target.checked?[...checked,item.face.id]:checked.filter(id=>id!==item.face.id))}/>
+                    {passer(item.face.id)}
                     <span className="text-gray-500 truncate">{item.photo_batch} · {item.photo_file_name}</span>
                     <div className="flex items-center gap-1.5 shrink-0">
                       {onRevealPhoto && (
@@ -437,7 +462,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
 
                   <div className="flex items-center justify-center gap-4 py-1">
                     <div className="text-center">
-                      <img src={item.face.crop_url} alt="" className="w-20 h-20 rounded-xl object-cover border-2 border-amber-200" />
+                      <button aria-label="预览原片" onClick={()=>onPreviewPhotoId(item.face.photo_id)}><img src={item.face.crop_url} alt="" className="w-20 h-20 rounded-xl object-cover border-2 border-amber-200" /></button>
                       <div className="text-xs text-gray-500 mt-1">待确认</div>
                     </div>
                     <div className="text-gray-500 text-lg">≈</div>
@@ -453,13 +478,13 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
 
                   <div className="grid grid-cols-2 gap-2 pt-1">
                     <button
-                      disabled={busyFaceIds.has(item.face.id)} aria-busy={busyFaceIds.has(item.face.id)} onClick={() => run(item.face.id, () => confirmPending(item))}
+                      disabled={busyFaceIds.has(item.face.id)||busyFaceIds.has('batch')} aria-busy={busyFaceIds.has(item.face.id)} onClick={() => run(item.face.id, () => confirmPending(item))}
                       className="py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center justify-center gap-1"
                     >
                       <Check size={14} /> 是此人
                     </button>
                     <button
-                      disabled={busyFaceIds.has(item.face.id)} aria-busy={busyFaceIds.has(item.face.id)} onClick={() => run(item.face.id, () => rejectPending(item))}
+                      disabled={busyFaceIds.has(item.face.id)||busyFaceIds.has('batch')} aria-busy={busyFaceIds.has(item.face.id)} onClick={() => run(item.face.id, () => rejectPending(item))}
                       className="py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 font-medium text-xs flex items-center justify-center gap-1"
                     >
                       <UserX size={14} /> 不是此人
@@ -573,12 +598,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                     )}
                     <button
                       disabled={busyPerson} aria-busy={busyPerson}
-                      onClick={() => run('person', async () => {
-                        if (!confirm(`确定删除人物「${selectedPerson.name}」？其名下人脸将回到未分类聚类池。`)) return
-                        await api.deletePerson(selectedPerson.id, true)
-                        setPersonId('')
-                        await onRefresh()
-                      })}
+                      onClick={()=>setDeleting(true)}
                       className="p-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700"
                       title="删除此人物"
                     >
@@ -604,11 +624,34 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                   <input name="role" aria-label="角色" placeholder="角色" defaultValue={selectedPerson.role_tag} />
                   <button className="control" disabled={busyPerson} aria-busy={busyPerson}>保存修改</button>
                 </form>
+                {deleting && <Sheet onClose={()=>setDeleting(false)}>
+                  <div className="bg-white rounded-xl p-6">
+                    <h3 id="sheet-title">删除人物「{selectedPerson.name}」？</h3>
+                    <p className="text-sm my-3">其名下人脸将回到未分类聚类池。</p>
+                    <button className="control" onClick={()=>setDeleting(false)}>取消</button>
+                    <button className="control text-red-600" disabled={busyPerson} onClick={()=>run('person',async()=>{
+                      await api.deletePerson(selectedPerson.id,true)
+                      setDeleting(false)
+                      setPersonId('')
+                      await onRefresh()
+                    })}>确认删除</button>
+                  </div>
+                </Sheet>}
+                {selectedPerson.cover_locked && <small className="text-blue-600">已固定封面</small>}
                 {notice || <div className="known-grid">
                   {personFaces.map((f) => (
                     <div key={f.id} className="group bg-white border border-gray-200 rounded-xl overflow-hidden">
+                      <div className="c-tools">
+                        {passer(f.id)}
+                        <button disabled={busyPerson} onClick={()=>run('person',async()=>{
+                          await api.setPersonCover(selectedPerson.id,selectedPerson.cover_locked && selectedPerson.cover_face_id===f.id?null:f.id)
+                          await onPeopleUpdated()
+                        })}>{selectedPerson.cover_locked && selectedPerson.cover_face_id===f.id?'取消固定封面':'设为封面'}</button>
+                      </div>
                       <div className="relative aspect-square bg-gray-100">
-                        <img src={f.crop_url} loading="lazy" alt="" className="w-full h-full object-cover" />
+                        <button aria-label="预览原片" className="w-full h-full" onClick={()=>onPreviewPhotoId(f.photo_id)}>
+                          <img src={f.crop_url} loading="lazy" alt="" className="w-full h-full object-cover" />
+                        </button>
                         <span
                           className={`absolute top-1 left-1 px-1.5 py-0.5 rounded text-xs font-medium ${
                             f.assignment_source === 'manual'

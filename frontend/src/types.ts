@@ -25,6 +25,7 @@ export interface FaceBox {
 }
 
 export interface PhotoSummary {
+  rel_path?: string
   similarity?: number
   match_label?: string
   id: string
@@ -45,6 +46,7 @@ export interface PhotoSummary {
 }
 
 export interface PersonOut {
+  cover_locked?: boolean
   id: string
   name: string
   role_tag: string

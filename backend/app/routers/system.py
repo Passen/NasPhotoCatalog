@@ -216,6 +216,15 @@ def preview_catalog() -> dict[str, Any]:
         raise HTTPException(409, f"无法估算索引大小，请检查共享目录。{exc}") from exc
 
 
+@router.get("/catalog/progress")
+def catalog_progress():
+    return catalog.get_transfer_progress()
+
+
+@router.post("/catalog/cancel")
+def cancel_catalog():
+    return {"cancelled": catalog.cancel_transfer()}
+
 @router.post("/catalog/{action}")
 def transfer_catalog(action: str) -> dict[str, Any]:
     settings = config_manager.settings
@@ -225,7 +234,8 @@ def transfer_catalog(action: str) -> dict[str, Any]:
         if action == "publish":
             return catalog.publish(runtime.db, settings)
         info = catalog.sync(runtime.db, settings)
-        preview_cache.clear()
+        if not info.get("unchanged"):
+            preview_cache.clear()
         return info
     except Exception as exc:
         hint = (

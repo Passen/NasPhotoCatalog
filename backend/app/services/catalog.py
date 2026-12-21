@@ -1,5 +1,10 @@
 """Single-writer NAS catalog. Live SQLite and its WAL always stay on the workstation."""
 from __future__ import annotations
+import threading
+import time
+from functools import wraps
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 
 import gzip
 import hashlib
@@ -273,6 +278,7 @@ def _prepare(db: Database, settings: AppSettings, stage):
     previous = db.media_hashes
     verified: dict[Path, tuple[tuple[int, ...], list]] = {}
     existing = _inventory(folder)
+    stage.snapshot = (local, _remote_stamps(existing))
     known = _previous_hashes(folder, old)
     legacy = folder / ARCHIVE
     previous_bytes = sum(s.st_size for s in existing.values())
@@ -297,7 +303,12 @@ def _prepare(db: Database, settings: AppSettings, stage):
             )
             count = 0
             for values in conn.execute(f"SELECT {','.join(columns)} FROM {view} ORDER BY id"):
+                _check_cancel()
                 row = {**dict(zip(columns, values)), **_WIRE_DEFAULTS[table]}
+                if table == "faces" and row.get("is_background"):
+                    # Reader never displays passerby crops; omitting them cuts NAS/Reader media volume ~50%
+                    # while keeping Publisher local crops intact and 100% reversible.
+                    row["crop_rel_path"] = ""
                 _validate(table, row)
                 record: dict[str, Any] = {"t": table, "d": row}
                 key = _media_key(table, row)
@@ -349,10 +360,147 @@ def _prepare(db: Database, settings: AppSettings, stage):
     return info, estimate, changed, orphaned
 
 
+
+_state_lock = threading.Lock()
+_cancel = threading.Event()
+transfer_progress = dict(active=False, action="", phase="", current=0, total=0,
+                         bytes_done=0, bytes_total=0, message="", cancelled=False)
+
+
+def get_transfer_progress():
+    with _state_lock:
+        return transfer_progress.copy()
+
+
+def cancel_transfer():
+    with _state_lock:
+        if not transfer_progress["active"] or transfer_progress["phase"] == "commit":
+            return False
+        _cancel.set()
+        transfer_progress.update(cancelled=True, message="正在取消…")
+        return True
+
+
+def _check_cancel():
+    if _cancel.is_set():
+        raise ValueError("传输已取消")
+
+
+def _transfer(action):
+    def decorate(fn):
+        @wraps(fn)
+        def run(*args, **kwargs):
+            with _state_lock:
+                if transfer_progress["active"]:
+                    raise ValueError("正在传输索引")
+                _cancel.clear()
+                transfer_progress.update(active=True, action=action, phase="prepare", current=0,
+                                         total=0, bytes_done=0, bytes_total=0, cancelled=False,
+                                         message="正在校验索引")
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                with _state_lock:
+                    transfer_progress.update(active=False)
+                    _cancel.clear()
+        return run
+    return decorate
+
+
+def _commit_phase():
+    with _state_lock:
+        _check_cancel()
+        transfer_progress.update(phase="commit", message="正在保存索引")
+
+
+def _media_io(items, worker):
+    with _state_lock:
+        transfer_progress.update(phase="media", total=len(items), bytes_total=sum(items.values()),
+                                 message="正在传输缩略图")
+
+    def process(key):
+        _check_cancel()
+        result = worker(key)
+        with _state_lock:
+            transfer_progress["current"] += 1
+            transfer_progress["bytes_done"] += items[key]
+        return result
+
+    if len(items) <= 4:
+        yield from map(process, items)
+    else:
+        keys = list(items)
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for i in range(0, len(keys), 32):
+                yield from pool.map(process, keys[i:i + 32])
+    _check_cancel()
+
+
+_plan_lock = threading.Lock()
+_PREPARED_PLAN = None
+
+
+def _remote_stamps(existing):
+    return {key: (st.st_size, st.st_mtime_ns, st.st_ctime_ns) for key, st in existing.items()}
+
+
+def _plan_key(db, folder):
+    def stamp(path):
+        try:
+            st = path.stat()
+            return st.st_size, st.st_mtime_ns
+        except FileNotFoundError:
+            return None
+
+    return (db.library_dir.resolve(), db.data_token(), str(folder.resolve()),
+            stamp(folder / MANIFEST), stamp(folder / CATALOG),
+            *(stamp(db.library_dir / "cache" / name) for name in ("thumbs", "faces")))
+
+
+def _discard(stage=None):
+    global _PREPARED_PLAN
+    with _plan_lock:
+        if _PREPARED_PLAN and (stage is None or stage is _PREPARED_PLAN[2]):
+            _PREPARED_PLAN[2].close()
+            _PREPARED_PLAN = None
+
+
 def preview(db: Database, settings: AppSettings) -> dict[str, Any]:
+    global _PREPARED_PLAN
+    _discard()
+    key = _plan_key(db, Path(settings.index_share))
+    stage = tempfile.TemporaryFile(dir=db.library_dir)
+    try:
+        plan = _prepare(db, settings, stage)
+        timer = threading.Timer(120, _discard, (stage,))
+        timer.daemon = True
+        with _plan_lock:
+            if _PREPARED_PLAN:
+                _PREPARED_PLAN[2].close()
+            _PREPARED_PLAN = (key, time.monotonic() + 120, stage, plan)
+        timer.start()
+        return {**plan[0], **plan[1]}
+    except Exception:
+        _discard(stage)
+        stage.close()
+        raise
+
+
+@contextmanager
+def _prepared(db, settings, folder):
+    global _PREPARED_PLAN
+    with _plan_lock:
+        cached, _PREPARED_PLAN = _PREPARED_PLAN, None
+    if cached:
+        key, expiry, stage, plan = cached
+        with stage:
+            _require_catalog(db, settings, "publisher")
+            if (time.monotonic() < expiry and key == _plan_key(db, folder)
+                    and stage.snapshot == (_cache_stamps(db.library_dir), _remote_stamps(_inventory(folder)))):
+                yield stage, plan
+                return
     with tempfile.TemporaryFile(dir=db.library_dir) as stage:
-        info, estimate, _, _ = _prepare(db, settings, stage)
-        return {**info, **estimate}
+        yield stage, _prepare(db, settings, stage)
 
 
 def _replace(path: Path, source) -> None:
@@ -371,10 +519,11 @@ def _replace(path: Path, source) -> None:
             pending.unlink(missing_ok=True)
 
 
+@_transfer("publish")
 def publish(db: Database, settings: AppSettings) -> dict[str, Any]:
     folder = Path(settings.index_share)
-    with tempfile.TemporaryFile(dir=db.library_dir) as stage:
-        info, estimate, changed, orphaned = _prepare(db, settings, stage)
+    with _prepared(db, settings, folder) as (stage, plan):
+        info, estimate, changed, orphaned = plan
         if not info["photos"] and not (
             estimate["has_existing_index"]
             and db.fetchone("SELECT 1 FROM nas_state WHERE key='empty_removal' AND value=?", (settings.index_share,))
@@ -384,6 +533,7 @@ def publish(db: Database, settings: AppSettings) -> dict[str, Any]:
         media.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=db.library_dir) as scratch:
             replaced: list[tuple[Path, Path | None]] = []
+            replaced_lock = threading.Lock()
 
             def write(target: Path, payload) -> None:
                 if target.is_symlink():
@@ -393,11 +543,13 @@ def publish(db: Database, settings: AppSettings) -> dict[str, Any]:
                     backup = Path(scratch) / target.name
                     shutil.copyfile(target, backup)
                 _replace(target, payload)
-                replaced.append((target, backup))
+                with replaced_lock:
+                    replaced.append((target, backup))
 
             try:
                 local_root = db.library_dir.resolve()
-                for key, (path, fp) in changed.items():
+                def upload(key):
+                    path, fp = changed[key]
                     if path.resolve() != local_root / path.relative_to(db.library_dir):
                         raise ValueError("本机缓存路径无效")
                     data = _webp(path)
@@ -405,6 +557,10 @@ def publish(db: Database, settings: AppSettings) -> dict[str, Any]:
                         db.media_hashes = {}
                         raise ValueError("缓存已变化，请重新保存")
                     write(media / (key + ".webp"), data)
+
+                for _ in _media_io({k: fp[0] for k, (_, fp) in changed.items()}, upload):
+                    pass
+                _commit_phase()
                 write(folder / CATALOG, stage)
                 _replace(folder / MANIFEST, _json(info))
             except Exception:
@@ -431,23 +587,63 @@ def publish(db: Database, settings: AppSettings) -> dict[str, Any]:
         return {**info, **estimate, "cleanup_pending": leftovers}
 
 
+@_transfer("sync")
 def _sync_v2(db: Database, folder: Path) -> dict[str, Any]:
     info = _read_manifest(folder)
+    cat_st = (folder / CATALOG).stat()
+    counts = {t: info[t] for t in TABLES}
+    meta = dict(sha=info["catalog_sha256"], bytes=info["catalog_bytes"],
+                mtime_ns=cat_st.st_mtime_ns, media_count=info["media_count"], counts=counts)
+    saved = db.fetchone("SELECT value FROM nas_state WHERE key='synced_meta'")
+    try:
+        previous_meta = json.loads(saved["value"]) if saved else None
+    except (ValueError, TypeError):
+        previous_meta = None
+    if (previous_meta == meta and cat_st.st_size == meta["bytes"]
+            and not db.fetchone("SELECT 1 FROM catalog_pending LIMIT 1")
+            and all(db.fetchone(f"SELECT COUNT(*) AS n FROM {t}")["n"] == n
+                    for t, n in {**counts, "catalog_media": info["media_count"]}.items())):
+        return dict(info, downloaded_media_count=0, resumed_media_count=0,
+                    reused_media_count=info["media_count"], unchanged=True)
     media_dir = _media_dir(folder)
     with tempfile.TemporaryFile(dir=db.library_dir) as stage:
         with (folder / CATALOG).open("rb") as src:
-            shutil.copyfileobj(src, stage, length=1024 * 1024)
+            while chunk := src.read(1024 * 1024):
+                _check_cancel()
+                stage.write(chunk)
         if stage.tell() != info["catalog_bytes"] or _sha(stage) != info["catalog_sha256"]:
             raise ValueError("共享索引内容变化或校验失败，请稍后重试")
 
-        with closing(sqlite3.connect(db.db_path)) as conn:
-            local = {key: _fingerprint(data) for key, data in conn.execute("SELECT key,data FROM catalog_media")}
-            pending = {key: _fingerprint(data) for key, data in conn.execute("SELECT key,data FROM catalog_pending")}
+        local = {r["key"]: [r["byte_size"], r["sha256"]] for r in db.fetchall("SELECT key,byte_size,sha256 FROM catalog_media")}
+        backfill: list[tuple[int, str, str]] = []
+        for key, fp in local.items():
+            if None in fp:
+                _check_cancel()
+                row = db.fetchone("SELECT data FROM catalog_media WHERE key=?", (key,))
+                if row:
+                    local[key] = _fingerprint(row["data"])
+                    backfill.append((local[key][0], local[key][1], key))
+        if backfill:
+            with db.transaction() as conn:
+                conn.executemany("UPDATE catalog_media SET byte_size=?,sha256=? WHERE key=?", backfill)
+        pending = {r["key"]: [r["byte_size"], r["sha256"]] for r in db.fetchall("SELECT key,byte_size,sha256 FROM catalog_pending")}
+        pending_backfill: list[tuple[int, str, str]] = []
+        for key, fp in pending.items():
+            if None in fp:
+                _check_cancel()
+                row = db.fetchone("SELECT data FROM catalog_pending WHERE key=?", (key,))
+                if row:
+                    pending[key] = _fingerprint(row["data"])
+                    pending_backfill.append((pending[key][0], pending[key][1], key))
+        if pending_backfill:
+            with db.transaction() as conn:
+                conn.executemany("UPDATE catalog_pending SET byte_size=?,sha256=? WHERE key=?", pending_backfill)
         wanted: set[str] = set()
         missing: dict[str, list[Any]] = {}
         counts = dict.fromkeys(TABLES, 0)
         size = 0
         for table, row, fp in _entries(stage):
+            _check_cancel()
             counts[table] += 1
             key = _media_key(table, row)
             if key:
@@ -470,23 +666,26 @@ def _sync_v2(db: Database, folder: Path) -> dict[str, Any]:
         resumed = {k for k, fp in missing.items() if pending.get(k) == fp}
         with db.transaction() as conn:
             conn.executemany("DELETE FROM catalog_pending WHERE key=?", ((k,) for k in pending.keys() - resumed))
-        batch: list[tuple[str, bytes]] = []
+        batch: list[tuple[str, bytes, int, str]] = []
 
         def checkpoint() -> None:
             if batch:
                 with db.transaction() as conn:
-                    conn.executemany("INSERT OR REPLACE INTO catalog_pending VALUES (?,?)", batch)
+                    conn.executemany("INSERT OR REPLACE INTO catalog_pending(key,data,byte_size,sha256) VALUES (?,?,?,?)", batch)
                 batch.clear()
 
         buffered = 0
+        def download(key):
+            data = _webp(media_dir / (key + ".webp"))
+            fp = _fingerprint(data)
+            if fp != missing[key]:
+                raise ValueError("共享缩略图不完整，请重新同步")
+            return key, data, fp[0], fp[1]
+
         try:
-            for key, fp in missing.items():
-                if key in resumed:
-                    continue
-                data = _webp(media_dir / (key + ".webp"))
-                if _fingerprint(data) != fp:
-                    raise ValueError("共享缩略图不完整，请重新同步")
-                batch.append((key, data))
+            sizes = {k: fp[0] for k, fp in missing.items() if k not in resumed}
+            for key, data, byte_size, sha in _media_io(sizes, download):
+                batch.append((key, data, byte_size, sha))
                 buffered += len(data)
                 if len(batch) >= 32 or buffered >= 4 * 1024 * 1024:
                     checkpoint()
@@ -502,7 +701,9 @@ def _sync_v2(db: Database, folder: Path) -> dict[str, Any]:
             "resumed_media_count": len(resumed),
             "reused_media_count": len(wanted) - len(missing),
         }
+        _commit_phase()
         with db.transaction() as conn:
+            conn.execute("INSERT OR REPLACE INTO nas_state VALUES ('synced_meta',?)", (json.dumps(meta),))
             if (
                 not missing
                 and len(local) == len(wanted)
@@ -520,7 +721,14 @@ def _sync_v2(db: Database, folder: Path) -> dict[str, Any]:
             for table, row, _ in _entries(stage):
                 conn.execute(sql[table], [row[k] for k in columns[table]])
             conn.executemany("DELETE FROM catalog_media WHERE key=?", [(k,) for k in local.keys() - wanted])
-            conn.execute("INSERT OR REPLACE INTO catalog_media(key,data) SELECT key,data FROM catalog_pending")
+            conn.executemany(
+                "INSERT OR REPLACE INTO catalog_media(key,data,byte_size,sha256) "
+                "SELECT key,data,?,? FROM catalog_pending WHERE key=?",
+                ((*fp, key) for key, fp in missing.items()),
+            )
+            conn.execute("DELETE FROM photo_visual_sigs WHERE photo_id NOT IN (SELECT id FROM photos)")
+            conn.execute("DELETE FROM photo_visual_sigs WHERE photo_id IN "
+                         "(SELECT substr(key,7) FROM catalog_pending WHERE key LIKE 'thumb-%')")
             conn.execute("DELETE FROM catalog_pending")
             conn.execute("INSERT OR REPLACE INTO nas_state VALUES ('synced_sha',?)", (info["catalog_sha256"],))
         return result
@@ -548,7 +756,8 @@ def _restore(db: Database, z: zipfile.ZipFile) -> dict[str, Any]:
         conn.execute("DELETE FROM persons")
         conn.execute("DELETE FROM catalog_media")
         conn.execute("DELETE FROM catalog_pending")
-        conn.execute("DELETE FROM nas_state WHERE key='synced_sha'")
+        conn.execute("DELETE FROM photo_visual_sigs")
+        conn.execute("DELETE FROM nas_state WHERE key IN ('synced_sha','synced_meta')")
         for table in TABLES:
             columns = _STORED[table]
             sql = f"INSERT INTO {table} ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})"
@@ -565,7 +774,8 @@ def _restore(db: Database, z: zipfile.ZipFile) -> dict[str, Any]:
             if item.filename.startswith("media/") and item.filename.endswith(".webp"):
                 if not _KEY.fullmatch(item.filename[6:-5]) or item.file_size > _MAX_WEBP:
                     raise ValueError("缩略图过大")
-                conn.execute("INSERT INTO catalog_media VALUES (?,?)", (item.filename[6:-5], z.read(item)))
+                data = z.read(item)
+                conn.execute("INSERT INTO catalog_media VALUES (?,?,?,?)", (item.filename[6:-5], data, *_fingerprint(data)))
         missing = conn.execute(
             """SELECT 1 FROM photos p LEFT JOIN catalog_media m
                ON m.key='thumb-'||p.id WHERE m.key IS NULL LIMIT 1"""

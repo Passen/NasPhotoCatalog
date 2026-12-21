@@ -62,6 +62,12 @@ export default function App() {
   const [searchInput, setSearchInput] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
 
+  const [sortOrder,setSortOrder] = useState<'desc'|'asc'>('desc')
+  const [dateFrom,setDateFrom] = useState('')
+  const [dateTo,setDateTo] = useState('')
+  const [onlyRaw,setOnlyRaw] = useState(false)
+  const [personMode,setPersonMode] = useState<'all'|'any'>('all')
+  const [photoIds,setPhotoIds] = useState<string[]>()
   const [showExport, setShowExport] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
   const [activeJob, setActiveJob] = useState<JobState | null>(null)
@@ -93,11 +99,16 @@ export default function App() {
   }, [])
   const visual = useVisualSearch(allowPaste, showResults)
   const shown = visual.result?.items ?? photos
-  const viewerIndex = viewerId ? shown.findIndex((p) => p.id === viewerId) : -1
-  const changeViewer = (i: number) => setViewerId(shown[i]?.id ?? '')
-  useEffect(() => {
-    if (viewerId && (viewerIndex < 0 || view !== 'library')) setViewerId('')
-  }, [viewerId, viewerIndex, view])
+  const [snapshot,setSnapshot] = useState<PhotoSummary[]>([])
+  const live = view === 'people' ? snapshot : shown
+  const viewerPhotos = viewerId && live.some(p=>p.id===viewerId) ? live : snapshot
+  const viewerIndex = viewerId ? viewerPhotos.findIndex((p) => p.id === viewerId) : -1
+  const changeViewer = (i: number) => {
+    const rows = viewerId ? viewerPhotos : shown
+    setSnapshot(rows)
+    setViewerId(rows[i]?.id ?? '')
+  }
+  useEffect(()=>{ if (!viewerId) setSnapshot([]) },[viewerId])
   const [exportTarget, setExportTarget] = useState<PhotoSummary | null>(null)
 
   const listVersion = React.useRef(0)
@@ -150,7 +161,7 @@ export default function App() {
     setViewerId('')
     setPhotos([])
     setTotal(0)
-  }, [activeFolder, selectedPersonIds, searchQuery])
+  }, [activeFolder, selectedPersonIds, searchQuery, sortOrder,dateFrom,dateTo,onlyRaw,personMode])
 
   const loadPhotos = useCallback(async (offset = 0) => {
     const version = ++listVersion.current
@@ -160,25 +171,33 @@ export default function App() {
     }
     const signal = listAbort.current?.signal
     try {
-      const p = await api.listPhotos(
+      const fetchPage = (offset:number, limit:number) => api.listPhotos(
         {
           folder: activeFolder,
           personIds: selectedPersonIds,
           q: searchQuery,
-          limit: offset ? 120 : loadedLimit.current,
+          sort:sortOrder,dateFrom,dateTo,onlyRaw,personMode,limit,
           offset,
         },
         signal,
       )
+      const count = offset ? 120 : loadedLimit.current
+      // Refresh every loaded page within the API limit, then replace the list once.
+      const p = await fetchPage(offset, Math.min(count,5000))
+      while (!offset && count > 5000 && version === listVersion.current && p.items.length < Math.min(count,p.total)) {
+        const next = await fetchPage(p.items.length, Math.min(5000,count-p.items.length))
+        if (!next.items.length) break
+        p.items.push(...next.items)
+      }
       if (version !== listVersion.current) return
       setTotal(p.total)
-      loadedLimit.current = Math.min(5000, Math.max(120, offset + p.items.length))
+      loadedLimit.current = Math.max(120, offset + p.items.length)
       setPhotos((prev) => (offset ? [...new Map([...prev, ...p.items].map((item) => [item.id, item])).values()] : p.items))
     } catch (err: any) {
       if (err?.name === 'AbortError') return
       throw err
     }
-  }, [activeFolder, selectedPersonIds, searchQuery])
+  }, [activeFolder, selectedPersonIds, searchQuery, sortOrder,dateFrom,dateTo,onlyRaw,personMode])
 
   useEffect(() => {
     Promise.all([loadSystem(), loadPeople()]).catch((e) => showToast(e.message))
@@ -225,6 +244,42 @@ export default function App() {
     }
   }
 
+  const [progress, setProgress] = useState<Awaited<ReturnType<typeof api.getCatalogProgress>> | null>(null)
+  useEffect(() => {
+    if (!transfer) return
+    let stopped = false
+    let pending = false
+    let failures = 0
+    const timer = window.setInterval(async () => {
+      if (pending) return
+      pending = true
+      try {
+        const state = await api.getCatalogProgress()
+        failures = 0
+        if (!stopped) setProgress(state.active ? state : null)
+      } catch {
+        if (!stopped && ++failures === 3) showToast('无法获取传输进度，请检查本机服务连接')
+      } finally {
+        pending = false
+      }
+    }, 400)
+    return () => {
+      stopped = true
+      window.clearInterval(timer)
+      setProgress(null)
+    }
+  }, [transfer, showToast])
+
+  const transferStatus = transfer && progress && (
+    <div className="flex items-center gap-2 text-blue-700">
+      {progress.message}
+      <progress aria-label="索引传输进度" max={progress.total || 1} value={progress.total ? progress.current : undefined} />
+      {progress.total > 0 && <span>{progress.current}/{progress.total}</span>}
+      <button type="button" disabled={progress.cancelled || progress.phase === 'commit'}
+        onClick={() => void api.cancelCatalogTransfer().catch(e => showToast(e.message))}>取消传输</button>
+    </div>
+  )
+
   const transferIndex = async (confirmed = false) => {
     setTransfer(true)
     setActiveJob(null)
@@ -236,12 +291,12 @@ export default function App() {
       const result = await api.transferCatalog(reader ? 'sync' : 'publish')
       if (publisher) await loadSystem()
       if (reader) {
-        setActiveFolder('')
+        if (result.unchanged) {
+          showToast(`索引已是最新 · ${result.photos} 张 · ${result.persons} 人`)
+          return
+        }
         refreshView()
         visual.exit()
-        setSelectedPersonIds([])
-        setSearchInput('')
-        setSearchQuery('')
         await Promise.all([loadSystem(), loadPeople()])
       }
       showToast(`已${reader ? '同步' : '保存'}索引 · ${result.photos} 张 · ${result.persons} 人 · ${result.published_at.replace('T', ' ')}`)
@@ -255,10 +310,10 @@ export default function App() {
 
   // Reconnect after refresh without overriding a job started in this tab.
   useEffect(() => {
-    if (!role || reader) return
+    if (!role) return
     let closed = false
     api.listJobs().then((jobs) => {
-      const running = jobs.find((job) => ['import', 'analyze'].includes(job.kind) && ['queued', 'running'].includes(job.status))
+      const running = jobs.find((job) => ['import', 'analyze', 'export'].includes(job.kind) && ['queued', 'running'].includes(job.status))
       if (running && !closed) setActiveJob((prev) => prev ?? running)
     }).catch(() => {})
     return () => { closed = true }
@@ -269,12 +324,16 @@ export default function App() {
     if (!activeJob || !jobBusy) return
     let pending = false
     let stopped = false
+    let failures = 0
+    let refreshEmpty = sysInfo?.library_stats.photo_count === 0
+    lastLiveRefresh.current = Date.now()
     const timer = window.setInterval(async () => {
       if (pending) return
       pending = true
       try {
         const latest = await api.getJob(activeJob.id)
         if (stopped) return
+        failures = 0
         setActiveJob(latest)
         if (
           publisher
@@ -283,10 +342,11 @@ export default function App() {
           && ((latest.result?.indexed ?? 0) > 0 || (latest.result?.analyzed ?? 0) > 0 || latest.result?.phase === 'analyzing')
         ) {
           const now = Date.now()
-          if (now - lastLiveRefresh.current >= 10000) {
+          if (refreshEmpty || (latest.result?.phase === 'indexing' && now - lastLiveRefresh.current >= 30000)) {
+            refreshEmpty = false
             lastLiveRefresh.current = now
             refreshView()
-            void Promise.all([loadSystem(), latest.result?.phase === 'analyzing' && loadPeople()])
+            void Promise.all([loadSystem(), loadPeople()])
               .catch((e) => showToast(e.message))
           }
         }
@@ -306,7 +366,7 @@ export default function App() {
                 ? (latest.total ? '导入与后台人脸识别完成，可到「人物」打标签或「保存到 NAS」' : '未找到照片，请检查原片路径')
                 : latest.message || '后台任务已完成'),
           )
-          if (latest.result?.failed || ['import', 'analyze'].includes(latest.kind)) setActiveJob(null)
+          if (['import', 'analyze'].includes(latest.kind)) setActiveJob(null)
         } else if (latest.status === 'failed') {
           if (publisher) {
             refreshView()
@@ -315,7 +375,7 @@ export default function App() {
           showToast(`任务失败：${latest.error || latest.message}`)
         }
       } catch {
-        /* retry transient polling failure */
+        if (!stopped && ++failures === 3) showToast('后台任务连接中断，正在重试，请检查本机服务')
       } finally {
         pending = false
       }
@@ -559,6 +619,10 @@ export default function App() {
         )}
         {view === 'library' && !setup && (
           <LibraryView
+            selectionKey={JSON.stringify([activeFolder,selectedPersonIds,searchQuery,dateFrom,dateTo,onlyRaw,personMode,sortOrder,visual.result?.items.map(p=>p.id)])}
+            canClear={allowPaste && !visual.open}
+            onExportIds={ids=>{setPhotoIds(ids);setShowExport(true)}}
+            filters={{sortOrder,setSortOrder,dateFrom,setDateFrom,dateTo,setDateTo,onlyRaw,setOnlyRaw,personMode,setPersonMode}}
             publisher={publisher}
             reader={reader}
             total={visual.result?.total ?? total}
@@ -586,6 +650,7 @@ export default function App() {
 
         {view === 'people' && (
           <PeopleStudio
+            onPreviewPhotoId={id=>api.getPhoto(id).then(p=>{setSnapshot([p]);setViewerId(p.id)}).catch(e=>showToast(e.message))}
             learningStatus={learningStatus}
             onPeopleUpdated={onPeopleUpdated}
             reader={reader || jobBusy}
@@ -605,11 +670,11 @@ export default function App() {
           />
         )}
 
-        {view === 'library' && viewerIndex >= 0 && (
+        {viewerIndex >= 0 && (
           <NasPhotoViewer
-            key={viewerId}
+            
             readOnly={jobBusy}
-            photos={shown}
+            photos={viewerPhotos}
             index={viewerIndex}
             publisher={publisher}
             persons={persons}
@@ -619,6 +684,7 @@ export default function App() {
             onReveal={(photo) => void handleRevealPhoto(photo.id, photo.file_name)}
             onExport={(photo) => { setExportTarget(photo); setShowExport(true) }}
             onPhotoUpdated={(updated) => {
+              setSnapshot(rows=>rows.map(p=>p.id===updated.id?updated:p))
               visual.update(updated)
               setPhotos((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
             }}
@@ -629,10 +695,10 @@ export default function App() {
 
         <footer className="status-bar" role="status">
           <div className="flex items-center gap-3 min-w-0">
-            {activeJob && ['queued', 'running'].includes(activeJob.status) ? (
+            {transferStatus || (activeJob && ['queued', 'running'].includes(activeJob.status) ? (
               <div className="flex min-w-0 items-center gap-2 text-blue-700">
                 <Loader2 size={12} className="animate-spin" />
-                <span className="truncate">{activeJob.message}</span>
+                <span className="truncate">{toast?.includes('连接中断') ? toast : activeJob.message}</span>
                 <div
                   role="progressbar"
                   aria-label="后台任务进度"
@@ -654,6 +720,8 @@ export default function App() {
               <div className="flex items-center gap-2 text-blue-700">
                 <CheckCircle2 size={12} />
                 <span>已导出 {activeJob.result.exported} 个原片文件</span>
+                {activeJob.result.failed > 0 && !!activeJob.result.failed_photo_ids?.length &&
+                  <button onClick={()=>{setPhotoIds(activeJob.result.failed_photo_ids);setShowExport(true)}}>重试失败 ({activeJob.result.failed})</button>}
                 <button
                   onClick={() => api.openFolder(activeJob.result.output_dir)}
                   className="underline flex items-center gap-1 text-blue-700"
@@ -665,7 +733,7 @@ export default function App() {
               <span className="truncate">
                 {reader ? '可离线查找，预览和导出需连接 NAS' : '修改人物分类后请保存到 NAS'}
               </span>
-            )}
+            ))}
           </div>
 
           {sysInfo && (
@@ -695,6 +763,7 @@ export default function App() {
       {estimate && publisher && (
         <ConfirmPublish
           data={estimate}
+          progress={transferStatus}
           busy={transfer}
           onClose={() => setEstimate(null)}
           onConfirm={() => void transferIndex(true)}
@@ -702,13 +771,15 @@ export default function App() {
       )}
       {showExport && (
         <ExportModal
+          photoIds={photoIds}
+          {...(view==='library' ? {dateFrom,dateTo,personMode,onlyRaw} : {})}
           folder={view === 'library' && !visual.result ? activeFolder : ''}
           single={exportTarget}
           resultIds={visual.result?.items.map(p => p.id)}
           query={view === 'library' && !visual.result ? searchQuery : ''}
           selectedPersonIds={view === 'library' && !visual.result ? selectedPersonIds : []}
           persons={persons}
-          onClose={() => { setShowExport(false); setExportTarget(null) }}
+          onClose={() => { setPhotoIds(undefined); setShowExport(false); setExportTarget(null) }}
           onJobStarted={trackJob}
         />
       )}

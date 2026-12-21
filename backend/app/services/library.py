@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 import re
 import stat
@@ -44,6 +45,24 @@ def parse_event_folder(folder_path: str) -> tuple[str, str | None]:
     return (raw or "未命名活动"), None
 
 
+def extract_capture_time_from_bytes(buf: bytes, fallback_mtime: float | None = None) -> datetime:
+    try:
+        exif_dict = piexif.load(buf)
+        for ifd, tag in (("Exif", piexif.ExifIFD.DateTimeOriginal), ("0th", piexif.ImageIFD.DateTime)):
+            val = exif_dict.get(ifd, {}).get(tag)
+            if val:
+                s = val.decode("ascii", errors="ignore").strip("\x00 ")
+                return datetime.strptime(s, "%Y:%m:%d %H:%M:%S")
+    except Exception:
+        pass
+    if fallback_mtime is not None:
+        try:
+            return datetime.fromtimestamp(fallback_mtime)
+        except Exception:
+            pass
+    return datetime.now()
+
+
 def extract_capture_time(path: Path) -> datetime:
     ext = path.suffix.lower()
     if ext in JPG_EXTS:
@@ -60,6 +79,82 @@ def extract_capture_time(path: Path) -> datetime:
         return datetime.fromtimestamp(path.stat().st_mtime)
     except Exception:
         return datetime.now()
+
+
+def decode_reduced_bgr(
+    path: Path,
+    max_side: int = 1600,
+    orig_w: int = 0,
+    orig_h: int = 0,
+    use_raw_half: bool = True,
+) -> np.ndarray:
+    """Decode image with JPEG DCT downsampling when source dimensions are much larger than max_side."""
+    ext = path.suffix.lower()
+    if ext in RAW_EXTS:
+        return decode_image_bgr(path, use_raw_half=use_raw_half)
+    data = np.fromfile(str(path), dtype=np.uint8)
+    if not data.size:
+        raise ValueError(f"无法解码图像: {path.name}")
+    m = max(int(orig_w or 0), int(orig_h or 0))
+    flag = cv2.IMREAD_COLOR
+    if max_side > 0 and m > 0:
+        if m >= max_side * 8:
+            flag = cv2.IMREAD_REDUCED_COLOR_8
+        elif m >= max_side * 4:
+            flag = cv2.IMREAD_REDUCED_COLOR_4
+        elif m >= max_side * 2:
+            flag = cv2.IMREAD_REDUCED_COLOR_2
+    img = None
+    if flag != cv2.IMREAD_COLOR:
+        try:
+            img = cv2.imdecode(data, flag)
+        except cv2.error:
+            img = None
+    if img is None or img.size == 0:
+        img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+    if img is None or img.size == 0:
+        raise ValueError(f"无法解码图像: {path.name}")
+    return img
+
+
+def decode_fast_thumb_from_bytes(buf: bytes, name: str, max_side: int = 420) -> tuple[np.ndarray, int, int]:
+    """Decode JPEG thumbnail + original dimensions from an already-read in-memory buffer (single SMB read)."""
+    if not buf:
+        raise ValueError(f"图像文件为空: {name}")
+    orig_w = orig_h = 0
+    try:
+        from PIL import Image
+        with Image.open(io.BytesIO(buf)) as im:
+            orig_w, orig_h = im.size
+            exif = im.getexif()
+            if exif and exif.get(274) in (5, 6, 7, 8):
+                orig_w, orig_h = orig_h, orig_w
+    except Exception:
+        orig_w = orig_h = 0
+
+    data = np.frombuffer(buf, dtype=np.uint8)
+    m = max(orig_w, orig_h)
+    flag = cv2.IMREAD_COLOR
+    if m >= max_side * 8:
+        flag = cv2.IMREAD_REDUCED_COLOR_8
+    elif m >= max_side * 4:
+        flag = cv2.IMREAD_REDUCED_COLOR_4
+    elif m >= max_side * 2:
+        flag = cv2.IMREAD_REDUCED_COLOR_2
+    try:
+        img = cv2.imdecode(data, flag)
+    except cv2.error:
+        img = None
+    if img is None or img.size == 0:
+        img = cv2.imdecode(data, cv2.IMREAD_COLOR)
+    if img is None or img.size == 0:
+        raise ValueError(f"无法解码图像: {name}")
+    ih, iw = img.shape[:2]
+    if orig_w <= 0 or orig_h <= 0:
+        orig_w, orig_h = iw, ih
+    elif (iw > ih) != (orig_w > orig_h) and iw != ih:
+        orig_w, orig_h = orig_h, orig_w
+    return resize_limit(img, max_side), orig_w, orig_h
 
 
 def decode_image_bgr(path: Path, use_raw_half: bool = False) -> np.ndarray:
@@ -248,14 +343,17 @@ def save_webp(img_bgr: np.ndarray, dest: Path, quality: int = 84) -> None:
 
 
 class PreviewImageCache:
-    """In-memory LRU cache of decoded preview Mats for fast full-screen NAS browsing."""
+    """In-memory LRU cache of decoded preview Mats + L1 encoded JPEG bytes for fast NAS browsing."""
 
-    def __init__(self, max_items: int = 24) -> None:
+    def __init__(self, max_items: int = 24, max_encoded_bytes: int = 96 * 1024 * 1024) -> None:
         self.max_items = max_items
+        self.max_encoded_bytes = max_encoded_bytes
         self._lock = threading.RLock()
         self._cache: OrderedDict[tuple[str, int], np.ndarray] = OrderedDict()
+        self._encoded: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
+        self._encoded_bytes = 0
 
-    def get_or_load(self, key: str, path: Path, max_side: int = 1800) -> np.ndarray:
+    def get_or_load(self, key: str, path: Path, max_side: int = 1800, orig_w: int = 0, orig_h: int = 0) -> np.ndarray:
         ckey = (key, max_side)
         with self._lock:
             if ckey in self._cache:
@@ -265,7 +363,12 @@ class PreviewImageCache:
             cached = self._cache.get((key, larger)) if larger else None
             if larger:
                 self._cache.move_to_end((key, larger))
-        img = cached if cached is not None else decode_image_bgr(path, use_raw_half=(max_side <= 1800))
+        if cached is not None:
+            img = cached
+        elif orig_w > 0 or orig_h > 0:
+            img = decode_reduced_bgr(path, max_side=max_side, orig_w=orig_w, orig_h=orig_h, use_raw_half=(max_side <= 1800))
+        else:
+            img = decode_image_bgr(path, use_raw_half=(max_side <= 1800))
         scaled = resize_limit(img, max_side)
         with self._lock:
             self._cache[ckey] = scaled
@@ -274,9 +377,43 @@ class PreviewImageCache:
                 self._cache.popitem(last=False)
             return scaled.copy()
 
+    def get_or_encode_jpeg(
+        self,
+        key: str,
+        path: Path,
+        max_side: int = 1800,
+        quality: int = 88,
+        orig_w: int = 0,
+        orig_h: int = 0,
+    ) -> bytes:
+        ekey = (key, max_side, quality)
+        with self._lock:
+            hit = self._encoded.get(ekey)
+            if hit is not None:
+                self._encoded.move_to_end(ekey)
+                return hit
+        img = self.get_or_load(key, path, max_side=max_side, orig_w=orig_w, orig_h=orig_h)
+        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+        if not ok:
+            raise RuntimeError("预览生成失败")
+        payload = buf.tobytes()
+        with self._lock:
+            old = self._encoded.pop(ekey, None)
+            if old is not None:
+                self._encoded_bytes -= len(old)
+            self._encoded[ekey] = payload
+            self._encoded_bytes += len(payload)
+            self._encoded.move_to_end(ekey)
+            while self._encoded and (self._encoded_bytes > self.max_encoded_bytes or len(self._encoded) > self.max_items * 4):
+                _, evicted = self._encoded.popitem(last=False)
+                self._encoded_bytes -= len(evicted)
+        return payload
+
     def clear(self) -> None:
         with self._lock:
             self._cache.clear()
+            self._encoded.clear()
+            self._encoded_bytes = 0
 
 
 preview_cache = PreviewImageCache(max_items=24)

@@ -46,6 +46,7 @@ async def catalog_access(request, call_next):
     # Local search may fill its private cache but never modifies shared catalog data.
     if (
         request.method in ("GET", "HEAD", "OPTIONS")
+        or (request.method == "POST" and path == "/api/system/catalog/cancel")
         or path.startswith("/api/system/jobs/")
         or (request.method == "POST" and path in {"/api/system/pick-folder", "/api/photos/similar"})
         or (request.method == "POST" and re.fullmatch(r"/api/photos/[^/]+/reveal", path))

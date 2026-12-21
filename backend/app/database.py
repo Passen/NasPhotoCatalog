@@ -109,7 +109,7 @@ CREATE INDEX IF NOT EXISTS idx_feedback_person ON face_feedback(person_id);
 CREATE INDEX IF NOT EXISTS idx_feedback_face ON face_feedback(face_id);
 
 CREATE TABLE IF NOT EXISTS photo_visual_sigs (
-    photo_id TEXT PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    photo_id TEXT PRIMARY KEY,
     thumb_sig TEXT NOT NULL,
     phash BLOB NOT NULL,
     dhash BLOB NOT NULL,
@@ -118,12 +118,16 @@ CREATE TABLE IF NOT EXISTS photo_visual_sigs (
 
 CREATE TABLE IF NOT EXISTS catalog_pending (
     key TEXT PRIMARY KEY,
-    data BLOB NOT NULL
+    data BLOB NOT NULL,
+    byte_size INTEGER,
+    sha256 TEXT
 );
 
 CREATE TABLE IF NOT EXISTS catalog_media (
     key TEXT PRIMARY KEY,
-    data BLOB NOT NULL
+    data BLOB NOT NULL,
+    byte_size INTEGER,
+    sha256 TEXT
 );
 
 -- Reader thumbnails are local SQLite blobs, not files. Invalidate in-place updates too.
@@ -131,6 +135,23 @@ CREATE TRIGGER IF NOT EXISTS visual_media_changed AFTER UPDATE OF data ON catalo
 WHEN NEW.key LIKE 'thumb-%'
 BEGIN
     DELETE FROM photo_visual_sigs WHERE photo_id=substr(NEW.key,7);
+END;
+
+CREATE TRIGGER IF NOT EXISTS invalidate_sync_meta AFTER UPDATE OF data ON catalog_media
+BEGIN
+    DELETE FROM nas_state WHERE key='synced_meta';
+END;
+
+CREATE TRIGGER IF NOT EXISTS catalog_media_hash_reset AFTER UPDATE OF data ON catalog_media
+WHEN OLD.data IS NOT NEW.data AND NEW.sha256 IS OLD.sha256
+BEGIN
+    UPDATE catalog_media SET byte_size=NULL, sha256=NULL WHERE key=NEW.key;
+END;
+
+CREATE TRIGGER IF NOT EXISTS catalog_pending_hash_reset AFTER UPDATE OF data ON catalog_pending
+WHEN OLD.data IS NOT NEW.data AND NEW.sha256 IS OLD.sha256
+BEGIN
+    UPDATE catalog_pending SET byte_size=NULL, sha256=NULL WHERE key=NEW.key;
 END;
 """
 
@@ -205,6 +226,7 @@ class Database:
         self.write_seq = 0
         self.cluster_labels: dict[tuple, np.ndarray] = {}
         self.media_hashes: dict[Path, tuple[tuple[int, ...], list]] = {}
+        self.visual_cache: dict[Any, Any] = {}
         self._query_cache: dict[str, tuple[tuple[int, int], Any]] = {}
         self._query_cache_lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=15.0)
@@ -220,6 +242,44 @@ class Database:
             self._conn.execute("ALTER TABLE photos ADD COLUMN source_signature TEXT DEFAULT ''")
         if "archived" not in photo_cols:
             self._conn.execute("ALTER TABLE photos ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+        person_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(persons)").fetchall()}
+        if "manual_cover_face_id" not in person_cols:
+            self._conn.execute("ALTER TABLE persons ADD COLUMN manual_cover_face_id TEXT")
+        media_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(catalog_media)").fetchall()}
+        if "byte_size" not in media_cols:
+            self._conn.execute("ALTER TABLE catalog_media ADD COLUMN byte_size INTEGER")
+        if "sha256" not in media_cols:
+            self._conn.execute("ALTER TABLE catalog_media ADD COLUMN sha256 TEXT")
+        pending_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(catalog_pending)").fetchall()}
+        if "byte_size" not in pending_cols:
+            self._conn.execute("ALTER TABLE catalog_pending ADD COLUMN byte_size INTEGER")
+        if "sha256" not in pending_cols:
+            self._conn.execute("ALTER TABLE catalog_pending ADD COLUMN sha256 TEXT")
+        # Zero-rescan migration: drop ON DELETE CASCADE from photo_visual_sigs so metadata-only
+        # reader syncs preserve 100% of locally computed visual search signatures.
+        sig_ddl_row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='photo_visual_sigs'"
+        ).fetchone()
+        if sig_ddl_row and "CASCADE" in str(sig_ddl_row[0]).upper():
+            self._conn.execute(
+                """CREATE TABLE photo_visual_sigs_v2 (
+                    photo_id TEXT PRIMARY KEY,
+                    thumb_sig TEXT NOT NULL,
+                    phash BLOB NOT NULL,
+                    dhash BLOB NOT NULL,
+                    vec BLOB NOT NULL
+                )"""
+            )
+            self._conn.execute(
+                "INSERT OR IGNORE INTO photo_visual_sigs_v2 SELECT photo_id, thumb_sig, phash, dhash, vec FROM photo_visual_sigs"
+            )
+            self._conn.execute("DROP TRIGGER IF EXISTS visual_media_changed")
+            self._conn.execute("DROP TABLE photo_visual_sigs")
+            self._conn.execute("ALTER TABLE photo_visual_sigs_v2 RENAME TO photo_visual_sigs")
+            self._conn.execute("""CREATE TRIGGER visual_media_changed AFTER UPDATE OF data ON catalog_media
+                WHEN NEW.key LIKE 'thumb-%' BEGIN
+                DELETE FROM photo_visual_sigs WHERE photo_id=substr(NEW.key,7);
+                END""")
         self._conn.execute("CREATE VIEW IF NOT EXISTS visible_photos AS SELECT * FROM photos WHERE archived=0")
         self._conn.execute("""CREATE VIEW IF NOT EXISTS visible_faces AS
             SELECT f.* FROM faces f JOIN visible_photos p ON p.id=f.photo_id""")
@@ -355,6 +415,7 @@ class Database:
                 self._read_local.conn = None
             except Exception:
                 pass
+            self.visual_cache.clear()
             self._conn.close()
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Cursor:
@@ -430,7 +491,9 @@ class Database:
                 self._retire_replaced_path(photo_id, fields)
 
     def delete_photo(self, photo_id: str) -> None:
-        self.execute("DELETE FROM photos WHERE id=?", (photo_id,))
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM photos WHERE id=?", (photo_id,))
+            conn.execute("DELETE FROM photo_visual_sigs WHERE photo_id=?", (photo_id,))
 
     def insert_faces(self, photo_id: str, faces: list[dict[str, Any]], *, scanned: bool = False) -> None:
         with self.transaction():
@@ -505,7 +568,27 @@ class Database:
             self.add_feedback_in(conn, face_id, person_id, feedback_type)
 
     def refresh_person_cover_in(self, conn: sqlite3.Connection, person_id: str) -> str | None:
-        """Immediately pick the best visible cover face for one person inside an open transaction."""
+        """Immediately pick the best visible cover face for one person (honoring manual pin)."""
+        manual_row = conn.execute(
+            "SELECT manual_cover_face_id FROM persons WHERE id=?",
+            (person_id,),
+        ).fetchone()
+        manual_fid = manual_row[0] if manual_row else None
+        if manual_fid:
+            ok = conn.execute(
+                """SELECT 1 FROM faces f
+                   JOIN photos p ON p.id=f.photo_id AND p.archived=0
+                   WHERE f.id=? AND f.person_id=? AND f.is_background=0 AND f.crop_rel_path!=''
+                   LIMIT 1""",
+                (manual_fid, person_id),
+            ).fetchone()
+            if ok:
+                conn.execute(
+                    "UPDATE persons SET cover_face_id=? WHERE id=? AND cover_face_id IS NOT ?",
+                    (manual_fid, person_id, manual_fid),
+                )
+                return str(manual_fid)
+            conn.execute("UPDATE persons SET manual_cover_face_id=NULL WHERE id=?", (person_id,))
         row = conn.execute(
             """
             SELECT f.id FROM faces f

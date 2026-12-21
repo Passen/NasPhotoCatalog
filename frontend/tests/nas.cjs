@@ -345,6 +345,28 @@ async function run() {
     assert.equal(await page.locator('.person-wall-audit,.people-head button').count(), 0)
     assert.deepEqual(errors, [])
     console.log('NAS multiple sources, tag, refresh, fixed export selection, remove, read-only wall and directory filters OK')
+
+    const sample = (await (await page.request.get(url + '/api/photos?limit=1')).json()).items[0]
+    const items = Array.from({ length: 10000 }, (_, i) => ({
+      ...sample, id: 'grid-' + i, file_name: i + '.jpg', faces: [],
+    }))
+    await page.route(/\/api\/photos\?/, route => route.fulfill({ json: { total: items.length, items } }))
+    await page.locator('.person-wall-open').filter({ hasText: '周老师' }).click()
+    await page.locator('.photo-open img[alt="0.jpg"]').waitFor()
+    const picks = page.locator('.tile-check')
+    await picks.first().click()
+    await picks.nth(3).click({ modifiers: ['Shift'] })
+    await page.getByText('已选 4 张', { exact: true }).waitFor()
+    assert.equal(await viewer.count(), 0)
+    await btn('全选已加载').click()
+    await page.getByText('已选 10000 张', { exact: true }).waitFor()
+    await page.keyboard.press('Escape')
+    await page.locator('.selection-bar').waitFor({ state: 'detached' })
+    await page.locator('.album-scroll').evaluate(el => { el.scrollTop = el.scrollHeight })
+    await page.locator('.photo-open img[alt="9999.jpg"]').waitFor()
+    assert.ok(await page.locator('.photo-tile').count() < 150)
+    assert.deepEqual(errors, [])
+    console.log('10k virtual grid, shift selection, select loaded and Escape OK')
   } finally {
     if (browser) await browser.close()
     server.stdin.end()

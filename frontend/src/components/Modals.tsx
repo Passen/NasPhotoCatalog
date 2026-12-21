@@ -63,6 +63,11 @@ function BrowseButton({ picking, browse, label = '浏览…' }: {
 }
 
 interface ExportModalProps {
+  photoIds?: string[]
+  dateFrom?: string
+  dateTo?: string
+  onlyRaw?: boolean
+  personMode?: 'any'|'all'
   single?: PhotoSummary | null
   resultIds?: string[]
   folder?: string
@@ -74,8 +79,8 @@ interface ExportModalProps {
 }
 
 export const ExportModal: React.FC<ExportModalProps> = ({
-  single,
-  resultIds,
+  single, photoIds,dateFrom,dateTo,onlyRaw,personMode,
+  resultIds: visualIds,
   folder = '',
   query = '',
   selectedPersonIds,
@@ -83,13 +88,21 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   onClose,
   onJobStarted,
 }) => {
-  const [outputDir, setOutputDir] = useState('')
+  const resultIds = photoIds ?? visualIds
+  const explicit = single || resultIds
+  const [format,setFormat] = useState<'both'|'jpg'|'raw'>('both')
+  const [structure,setStructure] = useState(false)
+  const [outputDir, setOutputDir] = useState(()=>{
+    try { return localStorage.getItem('npc_last_export_dir') || '' }
+    catch { return '' }
+  })
   const [groupByPerson, setGroupByPerson] = useState(false)
   const [err, setErr] = useState('')
   const picker = useFolderPicker('选择原片导出目录', setOutputDir, setErr)
   const scope = [
+    dateFrom && dateFrom+' 起', dateTo && '至 '+dateTo, onlyRaw && '仅 RAW',
     folder && `目录「${folder}」`,
-    selectedPersonIds.length > 0 && `人物：${persons.filter((p) => selectedPersonIds.includes(p.id)).map((p) => p.name).join(' + ')}`,
+    selectedPersonIds.length > 0 && `人物：${persons.filter((p) => selectedPersonIds.includes(p.id)).map((p) => p.name).join(personMode==='any'?' 或 ':' + ')}`,
     query && `搜索「${query}」`,
   ].filter(Boolean).join(' · ')
 
@@ -100,12 +113,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     try {
       const job = await api.startExport({
         output_dir: outputDir.trim(),
-        folder: single ? '' : folder,
-        q: single ? '' : query,
+        folder: explicit ? '' : folder,
+        q: explicit ? '' : query,
         photo_ids: single ? [single.id] : resultIds ?? [],
-        person_ids: single ? [] : selectedPersonIds,
-        group_by_person: groupByPerson,
+        person_ids: explicit ? [] : selectedPersonIds,
+        group_by_person: groupByPerson, preserve_structure:structure,file_format:format,
+        ...(!explicit && {date_from:dateFrom,date_to:dateTo,person_mode:personMode,only_raw:onlyRaw}),
       })
+      try { localStorage.setItem('npc_last_export_dir',outputDir.trim()) } catch {}
       onJobStarted(job)
       onClose()
     } catch (e: any) {
@@ -126,7 +141,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           <div className="bg-gray-100 rounded-lg px-3 py-2 text-xs text-gray-700">
             {single
               ? `当前照片：${single.file_name}（导出原始 JPG / RAW 文件，不重新压缩）`
-              : resultIds ? `本次搜图结果 · ${resultIds.length} 张原片（需连接 NAS）`
+              : resultIds ? `${photoIds?'指定照片':'本次搜图结果'} · ${resultIds.length} 张原片（需连接 NAS）`
               : `范围：${scope || '全部照片'}（按原字节复制 JPG 与同名 RAW，需连接 NAS）`}
           </div>
 
@@ -145,6 +160,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
             </div>
           </div>
 
+          <div className="c-tools">
+            <select aria-label="导出格式" value={format} onChange={e=>setFormat(e.target.value as typeof format)}>
+              <option value="both">JPG + RAW 原片</option><option value="jpg">仅 JPG</option><option value="raw">仅 RAW</option>
+            </select>
+            <label><input type="checkbox" checked={structure} onChange={e=>setStructure(e.target.checked)}/> 保留 NAS 原文件夹结构</label>
+          </div>
           <div className="space-y-2 text-xs text-gray-700 pt-1">
             <label className="flex items-center gap-2">
               <input type="checkbox" checked={groupByPerson} onChange={(e) => setGroupByPerson(e.target.checked)} />
@@ -367,7 +388,7 @@ function Confirmation({ title, button, busy, onClose, onConfirm, children }: Con
   )
 }
 
-export function ConfirmPublish({ data, ...props }: ConfirmProps & { data: Awaited<ReturnType<typeof api.previewCatalog>> }) {
+export function ConfirmPublish({ data, progress, ...props }: ConfirmProps & { progress: React.ReactNode; data: Awaited<ReturnType<typeof api.previewCatalog>> }) {
   const mb = (bytes: number) => (bytes > 0 && bytes < 10486 ? '< 0.01 MB' : (bytes / 1048576).toFixed(2) + ' MB')
   return (
     <Confirmation {...props} title="确认保存到 NAS" button="确认保存">
@@ -383,6 +404,7 @@ export function ConfirmPublish({ data, ...props }: ConfirmProps & { data: Awaite
       <p>缩略图　新增或更新 {data.new_media_count}　复用 {data.reused_media_count}　清理 {data.removed_media_count}</p>
       <p>原地增量更新，不堆积新文件。原片保留在原位置。</p>
       {data.has_existing_index && !data.existing_revision && <p>保存后将替换旧版索引，请同步更新查阅端。</p>}
+      {props.busy && progress}
     </Confirmation>
   )
 }

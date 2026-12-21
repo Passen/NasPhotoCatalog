@@ -161,18 +161,19 @@ def _candidates(db: Database, reader: bool, folder: str, people: str):
         conditions.append("p.id IN (SELECT photo_id FROM faces WHERE person_id=? AND is_background=0)")
         params.append(person)
 
-    # The reader stores verified WebPs in SQLite. A sync replaces photos with
-    # FK cascade, and in-place blob updates are covered by a local trigger.
     media = "JOIN catalog_media m ON m.key='thumb-'||p.id" if reader else ""
     stamp_col = "m.rowid" if reader else "0"
-    with db._lock:
-        cursor = db._conn.cursor()
-        cursor.row_factory = None
-        rows = cursor.execute(
-            f"""SELECT p.id,p.thumb_rel_path,{stamp_col},s.thumb_sig,s.phash,s.dhash,s.vec
-                FROM photos p {media} LEFT JOIN photo_visual_sigs s ON s.photo_id=p.id
-                WHERE {' AND '.join(conditions)}""", params).fetchall()
     inventory = {} if reader else _inventory(db.library_dir)
+    key = (db.data_token(), reader, folder, people)
+    cached_plan = db.visual_cache.get(key)
+    if cached_plan and cached_plan[0] == inventory:
+        return cached_plan[1]
+    cursor = db._read_conn().cursor()
+    cursor.row_factory = None
+    rows = cursor.execute(
+        f"""SELECT p.id,p.thumb_rel_path,{stamp_col},s.thumb_sig,s.phash,s.dhash,s.vec
+            FROM photos p {media} LEFT JOIN photo_visual_sigs s ON s.photo_id=p.id
+            WHERE {' AND '.join(conditions)}""", params).fetchall()
     available, missing = [], []
     for pid, rel, rowid, cached, ph, dh, vec in rows:
         stamp = f"{VERSION}blob:{rowid}:{rel}" if reader else inventory.get(rel)
@@ -193,17 +194,25 @@ def _candidates(db: Database, reader: bool, folder: str, people: str):
         if batch:
             _store(db, [(t.pid, t.stamp, ph, dh, v) for t, ph, dh, v in batch])
             available.extend((*t, *parts) for t, *parts in batch)
-    return available
-
-
-def _coarse(queries, candidates):
-    ph, dh, vectors = (np.frombuffer(b"".join(row[i] for row in candidates), dtype).reshape(len(candidates), -1)
+    if not available:
+        return None
+    thumbs = [Thumb(*row[:3]) for row in available]
+    ph, dh, vectors = (np.frombuffer(b"".join(row[i] for row in available), dtype).reshape(len(available), -1)
                        for i, dtype in enumerate(("u1", "u1", "<f2"), 3))
+    result = thumbs, ph, dh, vectors.astype(np.float32)
+    if len(available) == len(rows):
+        if len(db.visual_cache) >= 4:
+            db.visual_cache.pop(next(iter(db.visual_cache)))
+        db.visual_cache[(db.data_token(), reader, folder, people)] = inventory, result
+    return result
+
+
+def _coarse(queries, ph, dh, vectors):
     # Rows correspond to 0/90/270 degrees. Keep only the best orientation per id.
     query = [signature(img) for img in queries]
     qvec = np.frombuffer(b"".join(r[2] for r in query), "<f2").reshape(len(query), -1)
     # Avoid spinning up a BLAS worker team for just three rows.
-    scores = np.einsum("ik,jk->ij", qvec.astype(np.float32), vectors.astype(np.float32))
+    scores = np.einsum("ik,jk->ij", qvec.astype(np.float32), vectors)
     scores *= .52
     for i, (qp, qd, _) in enumerate(query):
         hp = _POP[ph ^ np.frombuffer(qp, "u1")].sum(axis=1)
@@ -263,12 +272,21 @@ def search(db: Database, reader: bool, stream, *, folder="", person_ids="", limi
         candidates = _candidates(db, reader, folder, person_ids)
     if not candidates:
         return 0, []
-    scores, rotations = _coarse(queries, candidates)
-    best = np.argsort(-scores, kind="stable")[:max(limit, TOP_K)]
+    candidates, ph, dh, vectors = candidates
+    scores, rotations = _coarse(queries, ph, dh, vectors)
+    k = max(limit, TOP_K)
+    if len(scores) > k * 2:
+        subset = np.argpartition(-scores, k - 1)[:k]
+        cutoff = scores[subset].min()
+        higher = subset[scores[subset] > cutoff]
+        subset = np.concatenate((higher, np.flatnonzero(scores == cutoff)[:k - len(higher)]))
+        best = subset[np.lexsort((subset, -scores[subset]))]
+    else:
+        best = np.argsort(-scores, kind="stable")[:k]
     details = [_detail(image) for image in queries]
 
     def rank(i):
-        thumb = Thumb(*candidates[i][:3])
+        thumb = candidates[i]
         image = _read(db, thumb, reader)
         if image is not None:
             score = _refine(details[rotations[i]], _detail(image), float(scores[i]))

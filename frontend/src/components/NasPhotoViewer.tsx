@@ -41,7 +41,40 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
   const [nameInputs, setNameInputs] = useState<Record<string, string>>({})
   const [busyFace, setBusyFace] = useState('')
 
-  // The parent keys the viewer by photo id. Use the live list for analysis updates.
+  const [zoom,setZoom]=useState(1)
+  const [pan,setPan]=useState({x:0,y:0})
+  const [hover,setHover]=useState('')
+  const [ready,setReady]=useState('')
+  const [retry,setRetry]=useState(0)
+  const prev=photos[index-1]?.id
+  const next=photos[index+1]?.id
+  const preview=(id:string, attempt=0)=>'/api/photos/'+id+'/preview?max_side=1800'+(attempt?'&r='+attempt:'')
+  const reset=()=>{setZoom(1);setPan({x:0,y:0})}
+  useEffect(()=>{
+    reset()
+    setOffline(false)
+    setHover('')
+    setNameInputs({})
+  },[photo?.id])
+  useEffect(()=>{
+    if(!photo) return
+    const img=new Image()
+    img.onload=()=>setReady(photo.id)
+    img.onerror=()=>{setReady('');setOffline(true)}
+    img.src=preview(photo.id, retry)
+    return ()=>{img.onerror=img.onload=null}
+  },[photo?.id,retry])
+  useEffect(()=>{
+    for(const id of [prev,next]) if(id) new Image().src=preview(id)
+  },[prev,next])
+  const background=async (id:string)=>{
+    if (busyFace || readOnly) return
+    setBusyFace(id)
+    try { await api.toggleFaceBackground(id,true); await refreshCurrent() }
+    catch(e:any){onToast(e.message)}
+    finally {setBusyFace('')}
+  }
+
   useEffect(() => {
     if (suspended) return
     const onKey = (e: KeyboardEvent) => {
@@ -67,13 +100,13 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
     await onRefreshPeople()
   }
 
-  const assignFace = async (face: FaceBox) => {
+  const assignFace = async (face: FaceBox, suggestion=false) => {
     if (busyFace || readOnly) return
-    const name = (nameInputs[face.id] ?? face.person_name ?? face.suggested_person_name ?? '').trim()
+    const name = suggestion ? face.suggested_person_name : (nameInputs[face.id] ?? face.person_name ?? face.suggested_person_name ?? '').trim()
     if (!name) return onToast('请输入或选择姓名')
     setBusyFace(face.id)
     try {
-      await api.assignFace(face.id, { person_name: name, async_retrain: true })
+      await api.assignFace(face.id, { ...(suggestion && face.suggested_person_id ? {person_id:face.suggested_person_id}:{person_name:name}), async_retrain: true })
       await refreshCurrent()
       setNameInputs((prev) => ({ ...prev, [face.id]: '' }))
       onToast(`已归类为「${name}」`)
@@ -100,8 +133,8 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
 
   const fgFaces = faces.filter((f) => !f.is_background)
   const subtitle = [
-    photo.batch_name,
-    photo.file_name,
+    photo.captured_at?.replace("T"," "), photo.width && photo.height ? photo.width+" × "+photo.height : "", photo.rel_path || photo.batch_name,
+    !photo.rel_path && photo.file_name,
     photo.person_names.join('、'),
     `${index + 1} / ${photos.length}`,
   ].filter(Boolean).join(' · ')
@@ -142,11 +175,31 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
               <ChevronLeft size={19} />
             </button>
           )}
-          <img
-            alt={photo.file_name}
-            src={offline ? photo.thumb_url : `/api/photos/${photo.id}/preview?max_side=1800`}
-            onError={() => setOffline(true)}
-          />
+          <div className="zoom-photo" style={{
+            width:'min(100cqw, '+100*(photo.width/photo.height || 1.5)+'cqh)',
+            aspectRatio:String(photo.width/photo.height || 1.5),
+            transform:'translate('+pan.x+'px,'+pan.y+'px) scale('+zoom+')',
+            cursor:zoom>1?'grab':'zoom-in'
+          }}
+            onWheel={e=>{
+              const z=Math.max(1,Math.min(4,zoom-Math.sign(e.deltaY)*.25))
+              if(z===1) reset()
+              else {setZoom(z);setPan(p=>({x:p.x*(z-1)/(zoom-1||1),y:p.y*(z-1)/(zoom-1||1)}))}
+            }}
+            onDoubleClick={()=>zoom===1?setZoom(2):reset()}
+            onPointerDown={e=>{if(zoom>1)e.currentTarget.setPointerCapture(e.pointerId)}}
+            onPointerMove={e=>{
+              const el=e.currentTarget
+              if(!el.hasPointerCapture(e.pointerId)||zoom<=1)return
+              const bound=(v:number,size:number)=>Math.max(-size*(zoom-1)/2,Math.min(v,size*(zoom-1)/2))
+              setPan({x:bound(pan.x+e.movementX,el.clientWidth),y:bound(pan.y+e.movementY,el.clientHeight)})
+            }}>
+            <img draggable={false} alt={photo.file_name} src={ready===photo.id?preview(photo.id, retry):photo.thumb_url}/>
+            {publisher && showFaces && fgFaces.map(f=><span key={f.id} className="face-box" data-active={hover===f.id}
+              onMouseEnter={()=>setHover(f.id)} onMouseLeave={()=>setHover('')}
+              style={{left:f.x*100+'%',top:f.y*100+'%',width:f.w*100+'%',height:f.h*100+'%'}}/>)}
+          </div>
+          {zoom>1 && <button className="zoom-reset" onClick={reset}>{zoom}× · 复位</button>}
           {index < photos.length - 1 && (
             <button
               className="step-photo"
@@ -159,7 +212,8 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
           )}
           {offline && (
             <p className="nas-offline-banner">
-              原片暂时不可用，正在显示索引缩略图。请检查 NAS 连接或更新索引。
+              原片暂时不可用，正在显示索引缩略图。{navigator.onLine?'请检查 NAS 连接或更新索引。':'本机网络已断开。'}
+              <button className="underline" onClick={()=>{setOffline(false);setRetry(n=>n+1)}}>重试</button>
             </p>
           )}
         </div>
@@ -185,7 +239,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
                   const val = nameInputs[f.id] ?? ''
                   const label = f.person_name || (f.suggested_person_name ? `建议：${f.suggested_person_name}` : '未命名')
                   return (
-                    <div key={f.id} className="nas-face-card">
+                    <div key={f.id} className="nas-face-card" data-active={hover===f.id} onMouseEnter={()=>setHover(f.id)} onMouseLeave={()=>setHover('')}>
                       <div className="flex items-center gap-2.5">
                         {f.crop_url ? (
                           <img src={f.crop_url} alt="" className="w-12 h-12 rounded-full object-cover shrink-0 bg-gray-100" />
@@ -212,6 +266,10 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
                             <UserX size={15} />
                           </button>
                         )}
+                      </div>
+                      <div className="c-tools">
+                        {f.suggested_person_name && <button disabled={readOnly||!!busyFace} onClick={()=>assignFace(f,true)}>确认建议</button>}
+                        <button disabled={readOnly||!!busyFace} onClick={()=>background(f.id)}>标为路人</button>
                       </div>
                       <div className="flex gap-1.5 mt-2">
                         <input

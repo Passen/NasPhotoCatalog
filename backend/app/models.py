@@ -30,6 +30,7 @@ class FaceBox(BaseModel):
 class PhotoSummary(BaseModel):
     id: str
     file_name: str
+    rel_path: str = ""
     has_raw: bool = False
     use_raw: bool = False
     batch_name: str = ""
@@ -50,6 +51,7 @@ class PersonOut(BaseModel):
     name: str
     role_tag: str = ""
     cover_face_id: str | None = None
+    cover_locked: bool = False
     cover_url: str = ""
     face_count: int = 0
     confirmed_count: int = 0
@@ -83,11 +85,17 @@ class ImportRequest(BaseModel):
 class ExportRequest(BaseModel):
     folder: str = ""
     q: str = ""
+    date_from: str = ""
+    date_to: str = ""
     photo_ids: list[str] = Field(default_factory=list)
     batch_name: str = ""
     person_ids: list[str] = Field(default_factory=list)
+    person_mode: Literal["all", "any"] = "all"
+    only_raw: bool = False
     output_dir: str
     group_by_person: bool = False
+    preserve_structure: bool = False
+    file_format: Literal["both", "jpg", "raw"] = "both"
 
 
 class JobState(BaseModel):
