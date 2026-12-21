@@ -43,6 +43,10 @@ export const api = {
   syncConflicts: () => request<{ conflicts: SyncConflict[] }>('/api/system/sync/conflicts'),
   resolveConflict: (id: string, choice: 'keep_local' | 'keep_remote') =>
     post('/api/system/sync/conflicts/' + encodeURIComponent(id) + '/resolve', { choice }),
+  resolveAllConflicts: (choice: 'keep_local' | 'keep_remote') =>
+    post<{ resolved: number; resolution: string; choice: string }>('/api/system/sync/conflicts/resolve-all', { choice }),
+  getSystemStatus: () =>
+    request<{ busy: boolean; busy_writing?: boolean; job: JobState | null; transfer: SyncProgress; learning: LearningStatus }>('/api/system/status'),
   syncRevisions: () => request<{ revisions: SyncRevision[] }>('/api/system/sync/revisions'),
   rollbackRevision: (revision: number) => post('/api/system/sync/rollback', { revision }),
   publishCatalog: (planId?: string) =>
@@ -184,11 +188,17 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ source_person_id: sourceId, async_retrain }),
     }),
-  getPersonFaces: (id: string, limit = 0, offset = 0, signal?: AbortSignal) =>
-    request<FaceBox[]>(`/api/people/${id}/faces?limit=${limit}&offset=${offset}`, { signal }),
+  getPersonFaces: (id: string, limit = 0, offset = 0, source: '' | 'auto' | 'manual' = '', signal?: AbortSignal) => {
+    const sp = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+    if (source) sp.set('source', source)
+    return request<FaceBox[]>(`/api/people/${id}/faces?${sp.toString()}`, { signal })
+  },
   listPending: (limit = 80, offset = 0, signal?: AbortSignal) => request<PendingItem[]>(`/api/people/pending?limit=${limit}&offset=${offset}`, { signal }),
-  listBackgroundFaces: (limit = 80, offset = 0, signal?: AbortSignal) =>
-    request<BackgroundFacesPage>(`/api/people/background?limit=${limit}&offset=${offset}`, { signal }),
+  listBackgroundFaces: (limit = 80, offset = 0, q = '', signal?: AbortSignal) => {
+    const sp = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+    if (q.trim()) sp.set('q', q.trim())
+    return request<BackgroundFacesPage>(`/api/people/background?${sp.toString()}`, { signal })
+  },
   getClusterMergeCandidates: (signal?:AbortSignal) =>
     request<{candidates:MergeCandidate[]}>('/api/people/clusters/merge-candidates', {signal}),
   mergeClusters: (target_cluster_id:number, source_cluster_id:number, person_name='') =>

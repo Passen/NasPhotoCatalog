@@ -14,6 +14,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .config import config_manager
 from .routers import people, photos, system
+from .services import catalog, sync
 from .services.jobs import job_manager
 
 app = FastAPI(title="NasPhotoCatalog", version="3.0.0")
@@ -35,6 +36,19 @@ app.add_middleware(
 
 _write_lock = asyncio.Lock()
 _shutdown_hook = None
+_EXCLUSIVE_JOB_PATHS = frozenset({
+    "/api/photos/import",
+    "/api/photos/analyze-pending",
+    "/api/photos/export",
+    "/api/system/issues/audit",
+    "/api/system/issues/retry",
+    "/api/system/folders/scan",
+    "/api/system/folders/add",
+    "/api/system/folders/remove",
+    "/api/system/sync/run",
+    "/api/system/catalog/publish",
+    "/api/system/catalog/sync",
+})
 
 
 def register_shutdown_hook(fn):
@@ -71,6 +85,11 @@ async def catalog_access(request, call_next):
     ):
         return await call_next(request)
 
+    if path != "/api/system/open-folder" and (
+        sync.get_sync_progress().get("active") or catalog.get_transfer_progress().get("active")
+    ):
+        return JSONResponse({"detail": "正在执行 NAS 同步或传输，请稍候再操作"}, status_code=409)
+
     async with _write_lock:
         settings = config_manager.settings
         if settings.is_readonly and path not in {
@@ -80,8 +99,12 @@ async def catalog_access(request, call_next):
             "/api/system/open-folder",
         }:
             return JSONResponse({"detail": "当前工作站为只读模式"}, status_code=403)
-        if job_manager.busy() and path != "/api/system/open-folder":
-            return JSONResponse({"detail": "请等当前任务结束再操作"}, status_code=409)
+        if path != "/api/system/open-folder":
+            if path in _EXCLUSIVE_JOB_PATHS:
+                if job_manager.busy():
+                    return JSONResponse({"detail": "请等当前任务结束再操作"}, status_code=409)
+            elif job_manager.busy_writing():
+                return JSONResponse({"detail": "请等当前任务结束再操作"}, status_code=409)
         return await call_next(request)
 
 

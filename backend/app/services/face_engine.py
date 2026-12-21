@@ -383,97 +383,98 @@ class FaceEngine:
             else:
                 embeddings = [None] * len(aligned_faces)
 
-            results: list[dict[str, Any]] = []
-            used_face_ids: set[str] = set()
-            for (bbox, det_score, kps5), sharpness, emb in zip(raw_dets, sharp_values, embeddings):
-                x1, y1, x2, y2 = [float(v) for v in bbox]
-                bw, bh = x2 - x1, y2 - y1
-                nx, ny, nw, nh = x1 / w, y1 / h, bw / w, bh / h
+        # Release inference lock before CPU post-processing, cropping, resizing, and WebP disk I/O.
+        results: list[dict[str, Any]] = []
+        used_face_ids: set[str] = set()
+        for (bbox, det_score, kps5), sharpness, emb in zip(raw_dets, sharp_values, embeddings):
+            x1, y1, x2, y2 = [float(v) for v in bbox]
+            bw, bh = x2 - x1, y2 - y1
+            nx, ny, nw, nh = x1 / w, y1 / h, bw / w, bh / h
 
-                yaw, pitch = _estimate_pose_from_kps5(kps5)
+            yaw, pitch = _estimate_pose_from_kps5(kps5)
 
-                rel_size = min(nw, nh)
-                cx_norm = nx + nw * 0.5
-                cy_norm = ny + nh * 0.45
-                center_bonus = 1.0 - 0.35 * math.hypot(cx_norm - 0.5, cy_norm - 0.45)
-                pose_factor = max(0.15, 1.0 - abs(yaw) / 90.0)
-                sharp_factor = min(1.0, sharpness / 60.0)
-                size_factor = min(1.0, rel_size / 0.08)
-                salience = round(
-                    float(
-                        0.38 * size_factor
-                        + 0.28 * sharp_factor
-                        + 0.20 * det_score
-                        + 0.14 * pose_factor * center_bonus
-                    ),
-                    4,
-                )
+            rel_size = min(nw, nh)
+            cx_norm = nx + nw * 0.5
+            cy_norm = ny + nh * 0.45
+            center_bonus = 1.0 - 0.35 * math.hypot(cx_norm - 0.5, cy_norm - 0.45)
+            pose_factor = max(0.15, 1.0 - abs(yaw) / 90.0)
+            sharp_factor = min(1.0, sharpness / 60.0)
+            size_factor = min(1.0, rel_size / 0.08)
+            salience = round(
+                float(
+                    0.38 * size_factor
+                    + 0.28 * sharp_factor
+                    + 0.20 * det_score
+                    + 0.14 * pose_factor * center_bonus
+                ),
+                4,
+            )
 
-                qx, qy, qw, qh = int(round(nx * 50.0)), int(round(ny * 50.0)), int(round(nw * 50.0)), int(round(nh * 50.0))
-                ordinal = 0
-                while True:
-                    face_id = hashlib.sha256(f"{photo_id}:{qx}:{qy}:{qw}:{qh}:{ordinal}".encode("utf-8")).hexdigest()[:16]
-                    if face_id not in used_face_ids:
-                        used_face_ids.add(face_id)
-                        break
-                    ordinal += 1
-                pad = max(bw, bh) * 0.32
-                cx0 = max(0, int(round(x1 - pad)))
-                cy0 = max(0, int(round(y1 - pad * 1.15)))
-                cx1 = min(w, int(round(x2 + pad)))
-                cy1 = min(h, int(round(y2 + pad * 0.9)))
-                crop_rel = f"cache/faces/{face_id}.webp"
-                crop_img = img_bgr[cy0:cy1, cx0:cx1]
-                if crop_img.size > 0:
-                    crop_resized = cv2.resize(crop_img, (160, 160), interpolation=cv2.INTER_AREA)
-                    save_webp(crop_resized, library_dir / crop_rel, quality=85)
-                else:
-                    crop_rel = ""
+            qx, qy, qw, qh = int(round(nx * 50.0)), int(round(ny * 50.0)), int(round(nw * 50.0)), int(round(nh * 50.0))
+            ordinal = 0
+            while True:
+                face_id = hashlib.sha256(f"{photo_id}:{qx}:{qy}:{qw}:{qh}:{ordinal}".encode("utf-8")).hexdigest()[:16]
+                if face_id not in used_face_ids:
+                    used_face_ids.add(face_id)
+                    break
+                ordinal += 1
+            pad = max(bw, bh) * 0.32
+            cx0 = max(0, int(round(x1 - pad)))
+            cy0 = max(0, int(round(y1 - pad * 1.15)))
+            cx1 = min(w, int(round(x2 + pad)))
+            cy1 = min(h, int(round(y2 + pad * 0.9)))
+            crop_rel = f"cache/faces/{face_id}.webp"
+            crop_img = img_bgr[cy0:cy1, cx0:cx1]
+            if crop_img.size > 0:
+                crop_resized = cv2.resize(crop_img, (160, 160), interpolation=cv2.INTER_AREA)
+                save_webp(crop_resized, library_dir / crop_rel, quality=85)
+            else:
+                crop_rel = ""
 
-                results.append(
-                    {
-                        "id": face_id,
-                        "photo_id": photo_id,
-                        "x": round(nx, 5),
-                        "y": round(ny, 5),
-                        "w": round(nw, 5),
-                        "h": round(nh, 5),
-                        "landmarks": kps5.round(1).tolist(),
-                        "embedding": emb,
-                        "det_score": round(det_score, 4),
-                        "sharpness": round(sharpness, 2),
-                        "salience_score": salience,
-                        "yaw": yaw,
-                        "pitch": pitch,
-                        "crop_rel_path": crop_rel,
-                    }
-                )
+            results.append(
+                {
+                    "id": face_id,
+                    "photo_id": photo_id,
+                    "x": round(nx, 5),
+                    "y": round(ny, 5),
+                    "w": round(nw, 5),
+                    "h": round(nh, 5),
+                    "landmarks": kps5.round(1).tolist(),
+                    "embedding": emb,
+                    "det_score": round(det_score, 4),
+                    "sharpness": round(sharpness, 2),
+                    "salience_score": salience,
+                    "yaw": yaw,
+                    "pitch": pitch,
+                    "crop_rel_path": crop_rel,
+                }
+            )
 
-            max_sharp = max((f["sharpness"] for f in results), default=0.0)
-            for face in results:
-                face["is_background"] = not foreground_face(
-                    min(face["w"], face["h"]),
-                    max_rel,
-                    face["sharpness"],
-                    face["det_score"],
-                    face["yaw"],
-                    settings,
-                    max_sharpness=max_sharp,
-                )
-            if results and all(f["is_background"] for f in results):
-                best = max(results, key=lambda f: f["salience_score"])
-                yaw = abs(best["yaw"] or 0.0)
-                frontal_distant = (
-                    len(results) == 1
-                    and best["det_score"] >= 0.65
-                    and best["sharpness"] >= 20.0
-                    and yaw <= 35.0
-                )
-                if (
-                    (best["det_score"] >= 0.70 and best["sharpness"] >= 12.0 and yaw <= settings.passerby_max_yaw)
-                    or frontal_distant
-                ) and not is_defocused(min(best["w"], best["h"]), max_rel, best["sharpness"], max_sharp):
-                    best["is_background"] = False
+        max_sharp = max((f["sharpness"] for f in results), default=0.0)
+        for face in results:
+            face["is_background"] = not foreground_face(
+                min(face["w"], face["h"]),
+                max_rel,
+                face["sharpness"],
+                face["det_score"],
+                face["yaw"],
+                settings,
+                max_sharpness=max_sharp,
+            )
+        if results and all(f["is_background"] for f in results):
+            best = max(results, key=lambda f: f["salience_score"])
+            yaw = abs(best["yaw"] or 0.0)
+            frontal_distant = (
+                len(results) == 1
+                and best["det_score"] >= 0.65
+                and best["sharpness"] >= 20.0
+                and yaw <= 35.0
+            )
+            if (
+                (best["det_score"] >= 0.70 and best["sharpness"] >= 12.0 and yaw <= settings.passerby_max_yaw)
+                or frontal_distant
+            ) and not is_defocused(min(best["w"], best["h"]), max_rel, best["sharpness"], max_sharp):
+                best["is_background"] = False
 
-            results.sort(key=lambda r: r["x"])
-            return results
+        results.sort(key=lambda r: r["x"])
+        return results

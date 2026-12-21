@@ -104,12 +104,22 @@ def index_thumb(db: Database, photo_id: str, rel: str, thumb: np.ndarray) -> Non
 
 
 def _store(db, batch):
-    with db._lock, db._conn as conn:
-        conn.executemany(
-            """INSERT OR REPLACE INTO photo_visual_sigs(photo_id,thumb_sig,phash,dhash,vec)
-               SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM visible_photos WHERE id=?)""",
-            [(*entry, entry[0]) for entry in batch],
-        )
+    with db._lock:
+        started = not db._conn.in_transaction
+        try:
+            if started:
+                db._conn.execute("BEGIN IMMEDIATE")
+            db._conn.executemany(
+                """INSERT OR REPLACE INTO photo_visual_sigs(photo_id,thumb_sig,phash,dhash,vec)
+                   SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM visible_photos WHERE id=?)""",
+                [(*entry, entry[0]) for entry in batch],
+            )
+            if started:
+                db._conn.commit()
+        except BaseException:
+            if started and db._conn.in_transaction:
+                db._conn.rollback()
+            raise
 
 
 def _inventory(library: Path) -> dict[str, str]:

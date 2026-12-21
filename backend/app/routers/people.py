@@ -319,8 +319,22 @@ def merge_persons(target_person_id: str, req: MergeRequest) -> dict[str, Any]:
 
 
 @router.get("/{person_id}/faces")
-def get_person_faces(person_id: str, limit: int = 0, offset: int = 0) -> list[dict[str, Any]]:
+def get_person_faces(
+    person_id: str,
+    limit: int = 0,
+    offset: int = 0,
+    source: Literal["", "all", "auto", "manual"] = "",
+) -> list[dict[str, Any]]:
     db = runtime.db
+    params: list[Any] = [person_id]
+    source_clause = ""
+    if source in ("auto", "manual"):
+        source_clause = "AND f.assignment_source=?"
+        params.append(source)
+        order_clause = "f.confidence ASC, ph.captured_at DESC, f.id"
+    else:
+        order_clause = "CASE WHEN f.assignment_source='auto' THEN 0 ELSE 1 END, f.confidence ASC, ph.captured_at DESC, f.id"
+    params.extend([limit if limit > 0 else -1, max(0, offset)])
     rows = db.fetchall(
         f"""
         SELECT {_FACE_LIGHT_COLS}, p1.name AS person_name, ph.file_name AS photo_file_name,
@@ -328,10 +342,10 @@ def get_person_faces(person_id: str, limit: int = 0, offset: int = 0) -> list[di
         FROM faces f
         LEFT JOIN persons p1 ON f.person_id=p1.id
         JOIN photos ph ON f.photo_id=ph.id AND ph.archived=0
-        WHERE f.person_id=? AND f.is_background=0
-        ORDER BY CASE WHEN f.assignment_source='auto' THEN 0 ELSE 1 END, f.confidence ASC, ph.captured_at DESC, f.id LIMIT ? OFFSET ?
+        WHERE f.person_id=? AND f.is_background=0 {source_clause}
+        ORDER BY {order_clause} LIMIT ? OFFSET ?
         """,
-        (person_id, limit if limit > 0 else -1, max(0, offset)),
+        tuple(params),
     )
     out = []
     for r in rows:
@@ -345,15 +359,30 @@ def get_person_faces(person_id: str, limit: int = 0, offset: int = 0) -> list[di
 
 
 @router.get("/background")
-def list_background_faces(limit: int = Query(80, ge=1, le=200), offset: int = Query(0, ge=0)) -> dict[str, Any]:
+def list_background_faces(
+    limit: int = Query(80, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    q: str = "",
+) -> dict[str, Any]:
     """List hidden/passerby faces that have crops so users can inspect and recover accidental markings."""
     db = runtime.db
+    q_clean = q.strip()
+    filter_sql = ""
+    filter_params: list[Any] = []
+    if q_clean:
+        like = "%" + q_clean.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+        filter_sql = (
+            " AND (ph.file_name LIKE ? ESCAPE '!' OR ph.rel_dir LIKE ? ESCAPE '!' "
+            "OR ph.batch_name LIKE ? ESCAPE '!' OR ph.captured_at LIKE ? ESCAPE '!')"
+        )
+        filter_params = [like, like, like, like]
     total = int(
         (
             db.fetchone(
-                """SELECT COUNT(*) AS c FROM faces f INDEXED BY idx_faces_bg
-                   JOIN photos p ON p.id=f.photo_id AND p.archived=0
-                   WHERE f.is_background=1 AND f.crop_rel_path != ''"""
+                f"""SELECT COUNT(*) AS c FROM faces f INDEXED BY idx_faces_bg_salience
+                    JOIN photos ph ON ph.id=f.photo_id AND ph.archived=0
+                    WHERE f.is_background=1 AND f.crop_rel_path != ''{filter_sql}""",
+                tuple(filter_params),
             )
             or {"c": 0}
         )["c"]
@@ -361,13 +390,13 @@ def list_background_faces(limit: int = Query(80, ge=1, le=200), offset: int = Qu
     rows = db.fetchall(
         f"""
         SELECT {_FACE_LIGHT_COLS}, ph.file_name AS photo_file_name, ph.captured_at AS photo_captured_at
-        FROM faces f INDEXED BY idx_faces_bg
+        FROM faces f INDEXED BY idx_faces_bg_salience
         JOIN photos ph ON f.photo_id=ph.id AND ph.archived=0
-        WHERE f.is_background=1 AND f.crop_rel_path != ''
+        WHERE f.is_background=1 AND f.crop_rel_path != ''{filter_sql}
         ORDER BY f.salience_score DESC, f.id ASC
         LIMIT ? OFFSET ?
         """,
-        (limit, offset),
+        (*filter_params, limit, offset),
     )
     items = []
     for r in rows:
@@ -440,11 +469,15 @@ def list_clusters(
         start += bisect_right(groups, -2, key=lambda pair: -pair[1])
     page = groups[start:min(end, start + limit) if limit > 0 else end]
     result = []
-    meta = {}
-    for i, (cid, size) in enumerate(page):
-        if i % 400 == 0:
-            meta = review.enrich_cluster_metadata(db, [c for c, _ in page[i:i+400]])
-        rows = db.fetchall(
+    if not page:
+        return result
+    meta: dict[int, dict[str, Any]] = {}
+    for start_i in range(0, len(page), 400):
+        meta.update(review.enrich_cluster_metadata(db, [c for c, _ in page[start_i:start_i + 400]]))
+    samples_by_cid: dict[int, list[dict[str, Any]]] = {}
+    if len(page) == 1:
+        cid = page[0][0]
+        samples_by_cid[cid] = db.fetchall(
             f"""
             WITH samples AS MATERIALIZED (
                 SELECT f.id {scan} AND f.cluster_id=?
@@ -455,6 +488,40 @@ def list_clusters(
             """,
             (cid, sample_limit),
         )
+    else:
+        small_cids = [cid for cid, size in page if size <= sample_limit]
+        large_cids = [cid for cid, size in page if size > sample_limit]
+        for start_i in range(0, len(small_cids), 400):
+            chunk = small_cids[start_i:start_i + 400]
+            ph = ",".join("?" for _ in chunk)
+            batch_rows = db.fetchall(
+                f"""
+                WITH samples AS MATERIALIZED (
+                    SELECT f.id {scan} AND f.cluster_id IN ({ph})
+                )
+                SELECT {_FACE_LIGHT_COLS} FROM samples CROSS JOIN faces f ON f.id=samples.id
+                ORDER BY f.salience_score DESC, f.id ASC
+                """,
+                tuple(chunk),
+            )
+            for r in batch_rows:
+                bucket = samples_by_cid.setdefault(int(r["cluster_id"]), [])
+                if len(bucket) < sample_limit:
+                    bucket.append(r)
+        for cid in large_cids:
+            samples_by_cid[cid] = db.fetchall(
+                f"""
+                WITH samples AS MATERIALIZED (
+                    SELECT f.id {scan} AND f.cluster_id=?
+                    ORDER BY f.salience_score DESC, f.id ASC LIMIT ?
+                )
+                SELECT {_FACE_LIGHT_COLS} FROM samples CROSS JOIN faces f ON f.id=samples.id
+                ORDER BY f.salience_score DESC, f.id ASC
+                """,
+                (cid, sample_limit),
+            )
+    for cid, size in page:
+        rows = samples_by_cid.get(cid)
         if rows and cid in meta:
             result.append(ClusterOut(cluster_id=cid, face_count=size, photo_count=meta[cid]["photo_count"],
                                      date_span=meta[cid]["date_span"],

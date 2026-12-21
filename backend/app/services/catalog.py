@@ -308,9 +308,10 @@ def _prepare(db: Database, settings: AppSettings, stage):
     changed: dict[str, tuple[Path | None, list[Any]]] = {}
     wanted: set[str] = set()
     media_bytes = 0
-    with closing(sqlite3.connect(db.db_path)) as conn, gzip.GzipFile(
+    with closing(sqlite3.connect(db.db_path, timeout=15.0)) as conn, gzip.GzipFile(
         fileobj=stage, mode="wb", compresslevel=5, mtime=0
     ) as out:
+        conn.execute("PRAGMA busy_timeout=15000")
         conn.execute("BEGIN")
         for table in TABLES:
             columns = _STORED[table]

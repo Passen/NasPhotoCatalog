@@ -6,6 +6,7 @@ from copy import deepcopy
 from functools import wraps
 import threading
 import uuid
+from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -333,6 +334,8 @@ def _reading(method):
 
 
 class Database:
+    _QUERY_CACHE_MAX = 128
+
     def __init__(self, library_dir: Path) -> None:
         self.library_dir = Path(library_dir)
         self.library_dir.mkdir(parents=True, exist_ok=True)
@@ -351,7 +354,7 @@ class Database:
         self.cluster_labels: dict[tuple, np.ndarray] = {}
         self.media_hashes: dict[Path, tuple[tuple[int, ...], list]] = {}
         self.visual_cache: dict[Any, Any] = {}
-        self._query_cache: dict[str, tuple[tuple[int, int], Any]] = {}
+        self._query_cache: OrderedDict[str, tuple[tuple[int, int], Any]] = OrderedDict()
         self._query_cache_lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=15.0)
         self._conn.row_factory = sqlite3.Row
@@ -433,6 +436,21 @@ class Database:
             """CREATE INDEX IF NOT EXISTS idx_faces_unassigned_cluster_cover
                ON faces(cluster_id, salience_score DESC, id, photo_id)
                WHERE is_background=0 AND assignment_source='unassigned' AND cluster_id IS NOT NULL"""
+        )
+        self._conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_faces_bg_salience
+               ON faces(is_background, salience_score DESC, id)
+               WHERE is_background=1 AND crop_rel_path != ''"""
+        )
+        self._conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_faces_suggested_conf
+               ON faces(assignment_source, confidence DESC, id)
+               WHERE is_background=0 AND assignment_source='suggested'"""
+        )
+        self._conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_faces_person_source_conf
+               ON faces(person_id, is_background, assignment_source, confidence ASC, id)
+               WHERE person_id IS NOT NULL AND is_background=0"""
         )
         # Zero-rescan backfill for normalized rel_dir (500k-scale folder filtering & directory_counts)
         need_rel_backfill = added_rel_dir or (
@@ -586,12 +604,16 @@ class Database:
         with self._query_cache_lock:
             hit = self._query_cache.get(key)
             if hit is not None and hit[0] == token:
+                self._query_cache.move_to_end(key)
                 return hit[1] if immutable else deepcopy(hit[1])
         value = fn(conn)
         with self._query_cache_lock:
             # Verify no write raced during computation
             if self.data_token(conn) == token:
                 self._query_cache[key] = (token, value if immutable else deepcopy(value))
+                self._query_cache.move_to_end(key)
+                while len(self._query_cache) > self._QUERY_CACHE_MAX:
+                    self._query_cache.popitem(last=False)
         return value
 
     def has_archived_photos(self, conn: sqlite3.Connection | None = None) -> bool:

@@ -4,9 +4,11 @@ import base64
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
@@ -104,6 +106,7 @@ def _index_nas_pair_fast(
     batch_name: str,
     changed: set[str] | None = None,
     scope: Path | None = None,
+    known_stamp: str | None = None,
 ) -> tuple[str, bool, bool]:
     """Phase 1: fast index + thumbnail with zero AI inference."""
     primary = jpg_path if jpg_path is not None else raw_path
@@ -115,7 +118,7 @@ def _index_nas_pair_fast(
 
     jpg_rel = jpg_path.relative_to(root).as_posix() if jpg_path else ""
     raw_rel = raw_path.relative_to(root).as_posix() if raw_path else ""
-    stamp = signature(jpg_path, raw_path)
+    stamp = known_stamp if known_stamp is not None else signature(jpg_path, raw_path)
     known = db.fetchone(
         "SELECT id, scanned FROM visible_photos WHERE jpg_rel_path=? AND raw_rel_path=? AND source_signature=?",
         (jpg_rel, raw_rel, stamp),
@@ -124,9 +127,22 @@ def _index_nas_pair_fast(
         return known["id"], False, not bool(known["scanned"])
 
     buf = None
+    primary_mtime: float | None = None
     if jpg_rel and primary.suffix.lower() in JPG_EXTS:
-        st = primary.stat()
-        if st.st_size <= 64 * 1024 * 1024:
+        primary_size: int | None = None
+        if known_stamp is not None:
+            try:
+                parsed_stamps = json.loads(known_stamp)
+                if isinstance(parsed_stamps, list) and len(parsed_stamps) == 2 and isinstance(parsed_stamps[0], list) and len(parsed_stamps[0]) == 2:
+                    primary_size = int(parsed_stamps[0][0])
+                    primary_mtime = int(parsed_stamps[0][1]) / 1e9
+            except (TypeError, ValueError):
+                primary_size = None
+        if primary_size is None:
+            st = primary.stat()
+            primary_size = st.st_size
+            primary_mtime = st.st_mtime
+        if primary_size <= 64 * 1024 * 1024:
             buf = primary.read_bytes()
     digest = hashlib.sha256(buf).hexdigest() if buf is not None else sha256_file(primary)
     if stamp != signature(jpg_path, raw_path):
@@ -178,7 +194,7 @@ def _index_nas_pair_fast(
         )
         return photo_id, False, not bool(previous["scanned"])
 
-    cap_dt = extract_capture_time_from_bytes(buf, st.st_mtime) if buf is not None else extract_capture_time(primary)
+    cap_dt = extract_capture_time_from_bytes(buf, primary_mtime) if buf is not None else extract_capture_time(primary)
     use_raw = not jpg_rel
     decode_path = raw_path if use_raw else jpg_path
     assert decode_path is not None
@@ -189,7 +205,7 @@ def _index_nas_pair_fast(
     thumb_rel = f"cache/thumbs/{photo_id[:16]}.webp"
     save_webp(thumb, lib_dir / thumb_rel, quality=84)
 
-    if stamp != signature(jpg_path, raw_path):
+    if buf is None and stamp != signature(jpg_path, raw_path):
         raise ValueError("原片在扫描期间发生变化，请重新扫描")
 
     record: dict[str, Any] = {
@@ -235,7 +251,19 @@ def _analyze_nas_photo(photo_id: str, future=None) -> int:
     db, settings, lib_dir, row, src, det_img = frame
     faces = runtime.face_engine.detect_and_analyze(det_img, photo_id, lib_dir, settings)
     try:
-        if indexed_source(Path(settings.photo_root), row) != src:
+        # Fast direct stat against verified source_signature avoids a redundant SMB resolve(strict=True) roundtrip.
+        unchanged = False
+        try:
+            stamps = json.loads(row.get("source_signature") or "[]")
+            if isinstance(stamps, list) and len(stamps) == 2:
+                root = Path(settings.photo_root)
+                comp_idx = 1 if (row.get("raw_rel_path") and src == root / row["raw_rel_path"]) else 0
+                expected = stamps[comp_idx]
+                cur_st = src.stat()
+                unchanged = isinstance(expected, list) and [cur_st.st_size, cur_st.st_mtime_ns] == expected
+        except (OSError, TypeError, ValueError):
+            unchanged = False
+        if not unchanged and indexed_source(Path(settings.photo_root), row) != src:
             raise FileNotFoundError("原片在识别期间发生变化，请重新扫描")
         db.insert_faces(photo_id, faces, scanned=True)
     except Exception:
@@ -335,6 +363,22 @@ def _decode_cursor(token: str) -> tuple[str, str, str]:
         raise HTTPException(400, "Invalid cursor") from exc
 
 
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$")
+
+
+def _validate_date_param(val: str) -> str:
+    s = val.strip()
+    if not s:
+        return ""
+    if not _DATE_RE.match(s):
+        raise HTTPException(400, "日期格式无效，请使用 YYYY-MM-DD")
+    try:
+        datetime.strptime(s[:10], "%Y-%m-%d")
+    except ValueError as exc:
+        raise HTTPException(400, "日期格式无效，请使用 YYYY-MM-DD") from exc
+    return s
+
+
 @router.get("")
 def list_photos(
     batch: str = "",
@@ -354,6 +398,9 @@ def list_photos(
     db = runtime.db
     conds = ["1=1"]
     params: list[Any] = []
+
+    date_from = _validate_date_param(date_from)
+    date_to = _validate_date_param(date_to)
 
     if batch:
         conds.append("p.batch_name=?")
@@ -746,8 +793,14 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
                 break
             fname = (jpg_p or raw_p).name  # type: ignore
             paths = (jpg_p, raw_p)
+            has_all_stamps = all((p is None or p in stamps) for p in paths)
+            pair_stamp = (
+                json.dumps([list(stamps[p]) if p is not None else None for p in paths], separators=(",", ":"))
+                if has_all_stamps
+                else None
+            )
             known = previous.get(tuple(p.relative_to(root).as_posix() if p else "" for p in paths))
-            if known and known["source_signature"] == json.dumps([stamps.get(p) for p in paths], separators=(",", ":")):
+            if known and pair_stamp is not None and known["source_signature"] == pair_stamp:
                 seen.add(known["id"])
                 touched.add(known["batch_name"])
                 skipped += 1
@@ -775,7 +828,9 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
                 if not req.batch_name.strip():
                     relative = (jpg_p or raw_p).parent.relative_to(root)  # type: ignore
                     event = relative.as_posix() if relative.parts else (root.name or root.drive.split("\\")[-1] or "图库根目录")
-                photo_id, is_new, needs_scan = _index_nas_pair_fast(jpg_p, raw_p, event, changed, folder)
+                photo_id, is_new, needs_scan = _index_nas_pair_fast(
+                    jpg_p, raw_p, event, changed, folder, pair_stamp
+                )
                 touched.add(event)
                 seen.add(photo_id)
                 primary_p = jpg_p if jpg_p is not None else raw_p

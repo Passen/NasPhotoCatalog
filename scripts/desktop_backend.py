@@ -72,6 +72,26 @@ def main() -> int:
     config = uvicorn.Config(app, host="127.0.0.1", port=actual_port, access_log=False, log_level="warning")
     server = uvicorn.Server(config)
 
+    def cancel_background_work() -> None:
+        try:
+            from app.services import catalog, sync
+            if sync.get_sync_progress().get("active"):
+                sync.cancel_sync()
+            if catalog.get_transfer_progress().get("active"):
+                catalog.cancel_transfer()
+        except Exception:
+            pass
+        try:
+            for job in job_manager.list_recent(limit=200):
+                if job.status in ("queued", "running"):
+                    job_manager.cancel(job.id)
+        except Exception:
+            pass
+        try:
+            face_learner_scheduler.cancel_for(None)
+        except Exception:
+            pass
+
     def request_shutdown() -> None:
         server.should_exit = True
 
@@ -85,6 +105,7 @@ def main() -> int:
                     pass
             except Exception:
                 pass
+            cancel_background_work()
             server.should_exit = True
 
         threading.Thread(target=watch_stdin, name="stdin-shutdown", daemon=True).start()
@@ -107,11 +128,11 @@ def main() -> int:
         server.run(sockets=[sock])
     finally:
         try:
-            deadline = time.monotonic() + 3
+            cancel_background_work()
+            deadline = time.monotonic() + 8.0
             while job_manager.busy() and time.monotonic() < deadline:
                 time.sleep(0.05)
-            face_learner_scheduler.cancel_for(None)
-            face_learner_scheduler.wait_idle(3.0)
+            face_learner_scheduler.wait_idle(max(0.5, deadline - time.monotonic()))
         except Exception:
             pass
         try:

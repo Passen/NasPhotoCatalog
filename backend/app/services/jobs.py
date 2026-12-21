@@ -7,6 +7,9 @@ from typing import Any, Callable
 from ..models import JobState
 
 
+_READONLY_JOB_KINDS = frozenset({"export", "audit_issues"})
+
+
 class JobManager:
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -84,6 +87,13 @@ class JobManager:
     def busy(self) -> bool:
         with self._lock:
             return any(j.status in ("running", "queued") for j in self._jobs.values())
+
+    def busy_writing(self) -> bool:
+        with self._lock:
+            return any(
+                j.status in ("running", "queued") and j.kind not in _READONLY_JOB_KINDS
+                for j in self._jobs.values()
+            )
 
     def get(self, job_id: str) -> JobState | None:
         with self._lock:

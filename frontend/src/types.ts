@@ -275,3 +275,12 @@ export interface PhotoPage {
   next_cursor?: string | null
   has_more?: boolean
 }
+
+declare global {
+  interface Window {
+    desktopApi?: {
+      isDesktop?: boolean
+      minimizeToTray?: () => void
+    }
+  }
+}

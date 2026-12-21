@@ -11,9 +11,10 @@ import json
 import os
 import struct
 import tempfile
+import threading
 import uuid
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 import numpy as np
 
@@ -22,7 +23,7 @@ PACK_MAX_BYTES = 32 * 1024 * 1024
 _ENTRY_HDR = struct.Struct("<H64sI")  # key_len, sha256_ascii(64), data_len
 
 
-def _atomic_write(path: Path, data: bytes) -> None:
+def _atomic_write(path: Path, data: bytes | bytearray | memoryview) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".npc-", suffix=".tmp", delete=False) as tmp:
         pending = Path(tmp.name)
@@ -61,7 +62,7 @@ def write_media_packs(
         pack_id = f"pack-{uuid.uuid4().hex[:12]}"
         pack_path = packs_dir / f"{pack_id}.npcp"
         idx_path = packs_dir / f"{pack_id}.idx.json"
-        _atomic_write(pack_path, bytes(buf))
+        _atomic_write(pack_path, buf)
         for k, meta in cur_entries.items():
             meta["pack"] = pack_id
             index[k] = meta
@@ -90,6 +91,7 @@ def write_media_packs(
     return pack_ids, index
 
 
+_PACK_INDEX_LOCK = threading.Lock()
 _PACK_INDEX_CACHE: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
 
 
@@ -100,7 +102,8 @@ def load_pack_index(packs_dir: Path, pack_ids: Iterable[str]) -> dict[str, dict[
         if not isinstance(pid, str) or not pid.replace("-", "").isalnum():
             raise ValueError("无效的媒体包编号")
         cache_key = (root_key, pid)
-        cached = _PACK_INDEX_CACHE.get(cache_key)
+        with _PACK_INDEX_LOCK:
+            cached = _PACK_INDEX_CACHE.get(cache_key)
         if cached is None:
             idx_path = packs_dir / f"{pid}.idx.json"
             if not idx_path.is_file():
@@ -112,9 +115,10 @@ def load_pack_index(packs_dir: Path, pack_ids: Iterable[str]) -> dict[str, dict[
                 if meta.get("pack") != pid or not 0 < int(meta["length"]) <= 4194304:
                     raise ValueError("媒体包索引无效")
                 validated[key] = meta
-            if len(_PACK_INDEX_CACHE) >= 512:
-                _PACK_INDEX_CACHE.clear()
-            _PACK_INDEX_CACHE[cache_key] = validated
+            with _PACK_INDEX_LOCK:
+                if len(_PACK_INDEX_CACHE) >= 512:
+                    _PACK_INDEX_CACHE.clear()
+                _PACK_INDEX_CACHE[cache_key] = validated
             cached = validated
         merged.update(cached)
     return merged
@@ -140,12 +144,12 @@ def read_from_pack(packs_dir: Path, meta: dict[str, Any]) -> bytes:
     return data
 
 
-def unpack_keys_from_packs(
+def iter_unpack_keys_from_packs(
     packs_dir: Path,
     pack_entries: dict[str, dict[str, Any]],
     wanted_keys: Iterable[str],
-) -> dict[str, bytes]:
-    """Batch-read keys grouped by pack file (one open + sequential seeks per pack) with SHA-256 verify."""
+) -> Iterator[tuple[str, bytes]]:
+    """Stream-read keys grouped by pack file (one open + sequential seeks per pack) with SHA-256 verify."""
     by_pack: dict[str, list[tuple[int, int, str, str]]] = {}
     for key in wanted_keys:
         meta = pack_entries.get(key)
@@ -154,10 +158,10 @@ def unpack_keys_from_packs(
         pid = str(meta["pack"])
         by_pack.setdefault(pid, []).append((int(meta["offset"]), int(meta["length"]), str(meta["sha256"]), key))
 
-    out: dict[str, bytes] = {}
-    for pid, items in by_pack.items():
+    for pid in sorted(by_pack):
         if "/" in pid or "\\" in pid or ".." in pid:
             raise ValueError("无效的媒体包编号")
+        items = by_pack[pid]
         items.sort(key=lambda t: t[0])
         pack_path = packs_dir / f"{pid}.npcp"
         with pack_path.open("rb") as f:
@@ -168,8 +172,16 @@ def unpack_keys_from_packs(
                 data = f.read(length)
                 if len(data) != length or hashlib.sha256(data).hexdigest() != sha:
                     raise ValueError(f"媒体包内容校验失败: {key}")
-                out[key] = data
-    return out
+                yield key, data
+
+
+def unpack_keys_from_packs(
+    packs_dir: Path,
+    pack_entries: dict[str, dict[str, Any]],
+    wanted_keys: Iterable[str],
+) -> dict[str, bytes]:
+    """Batch-read keys grouped by pack file (one open + sequential seeks per pack) with SHA-256 verify."""
+    return dict(iter_unpack_keys_from_packs(packs_dir, pack_entries, wanted_keys))
 
 
 # ---------------- Optional Model-Fingerprinted float16 Embeddings Shards ----------------

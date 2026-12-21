@@ -111,6 +111,20 @@
 - **阶段 5 · P2 专业体验升级**：
   - 顶栏接入 Sync v3 实时进度条（已传输 MB + 速率 MB/s + 一键取消）；人类可读冲突裁决弹窗（人脸头像 + 照片文件名 + 中文动作说明）；首次引导页首推「直接从 NAS 同步现有图库（免重扫）」；设置页明示隐私策略与一键清理 NAS 历史向量包；导出弹窗实时显示预估数/体积/磁盘余量且勾选照片时顶部按钮优先「导出已选 (N)」；照片网格新增「年→月」时间轴快速跳转与额外筛选一键清空条；人物页新增「已隐藏路人」恢复页签与标路人/纠错一键「撤销」通知；大图预览支持自动跨页加载（`onLoadMore`）与 O(page) `Set` 去重追加。
 
+### 里程碑 7 · 开发者全栈代码审查整改（性能与 I/O 优化 + UX 深度打磨 + 桌面壳加固 · 2026-12-21）
+- **后端性能、存储与同步修复**：
+  - **v3 增量同步缩略图路径一致与按包聚合读取**：修复增量拉取误写 64 位孤儿缩略图导致离线破图与二次 SMB 回退的问题（严格复用 `photo.upsert` 的 16 位 `thumb_rel_path` 并兼容旧 64 位文件兜底）；`MediaStore.put_local()` 改用同目录临时文件原子替换（去除每文件建/删临时子目录）；首次同步改单次本地清点 + 按 `(pack, offset)` 聚合顺序读取 `.npcp`；`_PACK_INDEX_CACHE` 加互斥锁、`write_media_packs` 去 32 MB 拷贝；增量推送提供真实进度计数与字节预算；自动检查点批次阈值调至 `>= 500` 张，`face_feedback` 批量校验写入。
+  - **零磁盘读 304 快速 ETag 与只读任务写锁解耦**：`MediaStore.read_with_etag()` 对本地文件使用 `stat` 轻量 ETag、对 `catalog_media` 优先查 `sha256` 列，304 命中零读盘/零读 BLOB；`media.py` 调整为 `private, max-age=60, must-revalidate`；`JobManager.busy_writing()` 将 `export`/`audit_issues` 与人物编辑解耦，导出期间不再锁死人物工作区；活跃同步/传输期间对写接口直接快返 `409`；`catalog._prepare` 补齐 `timeout=15.0` / `busy_timeout=15000`。
+  - **导出预估 SQL 聚合与数据库防膨胀**：`estimate_export()` 改轻量列查询 + SQL `GROUP BY` 统计人数（零 `get_faces_for_photos` 加载），支持 `>900` 张 `photo_ids` 分块查询；`group_by_person=True` 将未命名照片归入 `未命名/` 子目录并去除逐文件临时目录；`Database._query_cache` 升级为 128 槽有界 LRU；新增 3 个零重扫部分排序索引（`idx_faces_bg_salience`、`idx_faces_suggested_conf`、`idx_faces_person_source_conf`）；缓存 `/api/system/info` 聚合计数；批量合并候选 `cluster_rejections` 单次预取；`FaceEngine` 推理后释放锁再写裁图；`cluster_unknowns()` 支持 `cancel_ev` 中断、`BackgroundFaceLearner` 默认防抖调整为 2.5s 且仅刷新受影响人物封面；`PreviewImageCache` 增设单飞去重（singleflight）；新增 `POST /api/system/sync/conflicts/resolve-all`、人物冲突人类可读中文摘要、`GET /api/people/background?q=` 搜索与 `GET /api/people/{id}/faces?source=` 来源筛选。
+- **前端 UX 与交互升级**：
+  - 导出/审计期间解耦人物工作区锁定；在「人物」页导出自动跟随选中人物，零筛选全库导出增加琥珀色警告；切换页签保留画廊滚动位置与已加载数据；后台学习轮询改用轻量 `/api/system/status`；底部状态栏补充耗时/ETA 与「查看失败详情」弹窗；顶栏新增搜索补全与桌面端「最小化到托盘」入口。
+  - 画廊支持向下滚动自动加载（保留 `button.more` 兼容）、`Ctrl+点击` 与「批量选择」模式、修复单年时间轴隐藏与重点击年份不取消；侧边栏目录树与人物搜索增加防抖。
+  - 大图预览器新增高清加载胶囊、±1 预取防抖与取消、鼠标指针中心缩放、`+`/`-`/`0`/`Space` 快捷键、看图顺手勾选、复制相对路径、点击人脸框聚焦输入及「显示路人」直接找回前景。
+  - 人物工作台新增高频组「整组标为路人」与大组后台归类提示、待确认快捷键（`Y`/`N`/`B`/`←`/`→`）+ 行内改归他人 + 确认/剔除撤销、核对页来源筛选 + 批量剔除/标路人 + 可搜索合并输入与确认弹窗、已隐藏路人关键词搜索、设置页 NAS 路径浏览按钮 + 红/绿消息分离 + AI 阈值说明与「恢复默认值」、冲突弹窗批量裁决。
+- **桌面壳、选目录与文档加固**：
+  - `desktop/main.js` 去除硬编码开发机路径、改为异步 2 MB 轮转日志、新增输入框右键复制粘贴菜单与 `Ctrl + +/-/0` 缩放、关闭卡顿提供「最小化到托盘 / 强制停止并退出 / 取消」三选一并延长安全退出窗口至 10s（`desktop_backend.py` 延长至 8s 并先统一取消后台任务）；`folder_picker.py` 增强辅助置顶窗口定位；同步更新 `README.md` 与 `build_desktop.py` 说明。
+- **验证**：`pytest` **130/130 通过**（含新增 `test_perf_ux_fixes.py` 10 项）、`tsc --noEmit` & Vite 构建 0 错误、Playwright `nas.cjs` 6/6 通过、`build_reader.py --dry-run` 与 Electron `--smoke-test` 通过。
+
 ---
 
 ## 五、全量实测基准与验证汇总（2026-12-21）

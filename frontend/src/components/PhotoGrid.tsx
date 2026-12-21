@@ -5,12 +5,13 @@ import type { PhotoSummary } from '../types'
 type GridProps = {
   selected:Set<string>
   pick:(i:number,range:boolean)=>void
+  selectMode?: boolean
   photos: PhotoSummary[]
   onOpen: (index: number) => void
   onReveal?: (photo: PhotoSummary) => void
 }
 
-export function PhotoGrid({ selected,pick,photos, onOpen, onReveal }: GridProps) {
+export function PhotoGrid({ selected, pick, selectMode = false, photos, onOpen, onReveal }: GridProps) {
   const grid=React.useRef<HTMLDivElement>(null)
   const virtual=photos.length>200
   const [windowRows,setRows]=React.useState({start:0,end:100,top:0,bottom:0})
@@ -44,7 +45,7 @@ export function PhotoGrid({ selected,pick,photos, onOpen, onReveal }: GridProps)
   },[virtual,photos.length])
   const {start,end,top,bottom}=windowRows
   return (
-    <div ref={grid} className="photo-grid" style={virtual?{paddingTop:top,paddingBottom:bottom,overflowAnchor:'none'}:undefined}>
+    <div ref={grid} className={selectMode ? 'photo-grid select-mode' : 'photo-grid'} style={virtual?{paddingTop:top,paddingBottom:bottom,overflowAnchor:'none'}:undefined}>
       {(virtual?photos.slice(start,end):photos).map((photo, i) => {
         const index=virtual?start+i:i
         const people = photo.person_names.join('、')
@@ -53,7 +54,22 @@ export function PhotoGrid({ selected,pick,photos, onOpen, onReveal }: GridProps)
         return (
           <article data-pick={selected.has(photo.id)?'P':undefined} key={photo.id} className="photo-tile">
             <div className="photo-frame">
-              <button className="photo-open" type="button" onClick={() => onOpen(index)} title={detail}>
+              <button
+                className="photo-open"
+                type="button"
+                onClick={(e) => {
+                  if (e.ctrlKey || e.metaKey) {
+                    e.preventDefault()
+                    pick(index, false)
+                  } else if (selectMode || (e.shiftKey && selected.size > 0)) {
+                    e.preventDefault()
+                    pick(index, e.shiftKey)
+                  } else {
+                    onOpen(index)
+                  }
+                }}
+                title={detail}
+              >
                 <img
                   src={photo.thumb_url}
                   alt={photo.file_name}

@@ -74,6 +74,7 @@ interface ExportModalProps {
   query?: string
   selectedPersonIds: string[]
   persons: PersonOut[]
+  libraryTotal?: number
   onClose: () => void
   onJobStarted: (job: JobState) => void
 }
@@ -85,6 +86,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   query = '',
   selectedPersonIds,
   persons,
+  libraryTotal,
   onClose,
   onJobStarted,
 }) => {
@@ -98,6 +100,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     try { return localStorage.getItem('npc_last_export_dir') || '' }
     catch { return '' }
   })
+  const [debouncedOutputDir, setDebouncedOutputDir] = useState(outputDir)
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedOutputDir(outputDir), 500)
+    return () => window.clearTimeout(timer)
+  }, [outputDir])
   const [groupByPerson, setGroupByPerson] = useState(false)
   const [useHardlinks, setUseHardlinks] = useState(false)
   const [est, setEst] = useState<ExportEstimate | null>(null)
@@ -109,12 +116,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     selectedPersonIds.length > 0 && `人物：${persons.filter((p) => selectedPersonIds.includes(p.id)).map((p) => p.name).join(personMode==='any'?' 或 ':' + ')}`,
     query && `搜索「${query}」`,
   ].filter(Boolean).join(' · ')
+  const isFullLibrary = !explicit && !scope
 
   useEffect(() => {
     const ctrl = new AbortController()
     const timer = window.setTimeout(() => {
       api.estimateExport({
-        output_dir: outputDir.trim(),
+        output_dir: debouncedOutputDir.trim(),
         folder: explicit ? '' : folder,
         q: explicit ? '' : query,
         photo_ids: single ? [single.id] : resultIds ?? [],
@@ -127,7 +135,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       }, ctrl.signal).then(setEst).catch(() => {})
     }, 150)
     return () => { window.clearTimeout(timer); ctrl.abort() }
-  }, [outputDir, explicit, folder, query, single, resultIds, selectedPersonIds, groupByPerson, structure, format, useHardlinks, dateFrom, dateTo, personMode, onlyRaw])
+  }, [debouncedOutputDir, explicit, folder, query, single, resultIds, selectedPersonIds, groupByPerson, structure, format, useHardlinks, dateFrom, dateTo, personMode, onlyRaw])
 
   const fmtSize = (b: number) => b >= 1073741824 ? (b / 1073741824).toFixed(2) + ' GB' : (b / 1048576).toFixed(1) + ' MB'
 
@@ -165,6 +173,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           <button onClick={onClose} aria-label="关闭" className="icon-control"><X size={18} /></button>
         </div>
         <div className="p-5 space-y-4 text-sm">
+          {isFullLibrary && (
+            <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900 font-medium">
+              注意：当前未选择任何目录或人物筛选，将导出{(est?.eligible_photos ?? libraryTotal) ? `全部 ${(est?.eligible_photos ?? libraryTotal ?? 0).toLocaleString()} 张照片` : '图库全部照片'}
+            </div>
+          )}
           <div className="bg-gray-100 rounded-lg px-3 py-2 text-xs text-gray-700 space-y-1.5">
             <div>
               {single
@@ -237,6 +250,46 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   )
 }
 
+export function ExportErrorsModal({ errors, onClose }: { errors: string[]; onClose: () => void }) {
+  const [copied, setCopied] = useState(false)
+  return (
+    <Sheet onClose={onClose}>
+      <div className="bg-white rounded-xl w-full max-w-2xl max-h-[82vh] flex flex-col overflow-hidden">
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-gray-200">
+          <h3 id="sheet-title" className="font-semibold text-base">导出失败详情 ({errors.length} 项)</h3>
+          <button type="button" onClick={onClose} aria-label="关闭" className="icon-control"><X size={18} /></button>
+        </div>
+        <div className="p-5 overflow-y-auto space-y-2 text-xs">
+          <p className="text-gray-500">以下原片未能成功导出，请检查 NAS 网络连接、文件权限或原片是否存在：</p>
+          <ul className="divide-y divide-gray-100 border border-gray-200 rounded-lg bg-gray-50/70">
+            {errors.map((line, i) => (
+              <li key={i} className="px-3 py-2 text-red-800 break-all font-mono">{line}</li>
+            ))}
+          </ul>
+        </div>
+        <div className="flex justify-end gap-2 px-5 py-3.5 bg-gray-100 border-t border-gray-200">
+          <button
+            type="button"
+            className="px-4 py-1.5 text-sm text-gray-700"
+            onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(errors.join('\n'))
+                setCopied(true)
+                window.setTimeout(() => setCopied(false), 2000)
+              } catch { /* ignore */ }
+            }}
+          >
+            {copied ? '已复制' : '复制全部'}
+          </button>
+          <button type="button" onClick={onClose} className="px-5 py-1.5 text-sm font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg">
+            关闭
+          </button>
+        </div>
+      </div>
+    </Sheet>
+  )
+}
+
 interface SettingsModalProps {
   onIssues:()=>void
   canPublish: boolean
@@ -250,16 +303,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
   const [history, setHistory] = useState<SyncRevision[]>([])
   const loadHistory = async () => {
     try { setHistory((await api.syncRevisions()).revisions) }
-    catch (e: any) { setMsg(e.message) }
+    catch (e: any) { setStatusMsg(''); setErrorMsg(e.message) }
   }
   const rollback = async (revision: number) => {
     if (!window.confirm('将 NAS 切回 R' + revision + '？后续版本将退出当前历史。本机数据不变，已同步较新版本的工作站需要使用新索引目录重新接入。')) return
     setSaving(true)
+    setErrorMsg('')
+    setStatusMsg('')
     try {
       await api.rollbackRevision(revision)
       await loadHistory()
-      setMsg('NAS 已切回 R' + revision)
-    } catch (e: any) { setMsg(e.message) }
+      setStatusMsg('NAS 已切回 R' + revision)
+    } catch (e: any) { setErrorMsg(e.message) }
     finally { setSaving(false) }
   }
   const s = sysInfo.settings
@@ -272,10 +327,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
   const [minRelSize, setMinRelSize] = useState(s.passerby_min_rel_size)
   const [autoThresh, setAutoThresh] = useState(s.face_auto_threshold)
   const [clusterEps, setClusterEps] = useState(s.face_cluster_eps)
-  const [msg, setMsg] = useState('')
+  const [statusMsg, setStatusMsg] = useState('')
+  const [errorMsg, setErrorMsg] = useState('')
   const [saving, setSaving] = useState(false)
   const [pickerError, setPickerError] = useState('')
-  const picker = useFolderPicker('选择本机索引与缓存目录', setLibraryDir, setPickerError)
+  const photoRootPicker = useFolderPicker('选择 NAS 原片根目录', setPhotoRoot, setPickerError, photoRoot)
+  const indexSharePicker = useFolderPicker('选择 NAS 共享索引目录', setIndexShare, setPickerError, indexShare)
+  const picker = useFolderPicker('选择本机索引与缓存目录', setLibraryDir, setPickerError, libraryDir)
+  const anyPicking = picker.picking || photoRootPicker.picking || indexSharePicker.picking
   const [engines, setEngines] = useState(sysInfo)
   const [engineError, setEngineError] = useState(false)
   const deferred = engines.face_engine.deferred
@@ -293,7 +352,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
 
   const save = async () => {
     setSaving(true)
-    setMsg('')
+    setErrorMsg('')
+    setStatusMsg('')
     try {
       await api.updateSettings({
         device_name: deviceName.trim() || s.device_name,
@@ -313,7 +373,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
       await onSaved()
       onClose()
     } catch (e: any) {
-      setMsg(e.message)
+      setErrorMsg(e.message)
     } finally {
       setSaving(false)
     }
@@ -357,10 +417,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
                   onClick={async () => {
                     if (!window.confirm('确认删除 NAS 共享目录中已上传的历史人脸向量包？本机已识别的人脸向量不受影响。')) return
                     setSaving(true)
+                    setErrorMsg('')
+                    setStatusMsg('')
                     try {
                       const res = await api.purgeSyncEmbeddings()
-                      setMsg(`已清理 ${res.removed_shards} 个历史向量分片（释放 ${(res.freed_bytes / 1048576).toFixed(2)} MB）`)
-                    } catch (e: any) { setMsg(e.message) }
+                      setStatusMsg(`已清理 ${res.removed_shards} 个历史向量分片（释放 ${(res.freed_bytes / 1048576).toFixed(2)} MB）`)
+                    } catch (e: any) { setErrorMsg(e.message) }
                     finally { setSaving(false) }
                   }}
                 >
@@ -381,24 +443,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
               <button type="button" className="control secondary" disabled={!canPublish || saving || indexShare !== s.index_share}
                 onClick={onPublish}>高级兼容 · 发布 v2 索引</button>
             </>}
-            <label className="block space-y-1">
-              <span className="text-gray-500">NAS 原片根目录（只读，不复制原片）</span>
-              <input
-                value={photoRoot}
-                onChange={(e) => setPhotoRoot(e.target.value)}
-                placeholder="例如 \\NAS\Photos"
-                className="w-full bg-white border border-gray-200 rounded-lg px-3 py-2 text-gray-900"
-              />
-            </label>
-            <label className="block space-y-1">
-              <span className="text-gray-500">NAS 共享索引目录（各工作站填写同一目录）</span>
-              <input
-                value={indexShare}
-                onChange={(e) => setIndexShare(e.target.value)}
-                placeholder="例如 \\NAS\Photos\_NasPhotoCatalog"
-                className="w-full bg-white border border-gray-200 rounded-lg px-3 py-2 text-gray-900"
-              />
-            </label>
+            <div className="space-y-1">
+              <label className="text-gray-500 block">NAS 原片根目录（只读，不复制原片）</label>
+              <div className="flex gap-2">
+                <input
+                  value={photoRoot}
+                  readOnly={photoRootPicker.picking}
+                  aria-label="NAS 原片根目录"
+                  onChange={(e) => setPhotoRoot(e.target.value)}
+                  placeholder="例如 \\NAS\Photos"
+                  className="flex-1 bg-white border border-gray-200 rounded-lg px-3 py-2 text-gray-900"
+                />
+                <BrowseButton {...photoRootPicker} />
+              </div>
+            </div>
+            <div className="space-y-1">
+              <label className="text-gray-500 block">NAS 共享索引目录（各工作站填写同一目录）</label>
+              <div className="flex gap-2">
+                <input
+                  value={indexShare}
+                  readOnly={indexSharePicker.picking}
+                  aria-label="NAS 共享索引目录"
+                  onChange={(e) => setIndexShare(e.target.value)}
+                  placeholder="例如 \\NAS\Photos\_NasPhotoCatalog"
+                  className="flex-1 bg-white border border-gray-200 rounded-lg px-3 py-2 text-gray-900"
+                />
+                <BrowseButton {...indexSharePicker} />
+              </div>
+            </div>
             <p className="text-gray-500">
               多台电脑使用同一个共享索引目录。双向同步会合并修改。只读端使用 v2 索引。
             </p>
@@ -420,28 +492,50 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
           </div>
 
           {!sysInfo.reader_only && (
-            <div className="grid grid-cols-3 gap-4 border-t border-gray-200 pt-4 text-xs">
-              <div>
-                <div className="flex justify-between text-gray-700 mb-1"><span>路人最小脸占比</span><span>{(minRelSize * 100).toFixed(1)}%</span></div>
-                <input type="range" min={0.01} max={0.06} step={0.002} value={minRelSize} onChange={(e) => setMinRelSize(Number(e.target.value))} className="w-full" />
+            <div className="border-t border-gray-200 pt-4 space-y-3 text-xs">
+              <div className="flex items-center justify-between">
+                <strong className="text-gray-800">人脸识别与聚类阈值</strong>
+                <button
+                  type="button"
+                  className="text-blue-700 hover:underline"
+                  onClick={() => {
+                    setMinRelSize(0.022)
+                    setAutoThresh(0.60)
+                    setClusterEps(0.42)
+                    setErrorMsg('')
+                    setStatusMsg('已恢复默认阈值，点击「保存设置」后生效')
+                  }}
+                >
+                  恢复默认值
+                </button>
               </div>
-              <div>
-                <div className="flex justify-between text-gray-700 mb-1"><span>自动打标置信阈值</span><span>{autoThresh.toFixed(2)}</span></div>
-                <input type="range" min={0.48} max={0.82} step={0.02} value={autoThresh} onChange={(e) => setAutoThresh(Number(e.target.value))} className="w-full" />
-              </div>
-              <div>
-                <div className="flex justify-between text-gray-700 mb-1"><span>聚类宽松度</span><span>{clusterEps.toFixed(2)}</span></div>
-                <input type="range" min={0.28} max={0.58} step={0.02} value={clusterEps} onChange={(e) => setClusterEps(Number(e.target.value))} className="w-full" />
+              <div className="grid grid-cols-3 gap-4">
+                <div>
+                  <div className="flex justify-between text-gray-700 mb-1"><span>路人最小脸占比</span><span>{(minRelSize * 100).toFixed(1)}%</span></div>
+                  <input type="range" min={0.01} max={0.06} step={0.002} value={minRelSize} onChange={(e) => setMinRelSize(Number(e.target.value))} className="w-full" />
+                  <p className="text-[11px] text-gray-500 mt-1 leading-snug">仅对后续新扫描的照片生效；调大过滤更多小脸</p>
+                </div>
+                <div>
+                  <div className="flex justify-between text-gray-700 mb-1"><span>自动打标置信阈值</span><span>{autoThresh.toFixed(2)}</span></div>
+                  <input type="range" min={0.48} max={0.82} step={0.02} value={autoThresh} onChange={(e) => setAutoThresh(Number(e.target.value))} className="w-full" />
+                  <p className="text-[11px] text-gray-500 mt-1 leading-snug">调高更严格、减少误判</p>
+                </div>
+                <div>
+                  <div className="flex justify-between text-gray-700 mb-1"><span>聚类宽松度</span><span>{clusterEps.toFixed(2)}</span></div>
+                  <input type="range" min={0.28} max={0.58} step={0.02} value={clusterEps} onChange={(e) => setClusterEps(Number(e.target.value))} className="w-full" />
+                  <p className="text-[11px] text-gray-500 mt-1 leading-snug">调大更容易把同人不同角度聚在一起</p>
+                </div>
               </div>
             </div>
           )}
 
-          {msg && <div role="alert" className="text-xs text-red-700 bg-red-50 px-3 py-2 rounded-lg">{msg}</div>}
+          {statusMsg && <div role="status" className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-lg">{statusMsg}</div>}
+          {errorMsg && <div role="alert" className="text-xs text-red-700 bg-red-50 px-3 py-2 rounded-lg">{errorMsg}</div>}
         </div>
         <div className="flex justify-end gap-2 px-5 py-3.5 bg-gray-100 border-t border-gray-200">
           <button onClick={onClose} className="px-4 py-1.5 text-sm text-gray-700">取消</button>
           <button
-            disabled={saving || picker.picking}
+            disabled={saving || anyPicking}
             onClick={save}
             className="px-5 py-1.5 text-sm font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg flex items-center gap-1"
           >
@@ -548,7 +642,7 @@ export function RemoveSourceFolder({ folder, ...props }: ConfirmProps & { folder
     <Confirmation {...props} title="移出图库" button="确认移出">
       <strong>{folder}</strong>
       <p>仅移除该目录及其子目录的本机索引、人脸关联与缩略图，绝不删除 NAS 原片。之后的扫描会跳过此目录，重新添加时会重新识别人脸。</p>
-      <p>下次保存到 NAS 后，其他工作站同步时才会移除这些照片。</p>
+      <p>下次「双向同步 NAS」后，其他工作站同步时才会移除这些照片。</p>
     </Confirmation>
   )
 }
@@ -707,11 +801,34 @@ export function SyncConflictsModal({ onClose, onContinue }: { onClose: () => voi
     } catch (e: any) { setError(e.message) }
     finally { setBusy(false) }
   }
+  const resolveAll = async (choice: 'keep_local' | 'keep_remote') => {
+    const count = items?.length ?? 0
+    if (!count) return
+    if (!window.confirm(`确认将全部 ${count} 项同步冲突统一${choice === 'keep_local' ? '保留本机版本' : '采用 NAS 远端版本'}？`)) return
+    setBusy(true)
+    setError('')
+    try {
+      await api.resolveAllConflicts(choice)
+      const latest = await api.syncConflicts()
+      setItems(latest.conflicts)
+    } catch (e: any) { setError(e.message) }
+    finally { setBusy(false) }
+  }
   return <Sheet onClose={onClose}>
     <div className="p-5 space-y-4 overflow-y-auto max-h-[75vh]">
-      <div className="flex justify-between">
-        <h2 id="sheet-title" className="font-semibold">确认同步冲突</h2>
-        <button aria-label="关闭" onClick={onClose}><X size={18} /></button>
+      <div className="flex justify-between items-center gap-3 flex-wrap">
+        <h2 id="sheet-title" className="font-semibold">
+          确认同步冲突{items ? ` (${items.length} 项)` : ''}
+        </h2>
+        <div className="flex items-center gap-2">
+          {items && items.length > 0 && (
+            <>
+              <button type="button" disabled={busy} className="control secondary" onClick={() => void resolveAll('keep_local')}>全部保留本机</button>
+              <button type="button" disabled={busy} className="control secondary" onClick={() => void resolveAll('keep_remote')}>全部采用 NAS</button>
+            </>
+          )}
+          <button aria-label="关闭" onClick={onClose}><X size={18} /></button>
+        </div>
       </div>
       {error && <p role="alert" className="text-red-700">{error}</p>}
       {!items && !error && <p>正在读取冲突…</p>}

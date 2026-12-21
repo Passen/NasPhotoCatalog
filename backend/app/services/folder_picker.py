@@ -80,7 +80,49 @@ def _show_dialog(title: str, initial: str = "") -> str:
     ole = ct.WinDLL("ole32")
     shell = ct.WinDLL("shell32")
     user = ct.WinDLL("user32")
+    user.GetForegroundWindow.argtypes = []
+    user.GetForegroundWindow.restype = wintypes.HWND
+    user.IsWindowVisible.argtypes = [wintypes.HWND]
+    user.IsWindowVisible.restype = wintypes.BOOL
+    user.GetWindowRect.argtypes = [wintypes.HWND, ct.POINTER(wintypes.RECT)]
+    user.GetWindowRect.restype = wintypes.BOOL
+    user.CreateWindowExW.argtypes = [
+        wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+        ct.c_int, ct.c_int, ct.c_int, ct.c_int,
+        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+    ]
     user.CreateWindowExW.restype = wintypes.HWND
+    user.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+    user.AllowSetForegroundWindow.restype = wintypes.BOOL
+    user.SetWindowPos.argtypes = [
+        wintypes.HWND, wintypes.HWND, ct.c_int, ct.c_int, ct.c_int, ct.c_int, wintypes.UINT,
+    ]
+    user.SetWindowPos.restype = wintypes.BOOL
+    user.BringWindowToTop.argtypes = [wintypes.HWND]
+    user.BringWindowToTop.restype = wintypes.BOOL
+    user.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user.SetForegroundWindow.restype = wintypes.BOOL
+    user.SetActiveWindow.argtypes = [wintypes.HWND]
+    user.SetActiveWindow.restype = wintypes.HWND
+    user.DestroyWindow.argtypes = [wintypes.HWND]
+    user.DestroyWindow.restype = wintypes.BOOL
+    user.PeekMessageW.argtypes = [
+        ct.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT,
+    ]
+    user.PeekMessageW.restype = wintypes.BOOL
+    user.TranslateMessage.argtypes = [ct.POINTER(wintypes.MSG)]
+    user.TranslateMessage.restype = wintypes.BOOL
+    user.DispatchMessageW.argtypes = [ct.POINTER(wintypes.MSG)]
+    user.DispatchMessageW.restype = ct.c_ssize_t
+
+    def pump_messages(limit: int = 32) -> None:
+        msg = wintypes.MSG()
+        for _ in range(limit):
+            if not user.PeekMessageW(byref(msg), None, 0, 0, 0x0001):  # PM_REMOVE
+                break
+            user.TranslateMessage(byref(msg))
+            user.DispatchMessageW(byref(msg))
+
     dialog, item, path = c_void_p(), c_void_p(), c_void_p()
     owner = None
     global _last_local
@@ -106,11 +148,28 @@ def _show_dialog(title: str, initial: str = "") -> str:
                 finally:
                     release(folder)
 
-        # A zero-size tool window provides an owner without a taskbar button.
-        # Ask Windows for keyboard focus; topmost keeps the dialog visible if denied.
-        owner = user.CreateWindowExW(0x88, "STATIC", "", 0x90000000, 0, 0, 0, 0, None, None, None, None)
+        # Position our in-process topmost helper over the active foreground window (Electron/browser)
+        # without passing a cross-process HWND to IFileDialog::Show, avoiding cross-thread input deadlocks.
+        owner_x, owner_y = 0, 0
+        fg = user.GetForegroundWindow()
+        if fg and user.IsWindowVisible(fg):
+            rect = wintypes.RECT()
+            if user.GetWindowRect(fg, byref(rect)) and rect.right > rect.left and rect.bottom > rect.top:
+                owner_x = (rect.left + rect.right) // 2
+                owner_y = (rect.top + rect.bottom) // 2
+
+        # WS_EX_TOPMOST (0x8) | WS_EX_TOOLWINDOW (0x80); WS_POPUP (0x80000000) | WS_VISIBLE (0x10000000)
+        owner = user.CreateWindowExW(
+            0x00000088, "STATIC", "", 0x90000000, owner_x, owner_y, 0, 0, None, None, None, None
+        )
         if owner:
-            user.SetForegroundWindow(wintypes.HWND(owner))
+            user.AllowSetForegroundWindow(0xFFFFFFFF)  # ASFW_ANY
+            # HWND_TOPMOST = -1; SWP_NOSIZE (0x1) | SWP_SHOWWINDOW (0x40)
+            user.SetWindowPos(owner, wintypes.HWND(-1), owner_x, owner_y, 0, 0, 0x0041)
+            user.BringWindowToTop(owner)
+            user.SetForegroundWindow(owner)
+            user.SetActiveWindow(owner)
+            pump_messages()
         hr = method(3, "Show", wintypes.HWND)(dialog, owner)
         if hr & 0xFFFFFFFF == 0x800704C7:  # HRESULT_FROM_WIN32(ERROR_CANCELLED)
             return ""
@@ -131,5 +190,6 @@ def _show_dialog(title: str, initial: str = "") -> str:
         if dialog:
             release(dialog)
         if owner:
-            user.DestroyWindow(wintypes.HWND(owner))
+            user.DestroyWindow(owner)
+            pump_messages()
         ole.CoUninitialize()

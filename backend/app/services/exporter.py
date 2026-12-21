@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import tempfile
@@ -50,18 +51,25 @@ def _copy_originals(
     """Export original JPG/RAW byte-for-byte. Reuses local copies for multi-person folders to avoid repeat SMB reads."""
     if local_sources is not None:
         paths = _unique_dest_paths(folder, local_sources)
-        with tempfile.TemporaryDirectory(dir=folder, prefix=".npc-") as tmp:
+        staged_pairs: list[tuple[Path, Path]] = []
+        try:
             for src, dest in zip(local_sources, paths):
-                staged = Path(tmp) / dest.name
+                with tempfile.NamedTemporaryFile(dir=folder, prefix=".npc-", suffix=".tmp", delete=False) as tf:
+                    tmp_path = Path(tf.name)
+                staged_pairs.append((tmp_path, dest))
                 if use_hardlinks:
                     try:
-                        os.link(src, staged)
+                        tmp_path.unlink(missing_ok=True)
+                        os.link(src, tmp_path)
                     except OSError:
-                        shutil.copy2(src, staged)
+                        shutil.copy2(src, tmp_path)
                 else:
-                    shutil.copy2(src, staged)
-            for dest in paths:
-                (Path(tmp) / dest.name).rename(dest)
+                    shutil.copy2(src, tmp_path)
+            for tmp_path, dest in staged_pairs:
+                os.replace(tmp_path, dest)
+        finally:
+            for tmp_path, _ in staged_pairs:
+                tmp_path.unlink(missing_ok=True)
         return len(paths), paths
 
     root = Path(config_manager.settings.photo_root)
@@ -70,16 +78,29 @@ def _copy_originals(
         return 0, []
     files = [(i, indexed_source(root, photo, component=i)) for i, _ in comps]
     paths = _unique_dest_paths(folder, [src for _, src in files])
-    with tempfile.TemporaryDirectory(dir=folder, prefix=".npc-") as tmp:
-        for (i, src), path in zip(files, paths):
-            shutil.copyfile(src, Path(tmp) / path.name)
+    staged_pairs = []
+    try:
+        for (i, src), dest in zip(files, paths):
+            with tempfile.NamedTemporaryFile(dir=folder, prefix=".npc-", suffix=".tmp", delete=False) as tf:
+                tmp_path = Path(tf.name)
+            staged_pairs.append((tmp_path, dest))
+            shutil.copyfile(src, tmp_path)
             indexed_source(root, photo, component=i)
-        for path in paths:
-            (Path(tmp) / path.name).rename(path)
+        for tmp_path, dest in staged_pairs:
+            os.replace(tmp_path, dest)
+    finally:
+        for tmp_path, _ in staged_pairs:
+            tmp_path.unlink(missing_ok=True)
     return len(files), paths
 
 
-def _query_export_photos(db: Database, req: ExportRequest) -> list[dict[str, Any]]:
+def _query_export_rows(
+    db: Database,
+    req: ExportRequest,
+    cols: str = "p.*",
+    *,
+    ordered: bool = True,
+) -> list[dict[str, Any]]:
     conds = ["1=1"]
     params: list[Any] = []
     add_search_filter(req.q, conds, params)
@@ -92,10 +113,6 @@ def _query_export_photos(db: Database, req: ExportRequest) -> list[dict[str, Any
         params.append(req.date_to)
     if req.only_raw:
         conds.append("p.raw_rel_path != ''")
-    if req.photo_ids:
-        ph = ",".join("?" for _ in req.photo_ids)
-        conds.append(f"p.id IN ({ph})")
-        params.extend(req.photo_ids)
     if req.batch_name:
         conds.append("p.batch_name=?")
         params.append(req.batch_name)
@@ -109,17 +126,75 @@ def _query_export_photos(db: Database, req: ExportRequest) -> list[dict[str, Any
                 conds.append("EXISTS (SELECT 1 FROM faces f WHERE f.photo_id=p.id AND f.person_id=? AND f.is_background=0)")
                 params.append(pid)
 
+    order_sql = " ORDER BY p.captured_at ASC, p.file_name ASC, p.id" if ordered else ""
+    if req.photo_ids:
+        unique_ids = list(dict.fromkeys(req.photo_ids))
+        if len(unique_ids) <= 900:
+            ph = ",".join("?" for _ in unique_ids)
+            all_conds = [*conds, f"p.id IN ({ph})"]
+            return db.fetchall(
+                f"SELECT {cols} FROM visible_photos p WHERE {' AND '.join(all_conds)}{order_sql}",
+                tuple([*params, *unique_ids]),
+            )
+        rows: list[dict[str, Any]] = []
+        base_where = " AND ".join(conds)
+        for start in range(0, len(unique_ids), 900):
+            chunk = unique_ids[start : start + 900]
+            ph = ",".join("?" for _ in chunk)
+            rows.extend(
+                db.fetchall(
+                    f"SELECT {cols} FROM visible_photos p WHERE {base_where} AND p.id IN ({ph})",
+                    tuple([*params, *chunk]),
+                )
+            )
+        if ordered:
+            rows.sort(key=lambda r: (str(r.get("captured_at") or ""), str(r.get("file_name") or ""), str(r["id"])))
+        return rows
+
     return db.fetchall(
-        f"SELECT p.* FROM visible_photos p WHERE {' AND '.join(conds)} ORDER BY p.captured_at ASC, p.file_name ASC, p.id",
+        f"SELECT {cols} FROM visible_photos p WHERE {' AND '.join(conds)}{order_sql}",
         tuple(params),
     )
 
 
+def _query_export_photos(db: Database, req: ExportRequest) -> list[dict[str, Any]]:
+    return _query_export_rows(db, req, "p.*", ordered=True)
+
+
+def _named_person_counts(db: Database, photo_ids: list[str]) -> dict[str, int]:
+    """Compute distinct named foreground person count per photo via SQL GROUP BY without loading face dicts."""
+    if not photo_ids:
+        return {}
+    counts: dict[str, int] = {}
+    if len(photo_ids) <= 2000:
+        for start in range(0, len(photo_ids), 900):
+            chunk = photo_ids[start : start + 900]
+            ph = ",".join("?" for _ in chunk)
+            for row in db.fetchall(
+                f"""SELECT f.photo_id, COUNT(DISTINCT pe.name) AS c
+                    FROM faces f
+                    JOIN persons pe ON pe.id = f.person_id
+                    WHERE f.is_background = 0 AND f.photo_id IN ({ph})
+                    GROUP BY f.photo_id""",
+                tuple(chunk),
+            ):
+                counts[row["photo_id"]] = int(row["c"] or 0)
+        return counts
+    for row in db.fetchall(
+        """SELECT f.photo_id, COUNT(DISTINCT pe.name) AS c
+           FROM faces f
+           JOIN persons pe ON pe.id = f.person_id
+           WHERE f.is_background = 0 AND f.person_id IS NOT NULL
+           GROUP BY f.photo_id"""
+    ):
+        counts[row["photo_id"]] = int(row["c"] or 0)
+    return counts
+
+
 def estimate_export(db: Database, req: ExportRequest) -> dict[str, Any]:
     """Estimate export photo count, file count, disk space bytes (from DB source_signature, zero SMB I/O) and free space."""
-    import json
-    photos = _query_export_photos(db, req)
-    faces_map = db.get_faces_for_photos([p["id"] for p in photos], include_bg=False) if req.group_by_person else {}
+    photos = _query_export_rows(db, req, "p.id, p.jpg_rel_path, p.raw_rel_path, p.source_signature", ordered=False)
+    person_counts = _named_person_counts(db, [p["id"] for p in photos]) if req.group_by_person else {}
     total_files = 0
     estimated_bytes = 0
     skipped_format = 0
@@ -128,11 +203,7 @@ def estimate_export(db: Database, req: ExportRequest) -> dict[str, Any]:
         if not comps:
             skipped_format += 1
             continue
-        folder_mult = 1
-        if req.group_by_person:
-            names = {f["person_name"] for f in faces_map.get(photo["id"], []) if f.get("person_name")}
-            if names:
-                folder_mult = len(names)
+        folder_mult = max(1, person_counts.get(photo["id"], 0)) if req.group_by_person else 1
         total_files += len(comps) * folder_mult
         size_mult = 1 if req.use_hardlinks else folder_mult
         try:
@@ -215,6 +286,8 @@ def export_photos(
                 person_names = sorted({f["person_name"] for f in p_faces if f.get("person_name")})
                 if person_names:
                     folders = [dest_root / safe_filename(pn, "人物") / rel_sub for pn in person_names]
+                else:
+                    folders = [dest_root / "未命名" / rel_sub]
 
             local_first: list[Path] | None = None
             photo_files = 0

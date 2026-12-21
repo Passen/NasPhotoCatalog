@@ -18,48 +18,51 @@
 
 ## 按文件夹和参考图找照片
 
-- 左侧文件夹树默认折叠。点击箭头展开，点目录名查看该目录和全部下级照片。筛选文件夹会自动展开匹配路径，清空后恢复之前的展开状态。维护端悬停或聚焦目录可刷新或移出索引，原片保留。
+- 左侧文件夹树默认折叠。点击箭头展开，点目录名查看该目录和全部下级照片。筛选文件夹会自动展开匹配路径，清空后恢复之前的展开状态。可编辑工作站悬停或聚焦目录可刷新或移出索引，原片保留。
 - 点「以图搜图」选择或拖入图片，也可以在图库页按 `Ctrl+V` 粘贴。支持 JPG、PNG、WebP，最大 25 MB、6400 万像素且单边不超过 32768 像素。参考图只在本机内存中处理。
 - 默认搜索全部照片，已选目录时可切到「仅当前文件夹」。结果按相似度降序显示，默认最多 30 张。「疑似原图」表示视觉近似，仍需核对连拍细节。工具栏导出当前搜图结果，大图页可单张导出。退出后恢复之前的浏览筛选。
-- 维护端和查阅端都能离线搜索。本机使用缩略图计算特征，旧库或同步后的第一次搜索可能需要等待补齐缓存。视觉签名只存于本机 SQLite，不改变共享索引 v2。查看原片大图、定位和导出需要连接 NAS。
-- 从旧版源码升级时，维护端重新运行 `setup.bat`，查阅端运行 `setup.bat --reader-only`，以安装上传解析依赖 `python-multipart`。重启应用后生效。
+- 所有工作站（以及只读查阅端）都能离线搜索。本机使用缩略图计算特征，旧库或同步后的第一次搜索可能需要等待补齐缓存。视觉签名只存于本机 SQLite，不会写入共享同步目录（Sync v3 / v2）。查看原片大图、定位和导出需要连接 NAS。
+- 从旧版源码升级时，工作站重新运行 `setup.bat`，仅只读查阅环境运行 `setup.bat --reader-only`，以安装上传解析依赖 `python-multipart`。重启应用后生效。
 
 ## 目录结构
 
 ```text
 NasPhotoCatalog/
-├── backend/              # FastAPI + SQLite + SCRFD/ArcFace 主动学习引擎
+├── desktop/              # Electron 桌面壳源码、Win32 BackendHost 看门狗与打包脚本
+├── backend/              # FastAPI + SQLite + SCRFD/ArcFace 主动学习与 Sync v3 引擎
 ├── frontend/             # React + Vite + Tailwind 前端源码与预编译 dist/
 ├── scripts/
-│   ├── download_models.py  # 维护端 ONNX 模型下载与体检脚本
-│   └── build_reader.py     # 轻量查阅端打包脚本（不含模型与本机数据）
-├── config.example.json   # 维护端配置示例
-├── reader.example.json   # 查阅端配置示例
-├── setup.bat             # 一键初始化 Python 虚拟环境与模型（维护端）
-├── start.bat             # 启动 NAS 维护端（默认 http://127.0.0.1:8766）
-└── start-reader.bat      # 启动 NAS 查阅端（默认 http://127.0.0.1:8765）
+│   ├── desktop_backend.py  # 桌面版无头本地后端入口（随机 Token + 优雅关停）
+│   ├── build_desktop.py    # 独立便携桌面版打包脚本（NasPhotoCatalog-Desktop-win64）
+│   ├── download_models.py  # ONNX 人脸模型下载与体检脚本
+│   └── build_reader.py     # 旧版/轻量只读查阅端打包脚本（不含模型与本机数据）
+├── config.example.json   # 统一工作站配置示例
+├── reader.example.json   # 只读查阅配置示例
+├── setup.bat             # 源码环境一键初始化 Python 虚拟环境与模型
+├── start.bat             # 开发/浏览器模式启动工作站（默认 http://127.0.0.1:8766）
+└── start-reader.bat      # 开发/浏览器模式启动只读查阅端（默认 http://127.0.0.1:8765）
 ```
 
 ## 快速上手（Windows）
 
-### 1. 环境准备（无需 Node.js，已内置预编译前端）
+### 1. 环境准备（桌面便携版开箱即用；源码运行无需 Node.js）
 
-- 推荐 Windows x64，安装 uv 或 Python 3.11 x64。安装脚本优先使用 uv。
-- 克隆仓库后，在维护端电脑双击或运行：
+- 若使用打包好的便携桌面版（`NasPhotoCatalog-Desktop-win64`），解压后直接双击 **`NasPhotoCatalog.exe`** 即可使用，无需安装 Python、Node.js 或 Edge / WebView2。
+- 若从源码目录运行，推荐 Windows x64，安装 uv 或 Python 3.11 x64（脚本优先使用 uv），双击或运行：
 
 ```bat
 setup.bat
 ```
 
-该脚本会自动创建 `backend\.venv`，安装 Python 依赖，并下载维护端所需的 2 个核心人脸模型（`det_10g.onnx` 与 `w600k_r50.onnx`）。
+该脚本会自动创建 `backend\.venv`，安装 Python 依赖，并下载人脸检测与识别模型（`det_10g.onnx` 与 `w600k_r50.onnx`）。
 
-> 若仅部署**查阅端**，可跳过模型下载：
+> 若该电脑无需执行本地人脸扫描/模型推理（仍可在桌面版中完整查看、命名、纠错、导出与双向同步，或仅作只读查阅），可跳过模型下载：
 > ```bat
 > setup.bat --reader-only
 > ```
-> 查阅端无需安装 GPU 驱动或下载任何 `.onnx` 模型文件。
+> 无需安装 GPU 驱动或下载任何 `.onnx` 模型文件。
 
-若维护端无法自动下载，可先获取 [InsightFace 发布包](https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip)，使用 `--archive` 离线导入，或将这两个文件直接放进 `models\buffalo_l\`。
+若无法自动下载模型，可先获取 [InsightFace 发布包](https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip)，使用 `--archive` 离线导入，或将这两个文件直接放进 `models\buffalo_l\`。
 
 ```bat
 backend\.venv\Scripts\python.exe scripts\download_models.py --archive buffalo_l.zip
@@ -67,20 +70,38 @@ backend\.venv\Scripts\python.exe scripts\download_models.py --check
 ```
 
 - `--check` 仅读取并报告缺失项，检查文件大小与格式标记。退出码 0 表示检查完成。`--models-dir` 指定安装目录，需与配置文件的 `models_dir` 一致。
-- `--url` 可指定可信的 HTTPS 镜像，`--with-optional` 可额外下载 OpenCV YuNet/SFace 回退模型。模型缺失时仍可建立目录和缩略图索引，补齐模型并重启后可继续识别。
-- 维护端首次启动生成 `config.json`，查阅端生成独立的 `reader.json`。可通过 `NAS_CATALOG_CONFIG` 指定配置文件，避免两端共用同一文件。`library_dir` 需位于本机磁盘。为保护人名和缩略图，请限制共享索引目录的访问权限，建议仅维护端可写。
+- `--url` 可指定可信的 HTTPS 镜像，`--with-optional` 可额外下载 OpenCV YuNet/SFace 回退模型。模型缺失时仍可浏览、编辑、双向同步与建立目录缩略图索引，补齐模型并重启后可继续人脸识别。
+- `library_dir` 必须位于本机硬盘，绝不可放入 NAS。桌面便携版检测同目录存在 `portable.flag` / `config.json` / `library_data` 时使用同目录配置，否则写入 `%LOCALAPPDATA%\NasPhotoCatalog\config.json`；浏览器模式可通过 `NAS_CATALOG_CONFIG` 指定独立配置文件。为保护人名和缩略图，请按团队角色限制共享同步目录的 SMB 访问权限。
 
-### 2. 启动维护端与查阅端
+### 2. 启动方式（推荐桌面应用）
 
-- **维护端（扫描、打标与发布索引）**：运行 `start.bat`，浏览器自动打开 `http://127.0.0.1:8766`（可通过环境变量 `NAS_CATALOG_PORT` 修改端口）。
-  1. 首次启动在引导页填写 NAS 原片路径（例如 `\\NAS\Photos`）与专用索引保存目录（例如 `\\NAS\Photos\_NasPhotoCatalog`）。
-  2. 选择扫描整个根目录，或点击「＋ 添加子文件夹」逐个添加需要索引的目录。
-  3. 扫描完成后在「人物」页完成聚类命名与待确认核对，点击顶部「保存到 NAS」，核对空间与增量体积后确认保存。
-- **查阅端（日常查图与原片导出）**：运行 `start-reader.bat`，浏览器自动打开 `http://127.0.0.1:8765`（可通过 `NAS_CATALOG_READER_PORT` 修改端口）。
-  1. 在「设置」中填写与维护端一致的 NAS 原片路径和共享索引目录。
-  2. 点击「同步索引」，此后即使断开 NAS 也可离线检索人名和浏览缩略图；连回 NAS 即可预览原图、定位原片或批量原字节导出 JPG+RAW。
+- **推荐方式：双击 `NasPhotoCatalog.exe`（独立桌面应用）**
+  - 无黑框 CMD 窗口、单实例防重、内置输入框右键剪切/复制/粘贴（方便直接粘贴 `\\NAS\Photos` 等 UNC 路径）与 `Ctrl + + / - / 0` 缩放；后台扫描或同步期间支持最小化到系统托盘，关闭窗口自动触发优雅关停与 SQLite WAL 检查点。
+  1. 首次启动在引导页或「设置」中填入 NAS 原片根目录（例如 `\\NAS\Photos`）与共享同步目录（例如 `\\NAS\Photos\_NasPhotoCatalog`）。
+  2. 新建图库可选择扫描整根或点击「＋ 添加子文件夹」逐个添加目录；若团队共享目录已有数据，直接点击顶部「双向同步 NAS」即可一键拉取全部索引与缩略图。
+  3. 任意工作站均可在「人物」页完成分层命名、疑似同人合并、纠错、导出原片与新增目录扫描；编辑完成后点击「双向同步 NAS」执行 **Sync v3 不可变双向同步**（拉取 → 三路自动合并 → 推送，支持冲突裁决与历史版本回退，同时兼容拉取/发布旧版 v2 只读索引）。
+  4. 即使断开 NAS，也可离线检索人名、浏览缩略图与 `Ctrl+V` 以图搜图；连回 NAS 后即可查看原图、资源管理器定位或原字节导出 JPG+RAW。
+- **开发 / 浏览器模式（`start.bat` / `start-reader.bat`）**
+  - 仅在开发调试或需要纯浏览器访问时使用：`start.bat` 启动统一可编辑工作站（默认 `http://127.0.0.1:8766`，可用 `NAS_CATALOG_PORT` 修改端口）；`start-reader.bat` 启动只读查阅模式（默认 `http://127.0.0.1:8765`，可用 `NAS_CATALOG_READER_PORT` 修改端口，兼容同步 v2 索引与 Sync v3 拉取）。
+  - **重要警告**：**严禁针对同一个 `library_data/` 目录同时运行 `NasPhotoCatalog.exe` 与 `start.bat`（或 `start-reader.bat`）**！桌面应用与批处理脚本各自启动独立的本地 Python 后端进程，同时访问同一本机 SQLite 数据库会导致锁冲突或索引损坏。日常使用请只启动 `NasPhotoCatalog.exe`。
 
-### 3. 构建便携查阅端
+### 3. 构建独立桌面版与轻量只读查阅端
+
+#### 3.1 构建独立便携桌面版（推荐分发）
+
+在 Windows x64 下先构建 Electron 桌面壳，再用 `scripts\build_desktop.py` 组装便携目录（可选 `--zip` 压缩、可选 `--models-dir` 内置模型；自动排除 `library_data/`、`config.json`、`*.db` 等本机数据）：
+
+```bat
+cd desktop
+node package-win.cjs
+cd ..
+backend\.venv\Scripts\python.exe scripts\build_desktop.py --dry-run
+backend\.venv\Scripts\python.exe scripts\build_desktop.py --python-dir path\to\python-embed --zip
+```
+
+默认输出至 `dist-desktop\NasPhotoCatalog-Desktop-win64`（含 `NasPhotoCatalog.exe`、`resources\BackendHost.exe`、嵌入式 Python、后端/前端产物与 `使用说明.txt`）。
+
+#### 3.2 构建旧版/轻量只读查阅端（v2 兼容分发）
 
 在 Windows x64 + Python 3.11 下执行。`--dry-run` 只校验应用和前端资源清单。实际打包可选择以下任一来源。
 
@@ -92,7 +113,7 @@ backend\.venv\Scripts\python.exe scripts\build_reader.py --dry-run
 backend\.venv\Scripts\python.exe scripts\build_reader.py --embed-zip python-embed.zip
 ```
 
-默认输出 `dist-reader\NasPhotoCatalog-Reader-win64.zip`，可用 `--output` 修改。脚本先在隔离目录中试导入查阅应用，校验其未安装 scikit-learn、SciPy、ONNX Runtime，再替换目标 ZIP。查阅端解压后运行 `start-reader.bat`，无需 Node.js、系统 Python 或人脸模型。启动脚本支持 `--no-browser`。
+默认输出 `dist-reader\NasPhotoCatalog-Reader-win64.zip`，可用 `--output` 修改。脚本先在隔离目录中试导入查阅应用，校验其未安装 scikit-learn、SciPy、ONNX Runtime，再替换目标 ZIP。查阅端解压后运行 `start-reader.bat`（只读模式，兼容 v2 索引与 Sync v3 拉取），无需 Node.js、系统 Python 或人脸模型。启动脚本支持 `--no-browser`。
 
 ## 开发与测试
 

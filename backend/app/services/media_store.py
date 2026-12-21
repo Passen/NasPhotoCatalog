@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import threading
-from functools import lru_cache
 import os
 import re
-import tempfile
+import stat
+import threading
+import time
+import uuid
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -48,6 +50,7 @@ class MediaStore:
     def __init__(self, db: Database, index_share: str = "") -> None:
         self.db = db
         self.library_dir = db.library_dir
+        self._root = self.library_dir.resolve()
         self.index_share = Path(index_share) if index_share.strip() else None
 
     def _safe_local_path(self, rel_path: str) -> Path | None:
@@ -58,12 +61,11 @@ class MediaStore:
             return None
         if len(p.parts) < 3 or p.parts[0] != "cache" or p.parts[1] not in ("thumbs", "faces"):
             return None
-        root = self.library_dir.resolve()
         target = self.library_dir / p
         try:
             if target.is_symlink():
                 return None
-            if target.resolve(strict=False) != root / p:
+            if target.resolve(strict=False) != self._root / p:
                 return None
         except OSError:
             return None
@@ -77,8 +79,30 @@ class MediaStore:
             return ""
         kind, ident = m.group(1), m.group(2)
         if kind == "thumb":
-            return f"cache/thumbs/{ident}.webp"
+            return f"cache/thumbs/{ident[:16]}.webp"
         return f"cache/faces/{ident}.webp"
+
+    def _local_candidates(self, key: str, rel_path: str = "") -> list[Path]:
+        rels: list[str] = []
+        if rel_path:
+            rels.append(rel_path)
+        m = _KEY_RE.match(key)
+        if m:
+            kind, ident = m.group(1), m.group(2)
+            if kind == "thumb":
+                rels.append(f"cache/thumbs/{ident[:16]}.webp")
+                if len(ident) > 16:
+                    rels.append(f"cache/thumbs/{ident}.webp")
+            else:
+                rels.append(f"cache/faces/{ident}.webp")
+        out: list[Path] = []
+        seen: set[Path] = set()
+        for rel in rels:
+            cand = self._safe_local_path(rel)
+            if cand is not None and cand not in seen:
+                seen.add(cand)
+                out.append(cand)
+        return out
 
     def put_local(self, rel_path: str, data: bytes) -> Path | None:
         if not _validate_webp(data):
@@ -87,10 +111,19 @@ class MediaStore:
         if target is None:
             return None
         target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=target.parent) as folder:
-            tmp = Path(folder) / "media.tmp"
+        tmp = target.parent / f".{target.name}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
             tmp.write_bytes(data)
-            os.replace(tmp, target)
+            for attempt in range(6):
+                try:
+                    os.replace(tmp, target)
+                    break
+                except PermissionError:
+                    if attempt == 5:
+                        raise
+                    time.sleep(0.005 * (attempt + 1))
+        finally:
+            tmp.unlink(missing_ok=True)
         return target
 
     def read_with_etag(
@@ -100,13 +133,67 @@ class MediaStore:
         *,
         expected_sha256: str = "",
         cache_on_nas_hit: bool = True,
-    ) -> tuple[bytes, str] | None:
-        rel_path = self._default_rel_path(key, rel_path)
-        data = self._local_bytes(key, rel_path)
-        if data:
-            sha = _sha256_bytes(data)
-            if not expected_sha256 or sha == expected_sha256:
-                return data, f'"{sha}"'
+        if_none_match: str = "",
+    ) -> tuple[bytes | None, str] | None:
+        dest_rel = self._default_rel_path(key, rel_path)
+        for local in self._local_candidates(key, rel_path):
+            try:
+                st = local.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or not 0 < st.st_size <= _MAX_WEBP
+            ):
+                continue
+            if not expected_sha256:
+                stat_etag = f'"{st.st_size:x}-{st.st_mtime_ns:x}"'
+                if if_none_match and if_none_match == stat_etag:
+                    return None, stat_etag
+                try:
+                    with local.open("rb") as stream:
+                        data = stream.read(_MAX_WEBP + 1)
+                    if _validate_webp(data):
+                        return data, stat_etag
+                except OSError:
+                    continue
+            else:
+                try:
+                    with local.open("rb") as stream:
+                        data = stream.read(_MAX_WEBP + 1)
+                    if _validate_webp(data):
+                        sha = _sha256_bytes(data)
+                        if sha == expected_sha256:
+                            etag = f'"{sha}"'
+                            if if_none_match and if_none_match == etag:
+                                return None, etag
+                            return data, etag
+                except OSError:
+                    continue
+
+        # Fallback 2: Legacy Reader SQLite `catalog_media` BLOB (fast ETag without BLOB read on 304)
+        meta_row = self.db.fetchone("SELECT byte_size, sha256 FROM catalog_media WHERE key=?", (key,))
+        if meta_row is not None:
+            sha = meta_row.get("sha256")
+            bsize = meta_row.get("byte_size")
+            if (
+                sha
+                and (bsize is None or 0 < int(bsize) <= _MAX_WEBP)
+                and (not expected_sha256 or sha == expected_sha256)
+                and if_none_match
+                and if_none_match == f'"{sha}"'
+            ):
+                return None, f'"{sha}"'
+            row = self.db.fetchone("SELECT data, sha256 FROM catalog_media WHERE key=?", (key,))
+            if row and row.get("data") and len(row["data"]) <= _MAX_WEBP:
+                data = row["data"]
+                sha = row.get("sha256") or _sha256_bytes(data)
+                if not expected_sha256 or sha == expected_sha256:
+                    etag = f'"{sha}"'
+                    if if_none_match and if_none_match == etag:
+                        return None, etag
+                    return data, etag
 
         # Fallback 3: NAS shared media (v3 content-addressed or v2 key-named)
         if self.index_share is not None:
@@ -121,12 +208,15 @@ class MediaStore:
                     data = read_from_pack(root / "packs", meta)
                     sha = meta["sha256"]
                     if _validate_webp(data) and (not expected_sha256 or expected_sha256 == sha):
-                        if cache_on_nas_hit and rel_path:
+                        if cache_on_nas_hit and dest_rel:
                             try:
-                                self.put_local(rel_path, data)
+                                self.put_local(dest_rel, data)
                             except OSError:
                                 pass
-                        return data, f'"{sha}"'
+                        etag = f'"{sha}"'
+                        if if_none_match and if_none_match == etag:
+                            return None, etag
+                        return data, etag
             except (OSError, ValueError, KeyError, TypeError):
                 pass
             candidates: list[Path] = []
@@ -145,14 +235,15 @@ class MediaStore:
                     sha = _sha256_bytes(data)
                     if expected_sha256 and sha != expected_sha256:
                         continue
-                    if cache_on_nas_hit:
-                        dest_rel = self._default_rel_path(key, rel_path)
-                        if dest_rel:
-                            try:
-                                self.put_local(dest_rel, data)
-                            except OSError:
-                                pass
-                    return data, f'"{sha}"'
+                    if cache_on_nas_hit and dest_rel:
+                        try:
+                            self.put_local(dest_rel, data)
+                        except OSError:
+                            pass
+                    etag = f'"{sha}"'
+                    if if_none_match and if_none_match == etag:
+                        return None, etag
+                    return data, etag
                 except OSError:
                     continue
         return None
@@ -169,24 +260,30 @@ class MediaStore:
 
     def _local_bytes(self, key: str, rel_path: str) -> bytes | None:
         """Read locally available media (file or legacy BLOB) without fetching from NAS."""
-        local = self._safe_local_path(rel_path)
-        if local is not None and local.is_file():
+        for local in self._local_candidates(key, rel_path):
             try:
+                st = local.stat(follow_symlinks=False)
+                if not stat.S_ISREG(st.st_mode) or getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    continue
                 with local.open("rb") as stream:
                     data = stream.read(_MAX_WEBP + 1)
                 if _validate_webp(data):
                     return data
             except OSError:
-                pass
+                continue
         row = self.db.fetchone("SELECT data FROM catalog_media WHERE key=?", (key,))
         if row and row.get("data") and len(row["data"]) <= _MAX_WEBP:
             return row["data"]
         return None
 
     def has_local(self, key: str, rel_path: str = "") -> bool:
-        local = self._safe_local_path(rel_path)
-        if local is not None and local.is_file():
-            return True
+        for local in self._local_candidates(key, rel_path):
+            try:
+                st = local.stat(follow_symlinks=False)
+                if stat.S_ISREG(st.st_mode) and not getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    return True
+            except OSError:
+                continue
         return self.db.fetchone("SELECT 1 FROM catalog_media WHERE key=? LIMIT 1", (key,)) is not None
 
     def to_dict(self) -> dict[str, Any]:

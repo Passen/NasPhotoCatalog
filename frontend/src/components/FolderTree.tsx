@@ -44,21 +44,39 @@ function buildTree(folders: FolderInfo[]) {
 export function FolderTree({ folders, active, query, publisher, busy, select, scan, remove }: Props) {
   const tree = useMemo(() => buildTree(folders), [folders])
   const [manual, setManual] = useState<Set<string>>(new Set())
-  const term = query.trim().toLowerCase()
+  const rawTerm = query.trim().toLowerCase()
+  const [term, setTerm] = useState(rawTerm)
+  useEffect(() => {
+    if (!rawTerm) {
+      setTerm('')
+      return
+    }
+    const timer = window.setTimeout(() => setTerm(rawTerm), 180)
+    return () => window.clearTimeout(timer)
+  }, [rawTerm])
   const [changes, setChanges] = useState({ term: '', toggled: new Set<string>() })
   useEffect(() => { setChanges({ term, toggled: new Set() }) }, [term])
-  const { visible, expanded } = useMemo(() => {
+  const { visible, expanded, truncated } = useMemo(() => {
     const visible = new Set<string>()
     const expanded = new Set<string>()
-    if (term) for (const node of tree.nodes.values()) {
-      if (!node.path.toLowerCase().includes(term)) continue
-      visible.add(node.path)
-      for (let p = node.parent; p; p = p.parent) {
-        visible.add(p.path)
-        expanded.add(p.path)
+    let truncated = false
+    if (term) {
+      let matched = 0
+      for (const node of tree.nodes.values()) {
+        if (!node.path.toLowerCase().includes(term)) continue
+        if (matched >= 300) {
+          truncated = true
+          break
+        }
+        matched++
+        visible.add(node.path)
+        for (let p = node.parent; p; p = p.parent) {
+          visible.add(p.path)
+          expanded.add(p.path)
+        }
       }
     }
-    return { visible, expanded }
+    return { visible, expanded, truncated }
   }, [tree, term])
 
   function toggle(path: string) {
@@ -108,5 +126,10 @@ export function FolderTree({ folders, active, query, publisher, busy, select, sc
 
   return term && !visible.size
     ? <p>未找到文件夹</p>
-    : <ul className="folder-tree">{render(tree.roots, 0)}</ul>
+    : (
+      <>
+        <ul className="folder-tree">{render(tree.roots, 0)}</ul>
+        {truncated && <p className="text-xs">仅展示前 300 个匹配目录，请输入更精确关键词</p>}
+      </>
+    )
 }

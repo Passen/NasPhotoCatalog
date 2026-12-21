@@ -15,20 +15,99 @@ fs.mkdirSync(home, { recursive: true })
 if (smoke) app.setPath('userData', home)
 const stateFile = path.join(home, 'window-state.json')
 const logFile = path.join(home, 'desktop.log')
+const logBackupFile = logFile + '.1'
+const MAX_LOG_BYTES = 2 * 1024 * 1024
+let logBytes = -1
+let logPending = []
+let logPendingBytes = 0
+let logFlushing = false
 let win, splash, tray, host, exited, origin, closing = false, quitting = false
 
+function formatLog(message) {
+  const text = Buffer.isBuffer(message)
+    ? message.toString('utf8')
+    : (message instanceof Error ? (message.stack || message.message) : String(message))
+  return text.endsWith('\n') ? text : text + '\n'
+}
+
+async function rotateLogIfNeeded(extraBytes) {
+  if (logBytes < 0) {
+    try { logBytes = (await fs.promises.stat(logFile)).size } catch { logBytes = 0 }
+  }
+  if (logBytes + extraBytes <= MAX_LOG_BYTES) return
+  try { await fs.promises.rm(logBackupFile, { force: true }) } catch {}
+  try {
+    await fs.promises.rename(logFile, logBackupFile)
+    logBytes = 0
+  } catch {
+    try { await fs.promises.truncate(logFile, 0); logBytes = 0 } catch {}
+  }
+}
+
+async function flushLog() {
+  if (logFlushing) return
+  logFlushing = true
+  try {
+    while (logPending.length > 0) {
+      const chunk = logPending.join('')
+      logPending = []
+      logPendingBytes = 0
+      const bytes = Buffer.byteLength(chunk, 'utf8')
+      await rotateLogIfNeeded(bytes)
+      await fs.promises.appendFile(logFile, chunk, 'utf8')
+      logBytes += bytes
+    }
+  } catch {
+    // Ignore logging errors so the main process never crashes on disk/lock issues.
+  } finally {
+    logFlushing = false
+    if (logPending.length > 0) void flushLog()
+  }
+}
+
+function flushLogSync() {
+  if (logPending.length === 0) return
+  try {
+    const chunk = logPending.join('')
+    logPending = []
+    logPendingBytes = 0
+    const bytes = Buffer.byteLength(chunk, 'utf8')
+    let size = 0
+    try { size = fs.statSync(logFile).size } catch {}
+    if (size + bytes > MAX_LOG_BYTES) {
+      try { fs.rmSync(logBackupFile, { force: true }) } catch {}
+      try { fs.renameSync(logFile, logBackupFile) } catch {}
+    }
+    fs.appendFileSync(logFile, chunk, 'utf8')
+  } catch {}
+}
+
 function log(message) {
-  fs.appendFileSync(logFile, String(message) + '\n')
+  const line = formatLog(message)
+  const bytes = Buffer.byteLength(line, 'utf8')
+  if (logPendingBytes + bytes > MAX_LOG_BYTES) {
+    logPending = []
+    logPendingBytes = 0
+  }
+  logPending.push(line)
+  logPendingBytes += bytes
+  void flushLog()
 }
 
 function fail(error) {
   if (quitting) return
   quitting = true
-  log(error.stack || error)
-  if (!smoke) dialog.showErrorBox('本地引擎启动或运行失败', error.message + '\n日志文件 ' + logFile)
+  log(error)
+  flushLogSync()
+  if (!smoke) dialog.showErrorBox('本地引擎启动或运行失败', (error?.message || String(error)) + '\n日志文件 ' + logFile)
   else console.error(error, logFile)
-  host?.stdin.end()
+  try { host?.stdin.end() } catch {}
   app.exit(1)
+}
+
+function isExistingFile(filePath) {
+  if (!filePath) return false
+  try { return fs.statSync(filePath).isFile() } catch { return false }
 }
 
 function launch() {
@@ -41,8 +120,15 @@ function launch() {
   const root = roots.find(dir =>
     fs.existsSync(path.join(dir, 'backend/app')) && fs.existsSync(path.join(dir, 'scripts/desktop_backend.py')))
   if (!root) throw Error('请将应用放在包含 backend 和 scripts 的图库目录中')
-  const python = [path.join(root, 'python/python.exe'), path.join(root, 'backend/.venv/Scripts/python.exe'),
-    'D:/Agy-Work/AutoSelectZP/backend/.venv/Scripts/python.exe'].find(p => fs.existsSync(p))
+  const pythonCandidates = [
+    (process.env.NAS_CATALOG_PYTHON || '').trim(),
+    path.join(root, 'python/python.exe'),
+    path.join(root, 'backend/.venv/Scripts/python.exe'),
+  ]
+  if (!app.isPackaged) {
+    pythonCandidates.push((process.env.PYTHON_BIN || '').trim())
+  }
+  const python = pythonCandidates.find(isExistingFile)
   if (!python) throw Error('找不到 Python 运行环境')
   const supervisor = app.isPackaged ? path.join(process.resourcesPath, 'BackendHost.exe')
     : path.join(__dirname, 'supervisor/BackendHost.exe')
@@ -60,15 +146,24 @@ function launch() {
     if (!quitting && !closing) fail(Error('本地引擎已退出 (' + code + ')'))
   }))
   return new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(Error('本地引擎启动超时')), 45000)
-    host.once('error', reject)
+    let settled = false
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeout)
+      fn(value)
+    }
+    const timeout = setTimeout(() => finish(reject, Error('本地引擎启动超时')), 45000)
+    host.once('error', err => finish(reject, err))
+    host.once('exit', code => finish(reject, Error('本地引擎提前退出 (' + code + ')')))
     createInterface({ input: host.stdout }).on('line', line => {
       let event
       try { event = JSON.parse(line) } catch { return }
       if (event.ready && Number.isInteger(event.port) && event.port > 0 && event.port <= 65535) {
-        clearTimeout(timeout)
-        resolve('http://127.0.0.1:' + event.port)
-      } else if (event.ready === false) reject(Error(event.error))
+        finish(resolve, 'http://127.0.0.1:' + event.port)
+      } else if (event.ready === false) {
+        finish(reject, Error(event.error || '本地引擎初始化失败'))
+      }
     })
     host.stdin.write(token + '\n')
   })
@@ -97,40 +192,104 @@ function show() {
   target.focus()
 }
 
-async function request(endpoint, method = 'GET') {
+async function request(endpoint, method = 'GET', timeoutMs = 8000) {
   const response = await fetch(origin + '/api/system/' + endpoint, {
-    method, headers: { 'X-Desktop-Token': token }, redirect: 'error', signal: AbortSignal.timeout(4000)
+    method, headers: { 'X-Desktop-Token': token }, redirect: 'error', signal: AbortSignal.timeout(timeoutMs)
   })
-  if (!response.ok) throw Error('本地引擎请求失败 ' + response.status)
+  if (!response.ok) {
+    let detail = ''
+    try {
+      const body = await response.json()
+      if (body && body.detail) detail = String(body.detail)
+    } catch {}
+    throw Error(detail || ('本地引擎请求失败 ' + response.status))
+  }
   return response.json()
+}
+
+function saveWindowState() {
+  if (smoke || !win || win.isDestroyed()) return
+  try {
+    fs.writeFileSync(stateFile, JSON.stringify({ ...win.getNormalBounds(), maximized: win.isMaximized() }))
+  } catch (e) {
+    log(e)
+  }
+}
+
+async function showCloseDialog(options) {
+  const parent = win && !win.isDestroyed() ? win : null
+  return parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options)
+}
+
+async function forceQuit() {
+  saveWindowState()
+  quitting = true
+  try { host?.stdin.end() } catch {}
+  if (exited) await Promise.race([exited, delay(3000, -1)])
+  try { if (host && host.exitCode === null) host.kill() } catch {}
+  tray?.destroy()
+  flushLogSync()
+  app.exit(0)
 }
 
 async function close() {
   if (closing || quitting) return
   closing = true
   try {
-    const status = await request('status')
-    if (!smoke && (status.busy || status.transfer.active || status.learning.running || status.learning.queued)) {
+    let status
+    try {
+      status = await request('status', 'GET', 8000)
+    } catch (error) {
+      if (smoke || !host || host.exitCode !== null) return fail(error)
+      log(error)
       show()
-      const { response } = await dialog.showMessageBox(win, {
-        type: 'question', message: '当前有后台任务正在运行',
-        buttons: ['最小化到托盘', '安全停止并退出', '取消'], defaultId: 0, cancelId: 2
+      const { response } = await showCloseDialog({
+        type: 'warning',
+        message: '本地引擎暂时响应较慢',
+        detail: '后台可能正在执行扫描、同步或数据库写入。建议最小化到托盘等待完成，或选择强制停止并退出。',
+        buttons: ['最小化到托盘', '强制停止并退出', '取消'],
+        defaultId: 0,
+        cancelId: 2,
       })
-      if (response === 0) win.hide()
+      if (response === 0 && win && !win.isDestroyed()) win.hide()
+      if (response === 1) await forceQuit()
+      return
+    }
+    if (!smoke && (status.busy || status.transfer?.active || status.learning?.running || status.learning?.queued)) {
+      show()
+      const { response } = await showCloseDialog({
+        type: 'question',
+        message: '当前有后台任务正在运行',
+        buttons: ['最小化到托盘', '安全停止并退出', '取消'],
+        defaultId: 0,
+        cancelId: 2,
+      })
+      if (response === 0 && win && !win.isDestroyed()) win.hide()
       if (response !== 1) return
     }
-    if (!smoke) fs.writeFileSync(stateFile, JSON.stringify({ ...win.getNormalBounds(), maximized: win.isMaximized() }))
-    await request('shutdown', 'POST')
-    host.stdin.end()
-    const code = await Promise.race([exited, delay(5000, -1)])
+    saveWindowState()
+    await request('shutdown', 'POST', 8000)
+    try { host.stdin.end() } catch {}
+    const code = await Promise.race([exited, delay(10000, -1)])
     if (code !== 0 && smoke) throw Error('引擎退出失败 ' + code)
     quitting = true
     tray?.destroy()
+    flushLogSync()
     app.exit(0)
   } catch (error) {
-    if (smoke || host.exitCode !== null) return fail(error)
+    if (smoke || !host || host.exitCode !== null) return fail(error)
     log(error)
-    dialog.showErrorBox('暂时无法退出', '请等待当前操作完成后重试。')
+    show()
+    const { response } = await showCloseDialog({
+      type: 'warning',
+      message: '本地引擎暂未完成安全停止',
+      detail: (error?.message ? error.message + '\n' : '') + '建议最小化到托盘等待完成，或选择强制停止并退出。',
+      buttons: ['最小化到托盘', '强制停止并退出', '取消'],
+      defaultId: 0,
+      cancelId: 2,
+    })
+    if (response === 0 && win && !win.isDestroyed()) win.hide()
+    if (response === 1) await forceQuit()
   } finally {
     closing = false
   }
@@ -159,16 +318,55 @@ async function start() {
     if (url.startsWith('https://docs.github.com/')) shell.openExternal(url).catch(log)
     return { action: 'deny' }
   })
+  contents.on('context-menu', (_e, params) => {
+    const flags = params.editFlags || {}
+    const template = []
+    if (params.isEditable) {
+      template.push(
+        { label: '剪切', enabled: Boolean(flags.canCut), click: () => contents.cut() },
+        { label: '复制', enabled: Boolean(flags.canCopy), click: () => contents.copy() },
+        { label: '粘贴', enabled: Boolean(flags.canPaste), click: () => contents.paste() },
+        { type: 'separator' },
+        { label: '全选', enabled: Boolean(flags.canSelectAll), click: () => contents.selectAll() },
+      )
+    } else if (params.selectionText) {
+      template.push(
+        { label: '复制', enabled: Boolean(flags.canCopy), click: () => contents.copy() },
+      )
+    }
+    if (template.length > 0 && win && !win.isDestroyed()) {
+      Menu.buildFromTemplate(template).popup({ window: win })
+    }
+  })
   contents.on('before-input-event', (e, input) => {
     if (input.type !== 'keyDown' || input.isAutoRepeat) return
-    if (input.key === 'F12') contents.toggleDevTools()
-    if (input.control && input.key.toLowerCase() === 'r') contents.reload()
+    if (input.key === 'F12') {
+      contents.toggleDevTools()
+      e.preventDefault()
+      return
+    }
+    if (!input.control || input.alt || input.meta) return
+    const key = input.key.toLowerCase()
+    if (key === 'r') {
+      contents.reload()
+      e.preventDefault()
+    } else if (key === '=' || key === '+' || input.code === 'Equal' || input.code === 'NumpadAdd') {
+      contents.setZoomLevel(Math.min(4, contents.getZoomLevel() + 0.5))
+      e.preventDefault()
+    } else if (key === '-' || key === '_' || input.code === 'Minus' || input.code === 'NumpadSubtract') {
+      contents.setZoomLevel(Math.max(-4, contents.getZoomLevel() - 0.5))
+      e.preventDefault()
+    } else if (key === '0' || input.code === 'Digit0' || input.code === 'Numpad0') {
+      contents.setZoomLevel(0)
+      e.preventDefault()
+    }
   })
-  ipcMain.on('minimize-to-tray', e => { if (e.sender === contents) win.hide() })
+  ipcMain.on('minimize-to-tray', e => { if (e.sender === contents && win && !win.isDestroyed()) win.hide() })
   tray = new Tray(icon)
   tray.setToolTip('人物分类图库')
   tray.setContextMenu(Menu.buildFromTemplate([{ label: '显示窗口', click: show }, { label: '退出应用', click: close }]))
   tray.on('click', show)
+  win.on('minimize', () => {})
   win.on('close', e => { if (!quitting) { e.preventDefault(); void close() } })
   await win.loadURL(origin)
   if (maximized) win.maximize()

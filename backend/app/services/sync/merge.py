@@ -396,7 +396,18 @@ def _split_pending(conn, rows):
         yield from parts
 
 
-def _describe(conn, etype, eid, op, value):
+_PERSON_FIELD_LABELS: dict[str, str] = {
+    "name": "姓名",
+    "role_tag": "角色标签",
+    "threshold_override": "自动阈值",
+    "manual_cover_face_id": "封面头像",
+    "__delete__": "删除人物",
+    "__merge__": "合并人物",
+    "__merge_target__": "合并人物",
+}
+
+
+def _describe(conn, etype, eid, op, value, field: str = ""):
     info = {"op": op, "value": value}
     if etype == "face":
         photo = conn.execute("SELECT file_name FROM photos JOIN faces ON faces.photo_id=photos.id WHERE faces.id=?",
@@ -412,6 +423,49 @@ def _describe(conn, etype, eid, op, value):
             label = ("归类为" if action == "assign" else "排除") + name
         info.update(display_label=label, photo_file_name=photo[0] if photo else "未知照片",
                     face_crop_url=f"/api/people/faces/{eid}/crop")
+    elif etype == "person":
+        person = conn.execute("SELECT name FROM persons WHERE id=?", (eid,)).fetchone()
+        before = _loads(op.get("before_json") if "before_json" in op else op.get("before"))
+        payload = _loads(op.get("payload_json") if "payload_json" in op else op.get("payload"))
+        person_name = (
+            (str(person[0]) if person and person[0] else "")
+            or str(before.get("name") or "")
+            or str(payload.get("target_name") or "")
+            or str(payload.get("name") or "")
+            or "未命名人物"
+        )
+        operation = str(op.get("operation") or "")
+        effective_field = field
+        if not effective_field:
+            if operation == "person.delete":
+                effective_field = "__delete__"
+            elif operation == "person.merge":
+                effective_field = "__merge__"
+            elif operation == "person.set_cover":
+                effective_field = "manual_cover_face_id"
+        if effective_field == "__delete__":
+            label = f"删除人物「{person_name}」"
+        elif effective_field in ("__merge__", "__merge_target__"):
+            tgt_id = str(payload.get("target_person_id") or value or "")
+            tgt_row = conn.execute("SELECT name FROM persons WHERE id=?", (tgt_id,)).fetchone() if tgt_id else None
+            tgt_name = (str(tgt_row[0]) if tgt_row and tgt_row[0] else "") or str(payload.get("target_name") or "目标人物")
+            label = f"合并至「{tgt_name}」"
+        elif effective_field == "manual_cover_face_id":
+            label = "固定封面头像" if value else "恢复自动封面"
+        elif effective_field == "threshold_override":
+            label = f"自动阈值 {float(value):.2f}" if isinstance(value, (int, float)) else "恢复默认自动阈值"
+        elif effective_field == "role_tag":
+            label = f"角色标签「{value}」" if value else "清空角色标签"
+        elif effective_field == "name":
+            label = f"改名为「{value}」"
+        else:
+            flabel = _PERSON_FIELD_LABELS.get(effective_field, effective_field or "属性")
+            label = f"{flabel}：{value if value not in (None, '') else '空'}"
+        info.update(
+            display_label=label,
+            person_name=person_name,
+            field_label=_PERSON_FIELD_LABELS.get(effective_field, effective_field),
+        )
     return info
 
 
@@ -462,14 +516,30 @@ def _op_targets(op: dict[str, Any], conn=None) -> list[tuple[str, str, str, Any]
     return []
 
 
-def _conflict_summary(etype: str, eid: str, field: str, local_val: Any, remote_val: Any) -> str:
+def _conflict_summary(
+    etype: str,
+    eid: str,
+    field: str,
+    local_val: Any,
+    remote_val: Any,
+    *,
+    person_name: str = "",
+    local_label: str = "",
+    remote_label: str = "",
+) -> str:
     if etype == "person":
-        if field == "__delete__":
-            return f"人物 {eid} 在一端被删除，在另一端被修改"
-        return f"同一人物 ({eid}) 的「{field}」存在冲突：本机为 {local_val!r}，NAS 为 {remote_val!r}"
+        pname = person_name or "该人物"
+        flabel = _PERSON_FIELD_LABELS.get(field, field)
+        l_txt = local_label or (str(local_val) if local_val not in (None, "") else "空")
+        r_txt = remote_label or (str(remote_val) if remote_val not in (None, "") else "空")
+        if field in ("__delete__", "__merge__", "__merge_target__"):
+            return f"人物「{pname}」存在操作冲突：本机「{l_txt}」，NAS「{r_txt}」"
+        return f"人物「{pname}」的{flabel}存在冲突：本机「{l_txt}」，NAS「{r_txt}」"
     if etype == "face":
-        return f"同一张人脸 ({eid}) 的归属存在冲突：本机为 {local_val!r}，NAS 为 {remote_val!r}"
-    return f"{etype}:{eid} ({field}) 存在并发冲突"
+        l_txt = local_label or str(local_val)
+        r_txt = remote_label or str(remote_val)
+        return f"同一张人脸的归属存在冲突：本机「{l_txt}」，NAS「{r_txt}」"
+    return f"{etype}（{field}）存在并发冲突"
 
 
 def merge_and_apply_remote_ops(
@@ -547,11 +617,22 @@ def merge_and_apply_remote_ops(
                     has_conflict = True
                     conflicted_local_ids.add(lop["op_id"])
                     cid = uuid.uuid4().hex[:16]
-                    local = _describe(conn, etype, eid, lop, l_val)
-                    remote = _describe(conn, etype, eid, rop, r_val)
+                    local = _describe(conn, etype, eid, lop, l_val, field=l_field)
+                    remote = _describe(conn, etype, eid, rop, r_val, field=r_field)
                     if etype == "face":
                         summary = (f"照片 {local['photo_file_name']} 中的人脸存在冲突："
                                    f"本机「{local['display_label']}」，NAS「{remote['display_label']}」")
+                    elif etype == "person":
+                        summary = _conflict_summary(
+                            etype,
+                            eid,
+                            r_field if same_field else "__delete__",
+                            l_val,
+                            r_val,
+                            person_name=str(local.get("person_name") or remote.get("person_name") or ""),
+                            local_label=str(local.get("display_label") or ""),
+                            remote_label=str(remote.get("display_label") or ""),
+                        )
                     else:
                         summary = _conflict_summary(etype, eid, r_field if same_field else "__delete__", l_val, r_val)
                     conn.execute(
@@ -636,6 +717,48 @@ def list_conflicts(db: Database, *, only_open: bool = True) -> list[dict[str, An
     return out
 
 
+def _resolve_conflict_row_in(
+    conn: sqlite3.Connection,
+    db: Database,
+    row: sqlite3.Row,
+    choice: str,
+    affected: set[str],
+) -> None:
+    conflict_id = str(row["id"])
+    local_info = _loads(row["local_json"])
+    remote_info = _loads(row["remote_json"])
+    local_op_id = str(row["local_op_id"])
+    remote_op = remote_info.get("op") if isinstance(remote_info, dict) else None
+    local_op = local_info.get("op") if isinstance(local_info, dict) else None
+
+    if choice == "keep_remote":
+        if remote_op:
+            _apply_single_op_in(conn, db, remote_op, affected_persons=affected)
+            rop_id = str(remote_op.get("op_id") or row["remote_op_id"])
+            if rop_id:
+                conn.execute(
+                    "INSERT OR IGNORE INTO sync_applied(op_id, commit_id, revision, applied_at) VALUES (?,?,?,?)",
+                    (rop_id, str(remote_op.get("commit_id") or "resolved"), int(remote_op.get("revision") or 0), now_iso()),
+                )
+        conn.execute("UPDATE sync_ops SET status='dropped' WHERE op_id=?", (local_op_id,))
+    else:
+        # Keep local: re-mark local op pending so next push commits it, and mark remote op applied/superseded
+        if local_op:
+            _apply_single_op_in(conn, db, local_op, affected_persons=affected)
+        conn.execute("UPDATE sync_ops SET status='pending' WHERE op_id=?", (local_op_id,))
+        rop_id = str((remote_op or {}).get("op_id") or row["remote_op_id"])
+        if rop_id:
+            conn.execute(
+                "INSERT OR IGNORE INTO sync_applied(op_id, commit_id, revision, applied_at) VALUES (?,?,?,?)",
+                (rop_id, "superseded", 0, now_iso()),
+            )
+
+    conn.execute(
+        "UPDATE sync_conflicts SET status='resolved', resolution=? WHERE id=?",
+        (choice, conflict_id),
+    )
+
+
 def resolve_conflict(db: Database, conflict_id: str, choice: str) -> dict[str, Any]:
     """Resolve an open conflict with `keep_local` or `keep_remote` atomically."""
     if choice not in ("keep_local", "keep_remote"):
@@ -647,38 +770,25 @@ def resolve_conflict(db: Database, conflict_id: str, choice: str) -> dict[str, A
             raise KeyError("冲突记录不存在")
         if row["status"] != "open":
             return {"id": conflict_id, "status": "resolved", "resolution": row["resolution"]}
-        local_info = _loads(row["local_json"])
-        remote_info = _loads(row["remote_json"])
-        local_op_id = str(row["local_op_id"])
-        remote_op = remote_info.get("op") if isinstance(remote_info, dict) else None
-        local_op = local_info.get("op") if isinstance(local_info, dict) else None
-
-        if choice == "keep_remote":
-            if remote_op:
-                _apply_single_op_in(conn, db, remote_op, affected_persons=affected)
-                rop_id = str(remote_op.get("op_id") or row["remote_op_id"])
-                if rop_id:
-                    conn.execute(
-                        "INSERT OR IGNORE INTO sync_applied(op_id, commit_id, revision, applied_at) VALUES (?,?,?,?)",
-                        (rop_id, str(remote_op.get("commit_id") or "resolved"), int(remote_op.get("revision") or 0), now_iso()),
-                    )
-            conn.execute("UPDATE sync_ops SET status='dropped' WHERE op_id=?", (local_op_id,))
-        else:
-            # Keep local: re-mark local op pending so next push commits it, and mark remote op applied/superseded
-            if local_op:
-                _apply_single_op_in(conn, db, local_op, affected_persons=affected)
-            conn.execute("UPDATE sync_ops SET status='pending' WHERE op_id=?", (local_op_id,))
-            rop_id = str((remote_op or {}).get("op_id") or row["remote_op_id"])
-            if rop_id:
-                conn.execute(
-                    "INSERT OR IGNORE INTO sync_applied(op_id, commit_id, revision, applied_at) VALUES (?,?,?,?)",
-                    (rop_id, "superseded", 0, now_iso()),
-                )
-
-        conn.execute(
-            "UPDATE sync_conflicts SET status='resolved', resolution=? WHERE id=?",
-            (choice, conflict_id),
-        )
+        _resolve_conflict_row_in(conn, db, row, choice, affected)
         for pid in affected:
             db.refresh_person_cover_in(conn, pid)
     return {"id": conflict_id, "status": "resolved", "resolution": choice}
+
+
+def resolve_all_conflicts(db: Database, choice: str) -> dict[str, Any]:
+    """Resolve all open conflicts atomically in creation order."""
+    if choice not in ("keep_local", "keep_remote"):
+        raise ValueError("冲突解决方案必须为 keep_local 或 keep_remote")
+    affected: set[str] = set()
+    resolved_ids: list[str] = []
+    with db.transaction() as conn:
+        rows = conn.execute(
+            "SELECT * FROM sync_conflicts WHERE status='open' ORDER BY created_at ASC, id ASC"
+        ).fetchall()
+        for row in rows:
+            _resolve_conflict_row_in(conn, db, row, choice, affected)
+            resolved_ids.append(str(row["id"]))
+        for pid in affected:
+            db.refresh_person_cover_in(conn, pid)
+    return {"resolved": len(resolved_ids), "ids": resolved_ids, "resolution": choice, "choice": choice}

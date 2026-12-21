@@ -8,7 +8,7 @@ from .engine import (
     rollback_revision,
     sync_bidirectional,
 )
-from .merge import list_conflicts, resolve_conflict
+from .merge import list_conflicts, resolve_all_conflicts, resolve_conflict
 
 __all__ = [
     "cancel_sync",
@@ -17,6 +17,7 @@ __all__ = [
     "list_conflicts",
     "list_revisions",
     "purge_remote_embeddings",
+    "resolve_all_conflicts",
     "resolve_conflict",
     "rollback_revision",
     "sync_bidirectional",

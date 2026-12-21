@@ -35,8 +35,15 @@ def _normalize_rows(mat: np.ndarray) -> np.ndarray:
     return mat / np.maximum(norms, 1e-6)
 
 
-def cluster_unknowns(vectors: np.ndarray, distance: float) -> np.ndarray:
+def cluster_unknowns(
+    vectors: np.ndarray,
+    distance: float,
+    *,
+    cancel_ev: threading.Event | None = None,
+) -> np.ndarray | None:
     """Exact average linkage for small pools, bounded blocks plus vectorized centroid matching for large NAS libraries."""
+    if cancel_ev is not None and cancel_ev.is_set():
+        return None
     if _AgglomerativeClustering is not None:
         AgglomerativeClustering = _AgglomerativeClustering
     else:
@@ -65,6 +72,8 @@ def cluster_unknowns(vectors: np.ndarray, distance: float) -> np.ndarray:
     min_sim = 1.0 - distance + 0.025
 
     for start in range(0, n_vecs, 512):
+        if cancel_ev is not None and cancel_ev.is_set():
+            return None
         block = vectors[start:start + 512]
         local = group(block)
         n_local = int(local.max()) + 1
@@ -337,6 +346,7 @@ class ActiveFaceLearner:
         auto_entries: list[tuple[Any, ...]] = []  # (new_tuple, old_tuple, fid)
         auto_conflicts: dict[tuple[str, str], list[tuple[float, int]]] = defaultdict(list)
         updates: list[tuple[Any, ...]] = []  # (person_id, suggested_person_id, cluster_id, assignment_source, confidence, fid)
+        affected_person_ids: set[str] = set()
         need_cluster_ids: list[str] = []
         need_cluster_old: list[tuple[Any, ...]] = []
         need_cluster_vecs: list[np.ndarray] = []
@@ -373,11 +383,15 @@ class ActiveFaceLearner:
                 if int(r["embedding_dim"]) != main_dim:
                     if r["assignment_source"] in ("auto", "suggested"):
                         updates.append((None, None, None, "unassigned", 0.0, r["id"]))
+                        if r["person_id"]:
+                            affected_person_ids.add(r["person_id"])
                     continue
                 vec = _decode_unit_vec(r["embedding"], main_dim)
                 if vec is None:
                     if r["assignment_source"] in ("auto", "suggested"):
                         updates.append((None, None, None, "unassigned", 0.0, r["id"]))
+                        if r["person_id"]:
+                            affected_person_ids.add(r["person_id"])
                     continue
                 total_fg_faces += 1
                 valid_rows.append(r)
@@ -458,6 +472,8 @@ class ActiveFaceLearner:
                         new_t = (None, best_pid, None, "suggested", conf)
                         if new_t != old_t:
                             updates.append((*new_t, fid))
+                            if old_t[0]:
+                                affected_person_ids.add(old_t[0])
                         suggested_count += 1
                     else:
                         if recluster_all or r["assignment_source"] != "unassigned" or r["cluster_id"] is None:
@@ -482,6 +498,11 @@ class ActiveFaceLearner:
         for new_t, old_t, fid in auto_entries:
             if new_t != old_t:
                 updates.append((*new_t, fid))
+                if new_t[0] != old_t[0]:
+                    if new_t[0]:
+                        affected_person_ids.add(new_t[0])
+                    if old_t[0]:
+                        affected_person_ids.add(old_t[0])
         auto_entries.clear()
         auto_conflicts.clear()
 
@@ -502,11 +523,15 @@ class ActiveFaceLearner:
                 new_t = (None, None, base_cid, "unassigned", 0.0)
                 if new_t != need_cluster_old[0]:
                     updates.append((*new_t, need_cluster_ids[0]))
+                    if need_cluster_old[0][0]:
+                        affected_person_ids.add(need_cluster_old[0][0])
             else:
                 umat = _normalize_rows(np.vstack(need_cluster_vecs))
                 need_cluster_vecs.clear()
-                raw_labels = cluster_unknowns(umat, float(self.settings.face_cluster_eps))
+                raw_labels = cluster_unknowns(umat, float(self.settings.face_cluster_eps), cancel_ev=cancel_ev)
                 del umat
+                if raw_labels is None:
+                    return {"cancelled": True, "changed_faces": 0}
                 counts: dict[int, int] = defaultdict(int)
                 for lbl in raw_labels:
                     counts[int(lbl)] += 1
@@ -516,6 +541,8 @@ class ActiveFaceLearner:
                     new_t = (None, None, remap[int(lbl)], "unassigned", 0.0)
                     if new_t != old_t:
                         updates.append((*new_t, fid))
+                        if old_t[0]:
+                            affected_person_ids.add(old_t[0])
             need_cluster_ids.clear()
             need_cluster_old.clear()
             need_cluster_vecs.clear()
@@ -538,7 +565,13 @@ class ActiveFaceLearner:
                         tuple(fids_with_target),
                     ):
                         live_rej.add((r[0], r[1]))
-                live_people = {r[0] for r in conn.execute("SELECT id FROM persons")} if fids_with_target else set()
+                target_pids = list({u[0] or u[1] for u in batch_u if u[0] or u[1]})
+                live_people: set[str] = set()
+                if target_pids:
+                    pph = ",".join("?" for _ in target_pids)
+                    live_people = {
+                        r[0] for r in conn.execute(f"SELECT id FROM persons WHERE id IN ({pph})", tuple(target_pids))
+                    }
                 safe_batch = [
                     u for u in batch_u
                     if (not (u[0] or u[1]) or (u[0] or u[1]) in live_people)
@@ -557,11 +590,25 @@ class ActiveFaceLearner:
             if start + chunk_sz < len(updates):
                 time.sleep(0.002)
 
-        # Refresh person covers quickly using per-person indexed lookup
+        # Refresh covers ONLY for persons affected by updates or having missing/stale covers
         if persons:
             with self.db.transaction() as conn:
-                for p in persons:
-                    self.db.refresh_person_cover_in(conn, p["id"])
+                stale_pids = {
+                    r[0]
+                    for r in conn.execute(
+                        """SELECT p.id FROM persons p
+                           WHERE p.cover_face_id IS NULL
+                              OR NOT EXISTS (
+                                  SELECT 1 FROM faces f
+                                  JOIN photos ph ON ph.id=f.photo_id AND ph.archived=0
+                                  WHERE f.id=p.cover_face_id AND f.person_id=p.id
+                                    AND f.is_background=0 AND f.crop_rel_path!=''
+                              )"""
+                    )
+                }
+                to_refresh = (affected_person_ids & person_map.keys()) | stale_pids
+                for pid in to_refresh:
+                    self.db.refresh_person_cover_in(conn, pid)
 
         if applied_changes > 0:
             self.db.checkpoint_passive()
@@ -708,7 +755,7 @@ class BackgroundFaceLearner:
         db: Database,
         settings: AppSettings,
         *,
-        debounce_s: float = 1.2,
+        debounce_s: float = 2.5,
         recluster_all: bool = False,
     ) -> dict[str, Any]:
         with self._cond:

@@ -352,30 +352,55 @@ class PreviewImageCache:
         self._cache: OrderedDict[tuple[str, int], np.ndarray] = OrderedDict()
         self._encoded: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
         self._encoded_bytes = 0
+        self._load_inflight: dict[tuple[str, int], threading.Event] = {}
+        self._enc_inflight: dict[tuple[str, int, int], threading.Event] = {}
 
     def get_or_load(self, key: str, path: Path, max_side: int = 1800, orig_w: int = 0, orig_h: int = 0) -> np.ndarray:
         ckey = (key, max_side)
-        with self._lock:
-            if ckey in self._cache:
-                self._cache.move_to_end(ckey)
-                return self._cache[ckey].copy()
-            larger = min((size for name, size in self._cache if name == key and size >= max_side > 0), default=None)
-            cached = self._cache.get((key, larger)) if larger else None
-            if larger:
-                self._cache.move_to_end((key, larger))
-        if cached is not None:
-            img = cached
-        elif orig_w > 0 or orig_h > 0:
-            img = decode_reduced_bgr(path, max_side=max_side, orig_w=orig_w, orig_h=orig_h, use_raw_half=(max_side <= 1800))
-        else:
-            img = decode_image_bgr(path, use_raw_half=(max_side <= 1800))
-        scaled = resize_limit(img, max_side)
-        with self._lock:
-            self._cache[ckey] = scaled
-            self._cache.move_to_end(ckey)
-            while len(self._cache) > self.max_items:
-                self._cache.popitem(last=False)
-            return scaled.copy()
+        while True:
+            my_ev: threading.Event | None = None
+            cached: np.ndarray | None = None
+            with self._lock:
+                if ckey in self._cache:
+                    self._cache.move_to_end(ckey)
+                    return self._cache[ckey].copy()
+                larger = min((size for name, size in self._cache if name == key and size >= max_side > 0), default=None)
+                if larger:
+                    cached = self._cache.get((key, larger))
+                    self._cache.move_to_end((key, larger))
+                if cached is None:
+                    inflight = self._load_inflight.get(ckey)
+                    if inflight is not None:
+                        wait_ev = inflight
+                    else:
+                        my_ev = threading.Event()
+                        self._load_inflight[ckey] = my_ev
+                        wait_ev = None
+                else:
+                    wait_ev = None
+            if wait_ev is not None:
+                wait_ev.wait()
+                continue
+            try:
+                if cached is not None:
+                    img = cached
+                elif orig_w > 0 or orig_h > 0:
+                    img = decode_reduced_bgr(path, max_side=max_side, orig_w=orig_w, orig_h=orig_h, use_raw_half=(max_side <= 1800))
+                else:
+                    img = decode_image_bgr(path, use_raw_half=(max_side <= 1800))
+                scaled = resize_limit(img, max_side)
+                with self._lock:
+                    self._cache[ckey] = scaled
+                    self._cache.move_to_end(ckey)
+                    while len(self._cache) > self.max_items:
+                        self._cache.popitem(last=False)
+                    return scaled.copy()
+            finally:
+                if my_ev is not None:
+                    with self._lock:
+                        if self._load_inflight.get(ckey) is my_ev:
+                            self._load_inflight.pop(ckey, None)
+                    my_ev.set()
 
     def get_cached_jpeg(self, key: str, max_side: int = 1800, quality: int = 88) -> bytes | None:
         ekey = (key, max_side, quality)
@@ -395,27 +420,46 @@ class PreviewImageCache:
         orig_h: int = 0,
     ) -> bytes:
         ekey = (key, max_side, quality)
-        with self._lock:
-            hit = self._encoded.get(ekey)
-            if hit is not None:
-                self._encoded.move_to_end(ekey)
-                return hit
-        img = self.get_or_load(key, path, max_side=max_side, orig_w=orig_w, orig_h=orig_h)
-        ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
-        if not ok:
-            raise RuntimeError("预览生成失败")
-        payload = buf.tobytes()
-        with self._lock:
-            old = self._encoded.pop(ekey, None)
-            if old is not None:
-                self._encoded_bytes -= len(old)
-            self._encoded[ekey] = payload
-            self._encoded_bytes += len(payload)
-            self._encoded.move_to_end(ekey)
-            while self._encoded and (self._encoded_bytes > self.max_encoded_bytes or len(self._encoded) > self.max_items * 4):
-                _, evicted = self._encoded.popitem(last=False)
-                self._encoded_bytes -= len(evicted)
-        return payload
+        while True:
+            my_ev: threading.Event | None = None
+            with self._lock:
+                hit = self._encoded.get(ekey)
+                if hit is not None:
+                    self._encoded.move_to_end(ekey)
+                    return hit
+                inflight = self._enc_inflight.get(ekey)
+                if inflight is not None:
+                    wait_ev = inflight
+                else:
+                    my_ev = threading.Event()
+                    self._enc_inflight[ekey] = my_ev
+                    wait_ev = None
+            if wait_ev is not None:
+                wait_ev.wait()
+                continue
+            try:
+                img = self.get_or_load(key, path, max_side=max_side, orig_w=orig_w, orig_h=orig_h)
+                ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+                if not ok:
+                    raise RuntimeError("预览生成失败")
+                payload = buf.tobytes()
+                with self._lock:
+                    old = self._encoded.pop(ekey, None)
+                    if old is not None:
+                        self._encoded_bytes -= len(old)
+                    self._encoded[ekey] = payload
+                    self._encoded_bytes += len(payload)
+                    self._encoded.move_to_end(ekey)
+                    while self._encoded and (self._encoded_bytes > self.max_encoded_bytes or len(self._encoded) > self.max_items * 4):
+                        _, evicted = self._encoded.popitem(last=False)
+                        self._encoded_bytes -= len(evicted)
+                return payload
+            finally:
+                if my_ev is not None:
+                    with self._lock:
+                        if self._enc_inflight.get(ekey) is my_ev:
+                            self._enc_inflight.pop(ekey, None)
+                    my_ev.set()
 
     def clear(self) -> None:
         with self._lock:

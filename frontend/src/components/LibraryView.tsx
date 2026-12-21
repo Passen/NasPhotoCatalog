@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { Calendar, FolderPlus, Sparkles, X } from 'lucide-react'
+import { Calendar, CheckSquare, FolderPlus, Sparkles, X } from 'lucide-react'
 import { api } from '../api'
 import { EmptyAlbum, PhotoGrid } from './PhotoGrid'
 import type { PersonOut, PhotoSummary, TimelineYear } from '../types'
@@ -16,6 +16,7 @@ interface LibraryViewProps {
   selectedIds?: string[]
   onSelectionChange?: (ids: string[]) => void
   onExportIds:(ids:string[])=>void
+  scrollTopRef?: React.MutableRefObject<number>
   reader: boolean
   publisher: boolean
   total: number
@@ -42,7 +43,7 @@ function monthRange(ym: string): [string, string] {
 }
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
-  filters:f,selectionKey,canClear,onSelectionChange,onExportIds,reader,
+  filters:f,selectionKey,canClear,selectedIds,onSelectionChange,onExportIds,scrollTopRef,reader,
   publisher,
   total,
   loadingMore,
@@ -60,42 +61,116 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onOpenReview,
   onOpenImport,
 }) => {
-  const [selected,setSelected] = React.useState(new Set<string>())
+  const [localSelected, setLocalSelected] = React.useState(new Set<string>())
+  const selected = React.useMemo(
+    () => (selectedIds !== undefined ? new Set(selectedIds) : localSelected),
+    [selectedIds, localSelected],
+  )
+  const [selectMode, setSelectMode] = useState(false)
   const [timeline, setTimeline] = useState<TimelineYear[]>([])
   const [expandedYear, setExpandedYear] = useState('')
   const anchor = React.useRef('')
+  const anchorSelected = React.useRef(true)
+  const scrollRef = React.useRef<HTMLElement>(null)
+  const prevSelectionKey = React.useRef(selectionKey)
+
   const updateSelected = React.useCallback((next: Set<string>) => {
-    setSelected(next)
+    if (selectedIds === undefined) setLocalSelected(next)
     onSelectionChange?.([...next])
-  }, [onSelectionChange])
-  const clear = React.useCallback(()=>{anchor.current='';updateSelected(new Set())},[updateSelected])
-  React.useLayoutEffect(clear,[selectionKey,clear])
+  }, [selectedIds, onSelectionChange])
+
+  const clear = React.useCallback(() => {
+    anchor.current = ''
+    anchorSelected.current = true
+    updateSelected(new Set())
+  }, [updateSelected])
+
+  React.useLayoutEffect(() => {
+    if (prevSelectionKey.current !== selectionKey) {
+      prevSelectionKey.current = selectionKey
+      clear()
+      setSelectMode(false)
+    }
+  }, [selectionKey, clear])
+
+  React.useLayoutEffect(() => {
+    const el = scrollRef.current
+    if (el && !banner && scrollTopRef && scrollTopRef.current > 0) {
+      el.scrollTop = scrollTopRef.current
+      el.dispatchEvent(new Event('scroll'))
+    }
+  }, [banner, scrollTopRef])
+
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el || banner) return
+    const handleScroll = () => {
+      if (scrollTopRef) scrollTopRef.current = el.scrollTop
+      if (
+        el.scrollTop > 20
+        && !loadingMore
+        && photos.length < total
+        && el.scrollHeight - el.scrollTop - el.clientHeight < 500
+      ) {
+        onMore()
+      }
+    }
+    el.addEventListener('scroll', handleScroll, { passive: true })
+    return () => el.removeEventListener('scroll', handleScroll)
+  }, [banner, loadingMore, photos.length, total, onMore, scrollTopRef])
+
   useEffect(() => {
     if (banner || !hasPhotos) { setTimeline([]); return }
     const ctrl = new AbortController()
     api.getTimeline(activeFolder, selectedPersons.map(p => p.id), f.personMode, ctrl.signal)
-      .then(res => { if (!ctrl.signal.aborted) setTimeline(res.years) })
+      .then(res => {
+        if (ctrl.signal.aborted) return
+        setTimeline(res.years)
+        if (res.years.length === 1 && res.years[0].months.length > 1) {
+          setExpandedYear(res.years[0].year)
+        } else {
+          setExpandedYear(prev => (res.years.some(y => y.year === prev) ? prev : ''))
+        }
+      })
       .catch(() => {})
     return () => ctrl.abort()
   }, [banner, hasPhotos, activeFolder, selectedPersons.map(p => p.id).join(','), f.personMode])
-  React.useEffect(()=>{
-    if (!canClear || !selected.size) return
-    const key=(e:KeyboardEvent)=>{if(e.key==='Escape' && !document.querySelector('dialog[open]')) clear()}
-    window.addEventListener('keydown',key)
-    return ()=>window.removeEventListener('keydown',key)
-  },[canClear,selected,clear])
-  const pick=(index:number,range:boolean)=>{
-    const next=new Set(selected)
-    const id=photos[index].id
-    const start=range ? photos.findIndex(p=>p.id===anchor.current) : -1
-    if(start>=0) photos.slice(Math.min(start,index),Math.max(start,index)+1).forEach(p=>next.add(p.id))
-    else {
-      if(next.has(id)) next.delete(id)
-      else next.add(id)
-      anchor.current=id
+
+  React.useEffect(() => {
+    if (!canClear || (!selected.size && !selectMode)) return
+    const key = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !document.querySelector('dialog[open]')) {
+        clear()
+        setSelectMode(false)
+      }
+    }
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  }, [canClear, selected.size, selectMode, clear])
+
+  const pick = (index: number, range: boolean) => {
+    const next = new Set(selected)
+    const id = photos[index].id
+    const start = range ? photos.findIndex(p => p.id === anchor.current) : -1
+    if (start >= 0) {
+      const slice = photos.slice(Math.min(start, index), Math.max(start, index) + 1)
+      const shouldAdd = anchorSelected.current && !(next.has(id) && slice.every(p => next.has(p.id)))
+      slice.forEach(p => {
+        if (shouldAdd) next.add(p.id)
+        else next.delete(p.id)
+      })
+      anchor.current = id
+      anchorSelected.current = shouldAdd
+    } else {
+      const adding = !next.has(id)
+      if (adding) next.add(id)
+      else next.delete(id)
+      anchor.current = id
+      anchorSelected.current = adding
     }
     updateSelected(next)
   }
+
   if (!banner && !hasPhotos && !photos.length) {
     return (
       <EmptyAlbum
@@ -120,10 +195,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     : (activeFolder || '所有照片')
 
   const hasExtraFilters = Boolean(f.dateFrom || f.dateTo || f.onlyRaw)
+  const showTimeline = !banner && timeline.length >= 1 && (timeline.length > 1 || timeline[0].months.length > 1)
   const activeYearObj = timeline.find(y => y.year === expandedYear)
 
   return (
-    <main className="album-scroll" key={banner ? "visual" : JSON.stringify([activeFolder, selectedPersons.map(p => p.id)])}>
+    <main ref={scrollRef} className="album-scroll" key={banner ? "visual" : JSON.stringify([activeFolder, selectedPersons.map(p => p.id)])}>
       {banner ?? <div className="page-heading">
         <div className="min-w-0">
           <h1 title={heading}>{heading}</h1>
@@ -164,9 +240,18 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         {(f.dateFrom||f.dateTo)&&<button onClick={()=>{f.setDateFrom('');f.setDateTo('');setExpandedYear('')}}>清除日期</button>}
         <button aria-pressed={f.onlyRaw} onClick={()=>f.setOnlyRaw(!f.onlyRaw)}>仅 RAW</button>
         {selectedPersons.length>1 && <button onClick={()=>f.setPersonMode(f.personMode==='all'?'any':'all')}>{f.personMode==='all'?'合照(全部)':'任一人物'}</button>}
+        <button
+          type="button"
+          aria-pressed={selectMode}
+          onClick={() => setSelectMode(v => !v)}
+          title="开启后点击照片即可直接勾选；平时也可按住 Ctrl 点击勾选"
+          className="inline-flex items-center gap-1"
+        >
+          <CheckSquare size={13} /> 批量选择
+        </button>
       </div>}
 
-      {!banner && timeline.length > 1 && (
+      {showTimeline && (
         <div className="px-6 pb-2 space-y-1.5 text-xs">
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="text-gray-500 flex items-center gap-1"><Calendar size={12} /> 时间轴：</span>
@@ -178,16 +263,22 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               全部
             </button>
             {timeline.map((yr) => {
-              const active = f.dateFrom.startsWith(yr.year) && f.dateTo.startsWith(yr.year)
+              const isYearActive = f.dateFrom.startsWith(yr.year) && f.dateTo.startsWith(yr.year)
               return (
                 <button
                   key={yr.year}
                   type="button"
-                  className={`px-2 py-0.5 rounded-full border ${active ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'}`}
+                  className={`px-2 py-0.5 rounded-full border ${isYearActive ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-gray-700 border-gray-200 hover:bg-gray-50'}`}
                   onClick={() => {
-                    setExpandedYear(prev => prev === yr.year ? '' : yr.year)
-                    f.setDateFrom(`${yr.year}-01-01`)
-                    f.setDateTo(`${yr.year}-12-31`)
+                    if (isYearActive) {
+                      f.setDateFrom('')
+                      f.setDateTo('')
+                      setExpandedYear('')
+                    } else {
+                      setExpandedYear(yr.year)
+                      f.setDateFrom(`${yr.year}-01-01`)
+                      f.setDateTo(`${yr.year}-12-31`)
+                    }
                   }}
                 >
                   {yr.year}年 ({yr.count.toLocaleString()})
@@ -205,7 +296,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     key={m.ym}
                     type="button"
                     className={`px-2 py-0.5 rounded-full border ${active ? 'bg-blue-100 text-blue-800 border-blue-300 font-medium' : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'}`}
-                    onClick={() => { f.setDateFrom(from); f.setDateTo(to) }}
+                    onClick={() => {
+                      if (active) {
+                        f.setDateFrom('')
+                        f.setDateTo('')
+                      } else {
+                        f.setDateFrom(from)
+                        f.setDateTo(to)
+                      }
+                    }}
                   >
                     {m.month}月 ({m.count})
                   </button>
@@ -228,7 +327,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         <EmptyAlbum title="没有符合条件的照片" hint="尝试切换文件夹，或清除人物筛选和搜索词。" />
       ) : (
         <>
-          <PhotoGrid selected={selected} pick={pick} photos={photos} onOpen={onOpenReview} onReveal={onReveal} />
+          <PhotoGrid selected={selected} pick={pick} selectMode={selectMode} photos={photos} onOpen={onOpenReview} onReveal={onReveal} />
           {photos.length < total && (
             <button onClick={onMore} disabled={loadingMore} className="control more">
               {loadingMore ? '加载中…' : `继续加载 · 已显示 ${photos.length} / ${total} 张`}

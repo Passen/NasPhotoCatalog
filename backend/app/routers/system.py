@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 from typing import Any, Literal
@@ -24,11 +25,53 @@ router = APIRouter(prefix="/api/system", tags=["system"])
 def get_system_info(load_engines: bool = True) -> dict[str, Any]:
     db = runtime.db
     settings = config_manager.settings
-    photo_count = int((db.fetchone("SELECT COUNT(*) AS c FROM visible_photos") or {"c": 0})["c"])
-    person_count = int((db.fetchone("SELECT COUNT(*) AS c FROM nas_people") or {"c": 0})["c"])
-    pending_analysis_count = (
-        int((db.fetchone("SELECT COUNT(*) AS c FROM photos WHERE archived=0 AND scanned=0") or {"c": 0})["c"])
-    )
+
+    def _load_counts(conn) -> dict[str, Any]:
+        photo_count = int((conn.execute("SELECT COUNT(*) AS c FROM visible_photos").fetchone() or [0])[0])
+        person_count = int((conn.execute("SELECT COUNT(*) AS c FROM nas_people").fetchone() or [0])[0])
+        pending_analysis_count = int(
+            (conn.execute("SELECT COUNT(*) AS c FROM photos WHERE archived=0 AND scanned=0").fetchone() or [0])[0]
+        )
+        open_issues_count = int(
+            (conn.execute("SELECT COUNT(*) AS c FROM issue_log WHERE status='open'").fetchone() or [0])[0]
+        )
+        pending_ops_count = int(
+            (conn.execute("SELECT COUNT(*) AS c FROM sync_ops WHERE status='pending'").fetchone() or [0])[0]
+        )
+        open_conflicts_count = int(
+            (conn.execute("SELECT COUNT(*) AS c FROM sync_conflicts WHERE status='open'").fetchone() or [0])[0]
+        )
+        rev_row = conn.execute("SELECT value FROM nas_state WHERE key='sync_v3_revision'").fetchone()
+        try:
+            sync_revision = int(rev_row[0]) if rev_row else 0
+        except (TypeError, ValueError):
+            sync_revision = 0
+        scope_row = conn.execute("SELECT value FROM nas_state WHERE key='source_scope'").fetchone()
+        excluded_folders: list[str] = []
+        if scope_row:
+            try:
+                excluded_folders = list(json.loads(scope_row[0]).get("excluded", []))
+            except (TypeError, ValueError, AttributeError):
+                excluded_folders = []
+        empty_removal = not photo_count and bool(
+            conn.execute(
+                "SELECT 1 FROM nas_state WHERE key='empty_removal' AND value=?",
+                (settings.index_share,),
+            ).fetchone()
+        )
+        return {
+            "photo_count": photo_count,
+            "person_count": person_count,
+            "pending_analysis_count": pending_analysis_count,
+            "open_issues_count": open_issues_count,
+            "pending_ops_count": pending_ops_count,
+            "open_conflicts_count": open_conflicts_count,
+            "sync_revision": sync_revision,
+            "excluded_folders": excluded_folders,
+            "empty_removal": empty_removal,
+        }
+
+    counts = db.cached_query("system_info_counts:" + settings.index_share, _load_counts, immutable=False)
     if settings.is_readonly:
         face = {"ready": False, "backend": "NAS 人物索引", "provider": "只读", "embedding_dim": 0}
     elif load_engines or runtime._face_engine is not None:
@@ -46,24 +89,19 @@ def get_system_info(load_engines: bool = True) -> dict[str, Any]:
         "reader_only": is_reader_env(),
         "face_engine": face,
         "library_stats": {
-            "open_issues_count": db.open_issues_count(),
-            "pending_ops_count": db.pending_ops_count(),
-            "open_conflicts_count": db.open_conflicts_count(),
-            "sync_revision": db.sync_base_revision(),
+            "open_issues_count": counts["open_issues_count"],
+            "pending_ops_count": counts["pending_ops_count"],
+            "open_conflicts_count": counts["open_conflicts_count"],
+            "sync_revision": counts["sync_revision"],
             "device_name": settings.device_name,
             "active_dir": str(runtime.library_dir),
             "learning_status": face_learner_scheduler.status(runtime.library_dir),
             "library_dir": str(runtime.library_dir),
-            "photo_count": photo_count,
-            "person_count": person_count,
-            "pending_analysis_count": pending_analysis_count,
-            "excluded_folders": nas_folders.read_scope(db).get("excluded", []),
-            "empty_removal": not photo_count and bool(
-                db.fetchone(
-                    "SELECT 1 FROM nas_state WHERE key='empty_removal' AND value=?",
-                    (config_manager.settings.index_share,),
-                )
-            ),
+            "photo_count": counts["photo_count"],
+            "person_count": counts["person_count"],
+            "pending_analysis_count": counts["pending_analysis_count"],
+            "excluded_folders": counts["excluded_folders"],
+            "empty_removal": counts["empty_removal"],
         },
     }
 
@@ -316,8 +354,13 @@ def desktop_status():
     v3_prog = sync.get_sync_progress()
     v2_prog = catalog.get_transfer_progress()
     transfer = v3_prog if v3_prog.get("active") else v2_prog
-    return {"busy": job_manager.busy(), "job": job, "transfer": transfer,
-            "learning": face_learner_scheduler.status(runtime.library_dir)}
+    return {
+        "busy": job_manager.busy(),
+        "busy_writing": job_manager.busy_writing(),
+        "job": job,
+        "transfer": transfer,
+        "learning": face_learner_scheduler.status(runtime.library_dir),
+    }
 
 
 @router.post("/shutdown")
@@ -397,6 +440,14 @@ def run_sync(body: SyncRequest | None = None):
 @router.get("/sync/conflicts")
 def sync_conflicts():
     return {"conflicts": sync.list_conflicts(runtime.db, only_open=True)}
+
+
+@router.post("/sync/conflicts/resolve-all")
+def resolve_all_sync_conflicts(body: ConflictRequest):
+    _writable_settings()
+    result = _sync_call(sync.resolve_all_conflicts, runtime.db, body.choice)
+    preview_cache.clear()
+    return result
 
 
 @router.post("/sync/conflicts/{conflict_id}/resolve")

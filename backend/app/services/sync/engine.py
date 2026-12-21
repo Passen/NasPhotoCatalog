@@ -32,6 +32,7 @@ from .locking import smb_commit_lock
 from .merge import (_op_targets, _SIG_SQL, _import_faces, _record_pushed_photo_sigs, _resolve_face_alias,
                     _resolve_merged_person, list_conflicts, merge_and_apply_remote_ops)
 from .packs import (
+    iter_unpack_keys_from_packs,
     load_pack_index,
     model_fingerprint,
     read_embeddings_shard,
@@ -309,6 +310,108 @@ def check_remote_status(db: Database, settings: AppSettings) -> dict[str, Any]:
         }
 
 
+def _local_media_inventory(db: Database) -> tuple[dict[str, int], dict[str, int], set[str]]:
+    """One-pass local cache inventory (`thumbs_sizes`, `faces_sizes`, `blob_keys`) without per-file stat/SQL."""
+    thumbs: dict[str, int] = {}
+    faces: dict[str, int] = {}
+    for sub, dest in (("thumbs", thumbs), ("faces", faces)):
+        folder = db.library_dir / "cache" / sub
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    if not entry.name.lower().endswith(".webp"):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        if entry.is_file(follow_symlinks=False):
+                            dest[entry.name] = int(st.st_size)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    blobs = {str(r["key"]) for r in db.fetchall("SELECT key FROM catalog_media")}
+    return thumbs, faces, blobs
+
+
+def _has_local_from_inventory(
+    key: str,
+    rel: str,
+    thumbs: dict[str, int],
+    faces: dict[str, int],
+    blobs: set[str],
+) -> bool:
+    if key in blobs:
+        return True
+    norm = (rel or "").replace("\\", "/")
+    if norm.startswith("cache/thumbs/") and norm[13:] in thumbs:
+        return True
+    if norm.startswith("cache/faces/") and norm[12:] in faces:
+        return True
+    if key.startswith("thumb-"):
+        ident = key[6:]
+        if f"{ident[:16]}.webp" in thumbs or (len(ident) > 16 and f"{ident}.webp" in thumbs):
+            return True
+    elif key.startswith("face-"):
+        if f"{key[5:]}.webp" in faces:
+            return True
+    return False
+
+
+def _estimate_push_media(db: Database, photo_ops: list[dict[str, Any]] | None = None) -> tuple[int, int]:
+    """Quickly estimate media item count and total bytes before packing so sync progress has real totals."""
+    if photo_ops is None:
+        thumbs, faces, blobs = _local_media_inventory(db)
+        blob_sizes: dict[str, int] = {}
+        if blobs:
+            for r in db.fetchall("SELECT key, COALESCE(byte_size, length(data)) AS sz FROM catalog_media"):
+                blob_sizes[str(r["key"])] = int(r.get("sz") or 0)
+        est_count = 0
+        est_bytes = 0
+        for row in db.fetchall("SELECT id, thumb_rel_path FROM visible_photos"):
+            k = "thumb-" + row["id"]
+            rel = (row.get("thumb_rel_path") or "").replace("\\", "/")
+            sz = (
+                thumbs.get(rel[13:]) if rel.startswith("cache/thumbs/") else None
+            ) or thumbs.get(f"{row['id'][:16]}.webp") or thumbs.get(f"{row['id']}.webp") or blob_sizes.get(k, 0)
+            if sz > 0:
+                est_count += 1
+                est_bytes += sz
+        for row in db.fetchall("SELECT id, crop_rel_path FROM visible_faces WHERE is_background=0 AND crop_rel_path != ''"):
+            k = "face-" + row["id"]
+            rel = (row.get("crop_rel_path") or "").replace("\\", "/")
+            sz = (
+                faces.get(rel[12:]) if rel.startswith("cache/faces/") else None
+            ) or faces.get(f"{row['id']}.webp") or blob_sizes.get(k, 0)
+            if sz > 0:
+                est_count += 1
+                est_bytes += sz
+        return est_count, est_bytes
+
+    est_count = 0
+    est_bytes = 0
+    lib_dir = db.library_dir
+    for op in photo_ops:
+        payload = op["payload"]
+        photo = payload["photo"]
+        if photo.get("archived"):
+            continue
+        rels = [photo.get("thumb_rel_path") or f"cache/thumbs/{op['entity_id'][:16]}.webp"]
+        for face in payload.get("faces") or []:
+            if not face.get("is_background") and face.get("crop_rel_path"):
+                rels.append(face["crop_rel_path"])
+        for rel in rels:
+            if not rel:
+                continue
+            try:
+                st = (lib_dir / rel).stat(follow_symlinks=False)
+                if st.st_size > 0:
+                    est_count += 1
+                    est_bytes += int(st.st_size)
+            except OSError:
+                continue
+    return est_count, est_bytes
+
+
 def _collect_local_media_for_keys(
     db: Database,
     store: MediaStore,
@@ -485,24 +588,63 @@ def _apply_snapshot_bootstrap(
                             f"INSERT OR IGNORE INTO faces ({','.join(fcols)}) VALUES ({ph})",
                             fast_vals,
                         )
-                        for fid, pid in fast_manual:
-                            db.add_feedback_in(conn, fid, pid, "confirmed")
+                        if fast_manual:
+                            ts = now_iso()
+                            conn.executemany(
+                                "DELETE FROM face_feedback WHERE face_id=? AND person_id=? AND feedback_type='rejected'",
+                                fast_manual,
+                            )
+                            conn.executemany(
+                                "INSERT OR REPLACE INTO face_feedback (id, face_id, person_id, feedback_type, created_at) VALUES (?,?,?,?,?)",
+                                [(uuid.uuid4().hex[:16], fid, pid, "confirmed", ts) for fid, pid in fast_manual],
+                            )
                     if merge_rows:
                         _import_faces(conn, db, merge_rows, [], affected)
                         for r in conn.execute("SELECT alias_face_id, canonical_face_id FROM face_id_aliases"):
                             alias_map[r[0]] = r[1]
             elif t == "face_feedback":
+                parsed: dict[tuple[str, str], str] = {}
                 for fb in rows:
                     raw_fid = fb.get("face_id")
                     fid = alias_map.get(raw_fid, raw_fid) if raw_fid else None
                     pid = resolve_pid(fb.get("person_id"))
                     ftype = fb.get("feedback_type")
                     if fid and pid and ftype in ("confirmed", "rejected"):
-                        if (
-                            conn.execute("SELECT 1 FROM faces WHERE id=?", (fid,)).fetchone()
-                            and conn.execute("SELECT 1 FROM persons WHERE id=?", (pid,)).fetchone()
-                        ):
-                            db.add_feedback_in(conn, fid, pid, ftype)
+                        parsed[(fid, pid)] = ftype
+                if parsed:
+                    cand_fids = list({fid for fid, _ in parsed})
+                    cand_pids = list({pid for _, pid in parsed})
+                    valid_fids: set[str] = set()
+                    for start in range(0, len(cand_fids), 500):
+                        chunk = cand_fids[start : start + 500]
+                        ph = ",".join("?" for _ in chunk)
+                        valid_fids.update(
+                            r[0] for r in conn.execute(f"SELECT id FROM faces WHERE id IN ({ph})", tuple(chunk))
+                        )
+                    valid_pids: set[str] = set()
+                    for start in range(0, len(cand_pids), 500):
+                        chunk = cand_pids[start : start + 500]
+                        ph = ",".join("?" for _ in chunk)
+                        valid_pids.update(
+                            r[0] for r in conn.execute(f"SELECT id FROM persons WHERE id IN ({ph})", tuple(chunk))
+                        )
+                    ts = now_iso()
+                    del_params: list[tuple[str, str, str]] = []
+                    ins_params: list[tuple[str, str, str, str, str]] = []
+                    for (fid, pid), ftype in parsed.items():
+                        if fid in valid_fids and pid in valid_pids:
+                            opposite = "rejected" if ftype == "confirmed" else "confirmed"
+                            del_params.append((fid, pid, opposite))
+                            ins_params.append((uuid.uuid4().hex[:16], fid, pid, ftype, ts))
+                    if del_params:
+                        conn.executemany(
+                            "DELETE FROM face_feedback WHERE face_id=? AND person_id=? AND feedback_type=?",
+                            del_params,
+                        )
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO face_feedback (id, face_id, person_id, feedback_type, created_at) VALUES (?,?,?,?,?)",
+                            ins_params,
+                        )
             elif t in ("person_merges", "tombstones"):
                 cols = _SNAP_COLS[t]
                 ph = ",".join("?" for _ in cols)
@@ -806,7 +948,16 @@ def _sync_bidirectional_impl(
                     "message": "本机与 NAS 均尚无照片，请先导入文件夹后再同步",
                 }
             # Build immutable media packs + full snapshot + optional embeddings shards BEFORE acquiring lock
-            _sync_update(phase="media", direction="push", message="正在打包上传缩略图分片包…")
+            est_count, est_bytes = _estimate_push_media(db, None)
+            _sync_update(
+                phase="media",
+                direction="push",
+                current=0,
+                total=est_count,
+                bytes_done=0,
+                bytes_total=est_bytes,
+                message="正在打包上传缩略图分片包…",
+            )
             def _tracked_media(gen):
                 for key, data, sha in gen:
                     _sync_check_cancel()
@@ -910,29 +1061,31 @@ def _sync_bidirectional_impl(
             _apply_snapshot_bootstrap(db, v3, snap_info["file"], snap_info["sha256"], min_free_bytes=min_free_bytes)
             local_rev = int(ckpt["revision"])
             bootstrapped = True
-            # Cache thumbnails & foreground face crops from immutable packs
+            # Cache thumbnails & foreground face crops from immutable packs (single local inventory pass + pack-grouped reads)
+            thumbs_inv, faces_inv, blobs_inv = _local_media_inventory(db)
             wanted_keys: list[str] = []
             key_to_rel: dict[str, str] = {}
             for r in db.fetchall("SELECT id, thumb_rel_path FROM visible_photos"):
                 k = "thumb-" + r["id"]
-                if not store.has_local(k, r.get("thumb_rel_path") or "") and k in pack_index:
+                rel = r.get("thumb_rel_path") or f"cache/thumbs/{r['id'][:16]}.webp"
+                if k in pack_index and not _has_local_from_inventory(k, rel, thumbs_inv, faces_inv, blobs_inv):
                     wanted_keys.append(k)
-                    key_to_rel[k] = r.get("thumb_rel_path") or f"cache/thumbs/{r['id'][:16]}.webp"
+                    key_to_rel[k] = rel
             for r in db.fetchall("SELECT id, crop_rel_path FROM visible_faces WHERE is_background=0 AND crop_rel_path != ''"):
                 k = "face-" + r["id"]
-                if not store.has_local(k, r.get("crop_rel_path") or "") and k in pack_index:
+                rel = r["crop_rel_path"]
+                if k in pack_index and not _has_local_from_inventory(k, rel, thumbs_inv, faces_inv, blobs_inv):
                     wanted_keys.append(k)
-                    key_to_rel[k] = r["crop_rel_path"]
+                    key_to_rel[k] = rel
+            wanted_keys.sort(key=lambda k: (str(pack_index[k]["pack"]), int(pack_index[k]["offset"])))
             est_media_bytes = sum(int(pack_index[k]["length"]) for k in wanted_keys)
             check_disk_space(db.library_dir, est_media_bytes * 2, min_free_bytes=min_free_bytes)
             _sync_update(phase="media", direction="pull", current=0, total=len(wanted_keys), bytes_total=est_media_bytes, message="正在下载缩略图分片包…")
-            for start in range(0, len(wanted_keys), 512):
+            for k, data in iter_unpack_keys_from_packs(packs_dir, pack_index, wanted_keys):
                 _sync_check_cancel()
-                unpacked = unpack_keys_from_packs(packs_dir, pack_index, wanted_keys[start:start + 512])
-                for k, data in unpacked.items():
-                    if store.put_local(key_to_rel[k], data) is not None:
-                        downloaded_media += 1
-                    _sync_add_bytes(len(data), step=1)
+                if store.put_local(key_to_rel[k], data) is not None:
+                    downloaded_media += 1
+                _sync_add_bytes(len(data), step=1)
             with db.transaction() as conn:
                 db.set_state_in(conn, "sync_v3_revision", str(local_rev))
                 db.set_state_in(conn, "sync_v3_commit_id", str(ckpt["commit_id"]))
@@ -962,22 +1115,40 @@ def _sync_bidirectional_impl(
                             op_obj["revision"] = rdoc["revision"]
                             all_remote_ops.append(op_obj)
 
-            # Download newly added pack media needed by pulled photos/faces
+            # Download newly added pack media needed by pulled photos/faces using exact DB rel_paths
             if added_packs_from_pull:
+                pull_key_to_rel: dict[str, str] = {}
+                for op in all_remote_ops:
+                    if op.get("operation") == "photo.upsert":
+                        pl = op.get("payload") or {}
+                        ph_obj = pl.get("photo") or {}
+                        pid = ph_obj.get("id") or op.get("entity_id")
+                        if pid and ph_obj.get("thumb_rel_path"):
+                            pull_key_to_rel["thumb-" + str(pid)] = str(ph_obj["thumb_rel_path"])
+                        for face_obj in pl.get("faces") or []:
+                            fid = face_obj.get("id")
+                            if fid and face_obj.get("crop_rel_path"):
+                                pull_key_to_rel["face-" + str(fid)] = str(face_obj["crop_rel_path"])
                 new_entries = load_pack_index(packs_dir, added_packs_from_pull)
-                wanted_new = [k for k in new_entries if not store.has_local(k)]
+                thumbs_inv, faces_inv, blobs_inv = _local_media_inventory(db)
+                wanted_new: list[str] = []
+                wanted_rels: dict[str, str] = {}
+                for k in new_entries:
+                    rel = pull_key_to_rel.get(k) or store._default_rel_path(k)
+                    if rel and not _has_local_from_inventory(k, rel, thumbs_inv, faces_inv, blobs_inv):
+                        wanted_new.append(k)
+                        wanted_rels[k] = rel
+                wanted_new.sort(key=lambda k: (str(new_entries[k]["pack"]), int(new_entries[k]["offset"])))
                 est_bytes = sum(int(new_entries[k]["length"]) for k in wanted_new)
                 if est_bytes > 0:
                     check_disk_space(db.library_dir, est_bytes * 2, min_free_bytes=min_free_bytes)
                     _sync_update(phase="media", direction="pull", current=0, total=len(wanted_new), bytes_total=est_bytes, message="正在下载新增缩略图…")
-                    for start in range(0, len(wanted_new), 512):
+                    for k, data in iter_unpack_keys_from_packs(packs_dir, new_entries, wanted_new):
                         _sync_check_cancel()
-                        batch = unpack_keys_from_packs(packs_dir, new_entries, wanted_new[start:start + 512])
-                        for k, data in batch.items():
-                            rel = store._default_rel_path(k)
-                            if rel and store.put_local(rel, data) is not None:
-                                downloaded_media += 1
-                            _sync_add_bytes(len(data), step=1)
+                        rel = wanted_rels[k]
+                        if rel and store.put_local(rel, data) is not None:
+                            downloaded_media += 1
+                        _sync_add_bytes(len(data), step=1)
 
             merge_res = merge_and_apply_remote_ops(
                 db,
@@ -1076,13 +1247,33 @@ def _sync_bidirectional_impl(
         ops_file = f"{ops_sha[:16]}.jsonl.gz"
         _atomic_bytes(ops_dir / ops_file, ops_raw)
 
-        pack_index = load_pack_index(packs_dir, mf.get("all_packs") or []) if photo_ops else {}
-        new_media_items = _collect_local_media_for_keys(db, store, pack_index, photo_ops) if photo_ops else []
-        added_packs, added_entries = write_media_packs(packs_dir, new_media_items) if new_media_items else ([], {})
+        if photo_ops:
+            pack_index = load_pack_index(packs_dir, mf.get("all_packs") or [])
+            est_count, est_bytes = _estimate_push_media(db, photo_ops)
+            _sync_update(
+                phase="media",
+                direction="push",
+                current=0,
+                total=est_count,
+                bytes_done=0,
+                bytes_total=est_bytes,
+                message="正在打包上传新增缩略图分片包…",
+            )
+
+            def _tracked_delta(gen):
+                for key, data, sha in gen:
+                    _sync_check_cancel()
+                    _sync_add_bytes(len(data), step=1)
+                    yield key, data, sha
+
+            new_media_items = _tracked_delta(_collect_local_media_for_keys(db, store, pack_index, photo_ops))
+            added_packs, added_entries = write_media_packs(packs_dir, new_media_items)
+        else:
+            added_packs, added_entries = [], {}
 
         next_rev = remote_rev + 1
         # Write periodic checkpoint snapshot every 25 revisions or on large scan batches
-        need_checkpoint = (next_rev % 25 == 0) or (len(photo_ops) >= 100)
+        need_checkpoint = (next_rev % 25 == 0) or (len(photo_ops) >= 500)
         snap_meta = None
         if need_checkpoint:
             sname, ssha, sbytes, scounts = _write_snapshot(db, v3)

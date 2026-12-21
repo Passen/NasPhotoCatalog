@@ -10,6 +10,7 @@ Designed for 130k-500k scale:
 from __future__ import annotations
 
 from bisect import bisect_right
+from collections import defaultdict
 from itertools import islice
 import heapq
 import sqlite3
@@ -141,29 +142,52 @@ def find_cluster_merge_candidates(
         centroids: list[np.ndarray] = []
         dim_expected: int | None = None
 
-        for cid, size in groups:
-            # Fetch top-salience faces with embeddings for this cluster
-            sample_ids = [
-                r[0]
+        # Batch-collect top-salience sample face IDs (batched for small clusters, indexed LIMIT for large ones)
+        sample_ids_by_cid: dict[int, list[str]] = {}
+        small_cids = [cid for cid, size in groups if size <= samples_per_cluster]
+        large_cids = [cid for cid, size in groups if size > samples_per_cluster]
+        for start in range(0, len(small_cids), 400):
+            chunk = small_cids[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            for r_cid, r_fid in conn.execute(
+                f"SELECT f.cluster_id, f.id {scan} AND f.cluster_id IN ({ph}) "
+                f"ORDER BY f.cluster_id, f.salience_score DESC, f.id ASC",
+                tuple(chunk),
+            ):
+                bucket = sample_ids_by_cid.setdefault(int(r_cid), [])
+                if len(bucket) < samples_per_cluster:
+                    bucket.append(str(r_fid))
+        for cid in large_cids:
+            sample_ids_by_cid[cid] = [
+                str(r[0])
                 for r in conn.execute(
                     f"SELECT f.id {scan} AND f.cluster_id=? ORDER BY f.salience_score DESC, f.id ASC LIMIT ?",
                     (cid, samples_per_cluster),
                 ).fetchall()
             ]
+
+        all_sample_ids = list(dict.fromkeys(fid for ids in sample_ids_by_cid.values() for fid in ids))
+        emb_by_id: dict[str, tuple[bytes | None, int]] = {}
+        for start in range(0, len(all_sample_ids), 500):
+            chunk = all_sample_ids[start : start + 500]
+            ph = ",".join("?" for _ in chunk)
+            for er in conn.execute(
+                f"SELECT id, embedding, embedding_dim FROM faces WHERE id IN ({ph})",
+                tuple(chunk),
+            ):
+                emb_by_id[str(er["id"])] = (er["embedding"], int(er["embedding_dim"] or 0))
+
+        for cid, size in groups:
+            sample_ids = sample_ids_by_cid.get(cid)
             if not sample_ids:
                 continue
-            ph = ",".join("?" for _ in sample_ids)
-            emb_rows = conn.execute(
-                f"SELECT id, embedding, embedding_dim, salience_score FROM faces WHERE id IN ({ph}) ORDER BY salience_score DESC, id ASC",
-                tuple(sample_ids),
-            ).fetchall()
             vecs: list[np.ndarray] = []
-            rep_id = ""
-            for er in emb_rows:
-                if not rep_id:
-                    rep_id = str(er["id"])
-                blob = er["embedding"]
-                dim = int(er["embedding_dim"] or 0)
+            rep_id = sample_ids[0]
+            for fid in sample_ids:
+                entry = emb_by_id.get(fid)
+                if entry is None:
+                    continue
+                blob, dim = entry
                 if not blob or not 0 < dim <= 4096 or len(blob) != dim * 4:
                     continue
                 if dim_expected is None:
@@ -188,6 +212,20 @@ def find_cluster_merge_candidates(
         if len(centroids) < 2:
             return {"candidates": [], "scanned_clusters": len(cids), "threshold": threshold}
 
+        # Preload all relevant cluster_rejections in ONE chunked query into memory (zero SQL inside pairs())
+        rep_list = list(dict.fromkeys(rep_faces.values()))
+        rej_map: dict[str, set[str]] = defaultdict(set)
+        for start in range(0, len(rep_list), 400):
+            chunk = rep_list[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            for a_id, b_id in conn.execute(
+                f"SELECT rep_face_a, rep_face_b FROM cluster_rejections WHERE rep_face_a IN ({ph}) "
+                f"UNION ALL SELECT rep_face_a, rep_face_b FROM cluster_rejections WHERE rep_face_b IN ({ph})",
+                (*chunk, *chunk),
+            ):
+                rej_map[str(a_id)].add(str(b_id))
+                rej_map[str(b_id)].add(str(a_id))
+
         mat = np.stack(centroids)
         sim = mat @ mat.T
         total = 0
@@ -196,13 +234,11 @@ def find_cluster_merge_candidates(
             nonlocal total
             for i, ca in enumerate(cids):
                 ra = rep_faces[ca]
-                rejected = {row[0] for row in conn.execute(
-                    "SELECT rep_face_b FROM cluster_rejections WHERE rep_face_a=? "
-                    "UNION ALL SELECT rep_face_a FROM cluster_rejections WHERE rep_face_b=?", (ra, ra))}
+                rejected = rej_map.get(ra)
                 for j in np.flatnonzero(sim[i, i+1:] >= threshold) + i + 1:
                     cb = cids[j]
                     rb = rep_faces[cb]
-                    if rb not in rejected:
+                    if not rejected or rb not in rejected:
                         total += 1
                         yield min(1.0, float(sim[i, j])), ca, cb, ra, rb
 
@@ -212,7 +248,48 @@ def find_cluster_merge_candidates(
         # Batch-load sample faces for involved clusters only
         involved = sorted({cid for _, ca, cb, _, _ in top_pairs for cid in (ca, cb)})
         samples_by_cid: dict[int, list[dict[str, Any]]] = {}
-        for cid in involved:
+
+        def _fmt_face(r: sqlite3.Row) -> dict[str, Any]:
+            return {
+                "id": r["id"],
+                "photo_id": r["photo_id"],
+                "x": r["x"],
+                "y": r["y"],
+                "w": r["w"],
+                "h": r["h"],
+                "det_score": r["det_score"] or 0.0,
+                "sharpness": r["sharpness"] or 0.0,
+                "salience_score": r["salience_score"] or 0.0,
+                "yaw": r["yaw"],
+                "pitch": r["pitch"],
+                "is_background": bool(r["is_background"]),
+                "crop_url": f"/api/people/faces/{r['id']}/crop" if r["crop_rel_path"] else "",
+                "person_id": r["person_id"],
+                "suggested_person_id": r["suggested_person_id"],
+                "cluster_id": r["cluster_id"],
+                "assignment_source": r["assignment_source"] or "unassigned",
+                "confidence": r["confidence"] or 0.0,
+            }
+
+        inv_small = [cid for cid in involved if counts_map[cid] <= sample_faces_out]
+        inv_large = [cid for cid in involved if counts_map[cid] > sample_faces_out]
+        for start in range(0, len(inv_small), 400):
+            chunk = inv_small[start : start + 400]
+            ph = ",".join("?" for _ in chunk)
+            for r in conn.execute(
+                f"""
+                WITH samples AS MATERIALIZED (
+                    SELECT f.id {scan} AND f.cluster_id IN ({ph})
+                )
+                SELECT {_FACE_LIGHT_COLS} FROM samples CROSS JOIN faces f ON f.id=samples.id
+                ORDER BY f.salience_score DESC, f.id ASC
+                """,
+                tuple(chunk),
+            ):
+                bucket = samples_by_cid.setdefault(int(r["cluster_id"]), [])
+                if len(bucket) < sample_faces_out:
+                    bucket.append(_fmt_face(r))
+        for cid in inv_large:
             s_rows = conn.execute(
                 f"""
                 WITH samples AS MATERIALIZED (
@@ -224,29 +301,7 @@ def find_cluster_merge_candidates(
                 """,
                 (cid, sample_faces_out),
             ).fetchall()
-            samples_by_cid[cid] = [
-                {
-                    "id": r["id"],
-                    "photo_id": r["photo_id"],
-                    "x": r["x"],
-                    "y": r["y"],
-                    "w": r["w"],
-                    "h": r["h"],
-                    "det_score": r["det_score"] or 0.0,
-                    "sharpness": r["sharpness"] or 0.0,
-                    "salience_score": r["salience_score"] or 0.0,
-                    "yaw": r["yaw"],
-                    "pitch": r["pitch"],
-                    "is_background": bool(r["is_background"]),
-                    "crop_url": f"/api/people/faces/{r['id']}/crop" if r["crop_rel_path"] else "",
-                    "person_id": r["person_id"],
-                    "suggested_person_id": r["suggested_person_id"],
-                    "cluster_id": r["cluster_id"],
-                    "assignment_source": r["assignment_source"] or "unassigned",
-                    "confidence": r["confidence"] or 0.0,
-                }
-                for r in s_rows
-            ]
+            samples_by_cid[cid] = [_fmt_face(r) for r in s_rows]
 
         meta_map = enrich_cluster_metadata(db, involved)
         candidates = []
