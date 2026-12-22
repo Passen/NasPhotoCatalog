@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import stat
 from pathlib import Path
 from typing import Any, Literal
@@ -494,32 +495,124 @@ def check_sync():
     return _sync_call(sync.check_remote_status, runtime.db, config_manager.settings)
 
 
-@router.get("/sync/probe")
-def probe_sync_share(index_share: str = "") -> dict[str, Any]:
+class SyncProbeRequest(BaseModel):
+    index_share: str = ""
+
+
+_MAX_PROBE_MANIFEST_BYTES = 16 * 1024 * 1024
+
+
+def _empty_probe(error: str = "") -> dict[str, Any]:
+    return {
+        "exists": False,
+        "protocol": 0,
+        "revision": 0,
+        "photos": 0,
+        "persons": 0,
+        "device_name": "",
+        "published_at": "",
+        "error": error,
+    }
+
+
+def _extract_unc_host(raw: str) -> str:
+    norm = raw.replace("/", "\\")
+    if norm.upper().startswith("\\\\?\\UNC\\"):
+        rest = norm[8:]
+    elif norm.startswith("\\\\"):
+        rest = norm[2:]
+    else:
+        return ""
+    host = rest.split("\\", 1)[0].strip()
+    if host in ("", ".", "?"):
+        return ""
+    return host
+
+
+def _is_plain_not_found(exc: OSError) -> bool:
+    winerr = getattr(exc, "winerror", None)
+    if winerr is not None:
+        return winerr in (2, 3)  # ERROR_FILE_NOT_FOUND / ERROR_PATH_NOT_FOUND only (surface WinError 53/67!)
+    return isinstance(exc, FileNotFoundError)
+
+
+def _stat_probe_path(target: Path) -> os.stat_result | None:
+    try:
+        lst = os.lstat(target)
+    except OSError as exc:
+        if _is_plain_not_found(exc):
+            return None
+        raise
+    if stat.S_ISLNK(lst.st_mode) or (
+        getattr(lst, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    ):
+        raise ValueError("不允许访问符号链接或跳转路径")
+    try:
+        return os.stat(target)
+    except OSError as exc:
+        if _is_plain_not_found(exc):
+            return None
+        raise
+
+
+def _read_bounded_json(path: Path, st: os.stat_result) -> Any:
+    if st.st_size > _MAX_PROBE_MANIFEST_BYTES:
+        raise ValueError("同步清单文件过大")
+    with path.open("rb") as fh:
+        raw = fh.read(_MAX_PROBE_MANIFEST_BYTES + 1)
+    if len(raw) > _MAX_PROBE_MANIFEST_BYTES:
+        raise ValueError("同步清单文件过大")
+    return json.loads(raw)
+
+
+@router.post("/sync/probe")
+def probe_sync_share(body: SyncProbeRequest) -> dict[str, Any]:
     """Read-only probe for NasSetup to detect whether an existing shared catalog already exists at index_share."""
-    raw = (index_share or "").strip()
+    raw = (body.index_share or "").strip()
     if not raw or "\x00" in raw:
-        return {"exists": False, "protocol": 0, "error": ""}
+        return _empty_probe("")
     p = Path(raw)
     if not p.is_absolute() or ".." in p.parts:
-        return {"exists": False, "protocol": 0, "error": ""}
+        return _empty_probe("")
+    unc_host = _extract_unc_host(raw)
+    if unc_host:
+        try:
+            with socket.create_connection((unc_host, 445), timeout=2.0):
+                pass
+        except OSError as exc:
+            return _empty_probe(f"无法连接 NAS 主机 {unc_host}（SMB 445 端口不可达）：{exc}")
     try:
-        v3_manifest = p / "v3" / "manifest.json"
-        if v3_manifest.is_file():
-            mf = json.loads(v3_manifest.read_bytes())
-            return {
-                "exists": True,
-                "protocol": 3,
-                "revision": int(mf.get("revision") or 0),
-                "photos": int(mf.get("photo_count") or mf.get("photos") or 0),
-                "persons": int(mf.get("person_count") or mf.get("persons") or 0),
-                "device_name": str(mf.get("device_name") or ""),
-                "published_at": str(mf.get("published_at") or ""),
-                "error": "",
-            }
+        root_st = _stat_probe_path(p)
+        if root_st is None:
+            return _empty_probe("")
+        if not stat.S_ISDIR(root_st.st_mode):
+            return _empty_probe("所选路径不是有效目录")
+        v3_dir = p / "v3"
+        v3_dir_st = _stat_probe_path(v3_dir)
+        if v3_dir_st is not None and stat.S_ISDIR(v3_dir_st.st_mode):
+            v3_manifest = v3_dir / "manifest.json"
+            v3_st = _stat_probe_path(v3_manifest)
+            if v3_st is not None and stat.S_ISREG(v3_st.st_mode):
+                mf = _read_bounded_json(v3_manifest, v3_st)
+                if not isinstance(mf, dict) or type(mf.get("protocol")) is not int or mf.get("protocol") != 3:
+                    return _empty_probe("NAS v3 同步清单格式无效")
+                return {
+                    "exists": True,
+                    "protocol": 3,
+                    "revision": int(mf.get("revision") or 0),
+                    "photos": int(mf.get("photo_count") or mf.get("photos") or 0),
+                    "persons": int(mf.get("person_count") or mf.get("persons") or 0),
+                    "device_name": str(mf.get("device_name") or ""),
+                    "published_at": str(mf.get("published_at") or ""),
+                    "error": "",
+                }
         v2_manifest = p / "index-manifest.json"
-        if v2_manifest.is_file():
-            mf = json.loads(v2_manifest.read_bytes())
+        v2_st = _stat_probe_path(v2_manifest)
+        if v2_st is not None and stat.S_ISREG(v2_st.st_mode):
+            mf = _read_bounded_json(v2_manifest, v2_st)
+            if not isinstance(mf, dict) or type(mf.get("version")) is not int or mf.get("version") != 2:
+                return _empty_probe("NAS v2 同步清单格式无效")
             return {
                 "exists": True,
                 "protocol": 2,
@@ -530,9 +623,9 @@ def probe_sync_share(index_share: str = "") -> dict[str, Any]:
                 "published_at": str(mf.get("published_at") or ""),
                 "error": "",
             }
-        return {"exists": False, "protocol": 0, "error": ""}
+        return _empty_probe("")
     except (OSError, ValueError, TypeError) as exc:
-        return {"exists": False, "protocol": 0, "error": str(exc)}
+        return _empty_probe(str(exc))
 
 
 @router.get("/sync/progress")

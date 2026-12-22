@@ -5,6 +5,8 @@ import { EmptyAlbum, PhotoGrid } from './PhotoGrid'
 import type { PersonOut, PhotoSummary, TimelineYear } from '../types'
 
 interface LibraryViewProps {
+  active?: boolean
+  revision?: number
   filters: {
     sortOrder:'desc'|'asc'; setSortOrder:(v:'desc'|'asc')=>void
     dateFrom:string; dateTo:string; setDateFrom:(v:string)=>void; setDateTo:(v:string)=>void
@@ -52,6 +54,8 @@ function monthRange(ym: string): [string, string] {
 }
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
+  active = true,
+  revision = 0,
   filters:f,selectionKey,searchQuery='',canClear,selectedIds,onSelectionChange,onExportIds,scrollTopRef,reader,
   publisher,
   total,
@@ -126,18 +130,25 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     }
   }, [selectionKey, clear])
 
+  const selectedPersonIdsKey = selectedPersons.map(p => p.id).join(',')
+  const prevActiveRef = React.useRef(active)
+
   React.useLayoutEffect(() => {
+    const wasActive = prevActiveRef.current
+    prevActiveRef.current = active
     const el = scrollRef.current
-    if (el && !banner && scrollTopRef && scrollTopRef.current > 0) {
+    if (!el || banner || !active) return
+    if ((!wasActive || scrollTopRef?.current) && scrollTopRef && scrollTopRef.current > 0) {
       el.scrollTop = scrollTopRef.current
       el.dispatchEvent(new Event('scroll'))
     }
-  }, [banner, scrollTopRef])
+  }, [active, banner, scrollTopRef])
 
   useEffect(() => {
     const el = scrollRef.current
-    if (!el || banner) return
+    if (!el || banner || !active) return
     const handleScroll = () => {
+      if (!active || el.clientHeight === 0) return
       if (scrollTopRef) scrollTopRef.current = el.scrollTop
       if (
         el.scrollTop > 20
@@ -151,9 +162,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     }
     el.addEventListener('scroll', handleScroll, { passive: true })
     return () => el.removeEventListener('scroll', handleScroll)
-  }, [banner, loadingMore, loadingPhotos, hasMore, onMore, scrollTopRef])
+  }, [active, banner, activeFolder, selectedRoleTag, selectedPersonIdsKey, loadingMore, loadingPhotos, hasMore, onMore, scrollTopRef])
 
-  const selectedPersonIdsKey = selectedPersons.map(p => p.id).join(',')
   useEffect(() => {
     if (banner || !hasPhotos) { setTimeline([]); return }
     const ctrl = new AbortController()
@@ -170,7 +180,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       })
       .catch(() => {})
     return () => ctrl.abort()
-  }, [banner, hasPhotos, activeFolder, selectedPersonIdsKey, selectedRoleTag, f.personMode, searchQuery, f.onlyRaw])
+  }, [banner, hasPhotos, activeFolder, selectedPersonIdsKey, selectedRoleTag, f.personMode, searchQuery, f.onlyRaw, revision])
 
   React.useEffect(() => {
     if (!canClear || (!selected.size && !selectMode)) return
@@ -333,7 +343,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </button>
       </div>}
 
-      {!banner && (searchQuery.trim() || selectedPersons.length > 0 || activeFolder) && (
+      {!banner && (searchQuery.trim() || selectedPersons.length > 0 || selectedRoleTag || activeFolder) && (
         <div className="filter-chips" aria-label="当前生效筛选">
           {searchQuery.trim() && (
             <span className="filter-chip">
@@ -345,6 +355,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             <span className="filter-chip">
               目录：{activeFolder}
               {onClearFolder && <button type="button" aria-label="清除目录筛选" onClick={onClearFolder}><X size={12} /></button>}
+            </span>
+          )}
+          {selectedRoleTag && (
+            <span className="filter-chip">
+              分类：{roleLabel}
+              {onClearRoleTag && <button type="button" aria-label="清除分类筛选" onClick={onClearRoleTag}><X size={12} /></button>}
             </span>
           )}
           {selectedPersons.map((p) => (
@@ -459,7 +475,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </EmptyAlbum>
       ) : (
         <>
-          <PhotoGrid selected={selected} pick={pick} selectMode={selectMode} fillCrop={fillCrop} dense={denseGrid} photos={photos} onOpen={onOpenReview} onReveal={onReveal} />
+          <PhotoGrid selected={selected} pick={pick} selectMode={selectMode} fillCrop={fillCrop} dense={denseGrid} revision={revision} photos={photos} onOpen={onOpenReview} onReveal={onReveal} />
           {hasMore && (
             <button onClick={onMore} disabled={loadingMore} className="control more">
               {loadingMore ? '加载中…' : `继续加载 · 已显示 ${photos.length} / ${Math.max(photos.length, total)} 张`}

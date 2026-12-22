@@ -15,7 +15,7 @@ class StaleReview(ValueError):
 def review_row(conn: sqlite3.Connection, fid: str) -> dict[str, Any] | None:
     row = conn.execute(
         """SELECT f.photo_id, f.person_id, f.suggested_person_id, f.is_background,
-                  f.cluster_id, f.assignment_source, f.confidence,
+                  f.hidden_at, f.cluster_id, f.assignment_source, f.confidence,
                   pe.manual_cover_face_id IS f.id AS pinned
            FROM faces f JOIN photos p ON p.id=f.photo_id AND p.archived=0
            LEFT JOIN persons pe ON pe.id=f.person_id WHERE f.id=?""", (fid,),
@@ -34,21 +34,103 @@ def snapshot(conn: sqlite3.Connection, fid: str, row=None) -> dict[str, Any]:
     return {"face": face, "feedback": feedback}
 
 
+def _payload_references_person(obj: Any, person_id: str) -> bool:
+    if isinstance(obj, str):
+        return obj == person_id
+    if isinstance(obj, dict):
+        return any(_payload_references_person(v, person_id) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_payload_references_person(v, person_id) for v in obj)
+    return False
+
+
+def _cleanup_ghost_person_in(conn: sqlite3.Connection, person_id: str) -> None:
+    """Remove a never-synced brand-new person row left completely empty after an undo."""
+    if not person_id:
+        return
+    if conn.execute(
+        "SELECT 1 FROM faces WHERE person_id=? OR suggested_person_id=? LIMIT 1",
+        (person_id, person_id),
+    ).fetchone():
+        return
+    if conn.execute(
+        "SELECT 1 FROM face_feedback WHERE person_id=? LIMIT 1",
+        (person_id,),
+    ).fetchone():
+        return
+    if conn.execute(
+        "SELECT 1 FROM person_merges WHERE source_person_id=? OR target_person_id=? LIMIT 1",
+        (person_id, person_id),
+    ).fetchone():
+        return
+    esc_pid = person_id.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+    like_pat = f"%{esc_pid}%"
+    for row in conn.execute(
+        """SELECT entity_id, payload_json FROM sync_ops
+           WHERE status IN ('pending', 'conflict')
+             AND (entity_id=? OR payload_json LIKE ? ESCAPE '!')""",
+        (person_id, like_pat),
+    ):
+        if str(row["entity_id"] or "") == person_id:
+            return
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except (TypeError, ValueError):
+            return
+        if _payload_references_person(payload, person_id):
+            return
+    conn.execute("DELETE FROM persons WHERE id=?", (person_id,))
+
+
+def _extract_op_face_ids(row: sqlite3.Row) -> list[str]:
+    op = str(row["operation"] or "")
+    try:
+        payload = json.loads(row["payload_json"] or "{}")
+    except (TypeError, ValueError):
+        payload = {}
+    if op == "cluster.name":
+        return [
+            *(str(x) for x in (payload.get("assigned_face_ids") or []) if x),
+            *(str(x) for x in (payload.get("excluded_face_ids") or []) if x),
+        ]
+    if op == "face.batch_action":
+        return [
+            str(it["face_id"])
+            for it in (payload.get("items") or [])
+            if isinstance(it, dict) and it.get("face_id")
+        ]
+    if str(row["entity_type"] or "") == "face" and row["entity_id"]:
+        return [str(row["entity_id"])]
+    return []
+
+
 def _init_undo(conn: sqlite3.Connection) -> None:
     # TEMP tables belong to this writer connection only. Switch library / quit -> all tokens expire.
     conn.execute("""CREATE TEMP TABLE IF NOT EXISTS review_undo (
         face_id TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, op_id TEXT NOT NULL,
-        before_state TEXT NOT NULL, after_state TEXT NOT NULL, expires REAL NOT NULL
+        before_state TEXT NOT NULL, after_state TEXT NOT NULL, expires REAL NOT NULL,
+        created_person_id TEXT NOT NULL DEFAULT ''
     )""")
 
 
-def save_undo(conn: sqlite3.Connection, fid: str, op_id: str, before: dict[str, Any]) -> str:
+def save_undo(
+    conn: sqlite3.Connection,
+    fid: str,
+    op_id: str,
+    before: dict[str, Any],
+    *,
+    created_person_id: str = "",
+) -> str:
     _init_undo(conn)
     now = time.monotonic()
     token = uuid.uuid4().hex
     conn.execute("DELETE FROM temp.review_undo WHERE expires<=?", (now,))
-    conn.execute("INSERT OR REPLACE INTO temp.review_undo VALUES (?,?,?,?,?,?)",
-                 (fid, token, op_id, json.dumps(before), json.dumps(snapshot(conn, fid)), now + 300))
+    conn.execute(
+        """INSERT OR REPLACE INTO temp.review_undo
+           (face_id, token, op_id, before_state, after_state, expires, created_person_id)
+           VALUES (?,?,?,?,?,?,?)""",
+        (fid, token, op_id, json.dumps(before), json.dumps(snapshot(conn, fid)), now + 300, created_person_id or ""),
+    )
     conn.execute("""DELETE FROM temp.review_undo WHERE rowid IN
                     (SELECT rowid FROM temp.review_undo ORDER BY rowid DESC LIMIT -1 OFFSET 128)""")
     return token
@@ -85,9 +167,10 @@ def restore_in(conn: sqlite3.Connection, fid: str, payload: dict[str, Any],
     changed = {person(value) for value in payload["changed_people"]} - {None}
     if current[0]:
         affected.add(current[0])
+    hidden_at = (face.get("hidden_at") or "") if face["is_background"] else ""
     conn.execute("""UPDATE faces SET person_id=?,suggested_person_id=?,is_background=?,
-                    cluster_id=?,assignment_source=?,confidence=? WHERE id=?""",
-                 (pid, suggested, face["is_background"], cluster_id,
+                    hidden_at=?,cluster_id=?,assignment_source=?,confidence=? WHERE id=?""",
+                 (pid, suggested, face["is_background"], hidden_at, cluster_id,
                   face["assignment_source"], face["confidence"], fid))
     conn.executemany("DELETE FROM face_feedback WHERE face_id=? AND person_id=?",
                      ((fid, person_id) for person_id in changed))
@@ -144,6 +227,7 @@ def undo_in(conn: sqlite3.Connection, db, fid: str, token: str, device_id: str) 
     if record["status"] == "pending":
         # No peer has seen this edit. Avoid sending two contradictory changes.
         conn.execute("UPDATE sync_ops SET status='dropped' WHERE op_id=?", (record["op_id"],))
+        _cleanup_ghost_person_in(conn, str(record["created_person_id"] or ""))
     else:
         db.record_op_in(conn, device_id=device_id, entity_type="face", entity_id=fid,
                         operation="face.restore", payload=payload)
@@ -154,8 +238,10 @@ def _init_batch_undo(conn: sqlite3.Connection) -> None:
     conn.execute("""CREATE TEMP TABLE IF NOT EXISTS review_batch_undo (
         token TEXT PRIMARY KEY,
         op_ids_json TEXT NOT NULL DEFAULT '[]',
+        face_op_map_json TEXT NOT NULL DEFAULT '{}',
         snapshots_json TEXT NOT NULL,
-        expires REAL NOT NULL
+        expires REAL NOT NULL,
+        created_person_id TEXT NOT NULL DEFAULT ''
     )""")
 
 
@@ -165,6 +251,8 @@ def save_batch_undo(
     before_map: dict[str, dict[str, Any]],
     op_id: str = "",
     op_ids: list[str] | None = None,
+    face_op_map: dict[str, str] | None = None,
+    created_person_id: str = "",
 ) -> str:
     """Save a 5-minute transactional undo snapshot for a multi-face batch/cluster operation."""
     _init_batch_undo(conn)
@@ -181,9 +269,35 @@ def save_batch_undo(
     if not items:
         return ""
     all_ops = list(dict.fromkeys([*(op_ids or []), *([op_id] if op_id else [])]))
+    resolved_face_ops: dict[str, str] = {}
+    if face_op_map:
+        for entry in items:
+            fid = str(entry["face_id"])
+            oid = str(face_op_map.get(fid) or "")
+            if oid:
+                resolved_face_ops[fid] = oid
+                if oid not in all_ops:
+                    all_ops.append(oid)
+    elif op_ids and len(op_ids) == len(items):
+        for entry, oid in zip(items, op_ids):
+            if oid:
+                resolved_face_ops[str(entry["face_id"])] = str(oid)
+    elif len(all_ops) == 1:
+        only_op = all_ops[0]
+        for entry in items:
+            resolved_face_ops[str(entry["face_id"])] = only_op
     conn.execute(
-        "INSERT OR REPLACE INTO temp.review_batch_undo(token, op_ids_json, snapshots_json, expires) VALUES (?,?,?,?)",
-        (token, json.dumps(all_ops), json.dumps(items), now + 300),
+        """INSERT OR REPLACE INTO temp.review_batch_undo
+           (token, op_ids_json, face_op_map_json, snapshots_json, expires, created_person_id)
+           VALUES (?,?,?,?,?,?)""",
+        (
+            token,
+            json.dumps(all_ops),
+            json.dumps(resolved_face_ops),
+            json.dumps(items),
+            now + 300,
+            created_person_id or "",
+        ),
     )
     conn.execute("""DELETE FROM temp.review_batch_undo WHERE rowid IN
                     (SELECT rowid FROM temp.review_batch_undo ORDER BY rowid DESC LIMIT -1 OFFSET 32)""")
@@ -194,21 +308,72 @@ def undo_batch_in(conn: sqlite3.Connection, db, token: str, device_id: str) -> d
     """Atomically revert a 5-minute batch/cluster review operation if none of its faces were manually edited afterwards."""
     _init_batch_undo(conn)
     record = conn.execute(
-        "SELECT token, op_ids_json, snapshots_json, expires FROM temp.review_batch_undo WHERE token=? AND expires>?",
+        """SELECT token, op_ids_json, face_op_map_json, snapshots_json, expires, created_person_id
+           FROM temp.review_batch_undo WHERE token=? AND expires>?""",
         (token, time.monotonic()),
     ).fetchone()
     if not record:
         raise StaleReview("该批次撤销已过期或失效，请刷新后核对")
     op_ids: list[str] = json.loads(record["op_ids_json"] or "[]")
-    op_statuses: dict[str, str] = {}
-    for oid in op_ids:
-        op_row = conn.execute("SELECT status FROM sync_ops WHERE op_id=?", (oid,)).fetchone()
-        if not op_row or op_row["status"] not in ("pending", "committed"):
-            raise StaleReview("该批次操作已涉及同步冲突或已失效，请刷新后核对")
-        op_statuses[oid] = str(op_row["status"])
+    face_op_map: dict[str, str] = json.loads(record["face_op_map_json"] or "{}")
+    created_person_id = str(record["created_person_id"] or "")
     items = json.loads(record["snapshots_json"])
     if not items:
         raise StaleReview("该批次无可撤销的人脸记录")
+
+    resolved_ops: dict[str, tuple[str, str]] = {}
+    split_face_ops: dict[str, dict[str, tuple[str, str]]] = {}
+    all_tracked_ops = list(dict.fromkeys([*op_ids, *face_op_map.values()]))
+    for oid in all_tracked_ops:
+        if not oid:
+            continue
+        op_row = conn.execute(
+            "SELECT op_id, status, entity_type, entity_id, operation, payload_json FROM sync_ops WHERE op_id=?",
+            (oid,),
+        ).fetchone()
+        if not op_row:
+            raise StaleReview("该批次操作已涉及同步冲突或已失效，请刷新后核对")
+        st = str(op_row["status"])
+        if st in ("pending", "committed"):
+            resolved_ops[oid] = (oid, st)
+        elif st == "dropped":
+            esc_oid = oid.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+            child_rows = conn.execute(
+                """SELECT op_id, status, entity_type, entity_id, operation, payload_json
+                   FROM sync_ops WHERE op_id LIKE ? ESCAPE '!'""",
+                (esc_oid + ":%",),
+            ).fetchall()
+            valid_children = [ch for ch in child_rows if str(ch["op_id"])[len(oid) + 1:].isdigit()]
+            if not valid_children:
+                raise StaleReview("该批次操作已涉及同步冲突或已失效，请刷新后核对")
+            child_map: dict[str, tuple[str, str]] = {}
+            for ch in valid_children:
+                cst = str(ch["status"])
+                if cst not in ("pending", "committed"):
+                    raise StaleReview("该批次操作已涉及同步冲突或已失效，请刷新后核对")
+                for cfid in _extract_op_face_ids(ch):
+                    child_map[cfid] = (str(ch["op_id"]), cst)
+            split_face_ops[oid] = child_map
+        else:
+            raise StaleReview("该批次操作已涉及同步冲突或已失效，请刷新后核对")
+
+    face_effective_op: dict[str, tuple[str, str]] = {}
+    if all_tracked_ops:
+        default_oid = all_tracked_ops[0] if len(all_tracked_ops) == 1 else ""
+        for entry in items:
+            fid = str(entry["face_id"])
+            oid = str(face_op_map.get(fid) or default_oid)
+            if not oid:
+                raise StaleReview("该批次操作已涉及同步冲突或已失效，请刷新后核对")
+            if oid in resolved_ops:
+                face_effective_op[fid] = resolved_ops[oid]
+            elif oid in split_face_ops:
+                eff = split_face_ops[oid].get(fid)
+                if eff is None:
+                    raise StaleReview("该批次操作已涉及同步冲突或已失效，请刷新后核对")
+                face_effective_op[fid] = eff
+            else:
+                raise StaleReview("该批次操作已涉及同步冲突或已失效，请刷新后核对")
 
     prepared: list[tuple[str, dict[str, Any]]] = []
     for entry in items:
@@ -241,24 +406,32 @@ def undo_batch_in(conn: sqlite3.Connection, db, token: str, device_id: str) -> d
     affected: set[str] = set()
     for fid, payload in prepared:
         restore_in(conn, fid, payload, affected)
-        if not payload["face"].get("is_background"):
-            conn.execute("UPDATE faces SET hidden_at='' WHERE id=?", (fid,))
     for person_id in affected:
         db.refresh_person_cover_in(conn, person_id)
 
-    if op_ids:
-        if all(st == "pending" for st in op_statuses.values()):
-            for oid in op_ids:
-                conn.execute("UPDATE sync_ops SET status='dropped' WHERE op_id=?", (oid,))
+    pending_to_drop: set[str] = set()
+    committed_to_restore: list[tuple[str, dict[str, Any]]] = []
+    for fid, payload in prepared:
+        eff = face_effective_op.get(fid)
+        if eff is None:
+            continue
+        eff_oid, eff_st = eff
+        if eff_st == "pending":
+            pending_to_drop.add(eff_oid)
         else:
-            for fid, payload in prepared:
-                db.record_op_in(
-                    conn,
-                    device_id=device_id,
-                    entity_type="face",
-                    entity_id=fid,
-                    operation="face.restore",
-                    payload=payload,
-                )
+            committed_to_restore.append((fid, payload))
+    for oid in pending_to_drop:
+        conn.execute("UPDATE sync_ops SET status='dropped' WHERE op_id=? AND status='pending'", (oid,))
+    for fid, payload in committed_to_restore:
+        db.record_op_in(
+            conn,
+            device_id=device_id,
+            entity_type="face",
+            entity_id=fid,
+            operation="face.restore",
+            payload=payload,
+        )
+    if created_person_id and not committed_to_restore:
+        _cleanup_ghost_person_in(conn, created_person_id)
     conn.execute("DELETE FROM temp.review_batch_undo WHERE token=?", (token,))
     return {"restored": len(prepared)}

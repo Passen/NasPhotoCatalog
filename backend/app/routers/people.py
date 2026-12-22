@@ -298,10 +298,15 @@ def rename_category(req: RenameCategoryRequest) -> dict[str, Any]:
         return {"updated": 0, "old_name": old_clean, "new_name": new_clean}
     db = runtime.db
     with db.transaction() as conn:
-        rows = conn.execute(
-            "SELECT id, name, role_tag, threshold_override FROM persons WHERE TRIM(COALESCE(role_tag, '')) = ?",
-            (old_clean,),
-        ).fetchall()
+        if old_clean == "":
+            rows = conn.execute(
+                "SELECT id, name, role_tag, threshold_override FROM persons WHERE TRIM(COALESCE(role_tag, '')) IN ('', '未分类')"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, name, role_tag, threshold_override FROM persons WHERE TRIM(COALESCE(role_tag, '')) = ?",
+                (old_clean,),
+            ).fetchall()
         for r in rows:
             before = {
                 "name": r["name"],
@@ -336,9 +341,13 @@ def merge_clusters(req: ClusterMergeRequest):
     try:
         result = review.merge_unknown_clusters(runtime.db, device_id=config_manager.settings.device_id,
                                                 **req.model_dump(exclude={"async_retrain"}))
+    except review_actions.StaleReview:
+        raise
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     if result["mode"] == "named":
+        if isinstance(result.get("person"), dict):
+            result["person"] = _build_person_out(result["person"]).model_dump()
         result["learning"] = trigger_learning(runtime.db, config_manager.settings, retrain=True,
                                                async_retrain=req.async_retrain)
     return result
@@ -357,6 +366,8 @@ def dismiss_clusters(req: DismissRequest):
     try:
         result = review.dismiss_clusters_as_background(runtime.db, cluster_ids=req.cluster_ids,
                                                        device_id=config_manager.settings.device_id)
+    except review_actions.StaleReview:
+        raise
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     if result["dismissed_faces"]:
@@ -814,12 +825,17 @@ def assign_face(face_id: str, req: AssignFaceRequest) -> dict[str, Any]:
         if prepared:
             prepared.apply_in(db, conn)
 
+        created_person_id = ""
         if req.person_id:
             person = db.fetchone("SELECT * FROM persons WHERE id=?", (req.person_id,))
             if not person:
                 raise HTTPException(404, "人物不存在")
         elif req.person_name and req.person_name.strip():
-            person = db.get_or_create_person_in(conn, req.person_name.strip(), req.role_tag)
+            clean_person_name = req.person_name.strip()
+            existed_person = conn.execute("SELECT 1 FROM persons WHERE name=?", (clean_person_name,)).fetchone() is not None
+            person = db.get_or_create_person_in(conn, clean_person_name, req.role_tag)
+            if not existed_person:
+                created_person_id = str(person["id"])
         else:
             raise HTTPException(400, "请指定 person_id 或 person_name")
 
@@ -831,7 +847,7 @@ def assign_face(face_id: str, req: AssignFaceRequest) -> dict[str, Any]:
             """
             UPDATE faces
             SET person_id=?, suggested_person_id=NULL, cluster_id=NULL,
-                assignment_source='manual', confidence=1.0, is_background=0
+                assignment_source='manual', confidence=1.0, is_background=0, hidden_at=''
             WHERE id=?
             """,
             (person["id"], face_id),
@@ -849,7 +865,7 @@ def assign_face(face_id: str, req: AssignFaceRequest) -> dict[str, Any]:
         if crop_row and crop_row["crop_rel_path"]:
             assign_payload["crop_rel_path"] = crop_row["crop_rel_path"]
         op_id = _record(db, conn, "face.assign", face_id, assign_payload)
-        token = review_actions.save_undo(conn, face_id, op_id, before)
+        token = review_actions.save_undo(conn, face_id, op_id, before, created_person_id=created_person_id)
     learning = trigger_learning(db, config_manager.settings, retrain=req.retrain, async_retrain=req.async_retrain)
     return {"undo_token": token, "face_id": face_id, "person": _build_person_out(person).model_dump(), "learning": learning}
 
@@ -994,7 +1010,9 @@ def name_cluster(cluster_id: int, req: NameClusterRequest) -> dict[str, Any]:
             ).fetchall()
             target_ids.update(str(r[0]) for r in all_rows)
         before_map = {fid: review_actions.snapshot(conn, fid) for fid in target_ids}
+        existed_person = conn.execute("SELECT 1 FROM persons WHERE name=?", (clean_name,)).fetchone() is not None
         person = db.get_or_create_person_in(conn, clean_name, req.role_tag)
+        created_person_id = "" if existed_person else str(person["id"])
         assigned_count = 0
         excluded_count = 0
 
@@ -1008,19 +1026,22 @@ def name_cluster(cluster_id: int, req: NameClusterRequest) -> dict[str, Any]:
                     """
                     UPDATE faces
                     SET person_id=?, suggested_person_id=NULL, cluster_id=NULL,
-                        assignment_source='manual', confidence=1.0
+                        assignment_source='manual', confidence=1.0, hidden_at=''
                     WHERE id=?
                     """,
                     (person["id"], fid),
                 )
                 db.add_feedback_in(conn, fid, person["id"], "confirmed")
                 assigned_count += 1
+            review_actions.invalidate_undo_in(conn, fid)
         person["cover_face_id"] = db.refresh_person_cover_in(conn, person["id"])
         op_id = _record(db, conn, "cluster.name", person["id"], {
             "person_id": person["id"], "name": person["name"], "role_tag": person["role_tag"],
             "assigned_face_ids": sorted(target_ids - excluded), "excluded_face_ids": sorted(excluded),
         })
-        batch_undo_token = review_actions.save_batch_undo(conn, sorted(target_ids), before_map, op_id=op_id)
+        batch_undo_token = review_actions.save_batch_undo(
+            conn, sorted(target_ids), before_map, op_id=op_id, created_person_id=created_person_id
+        )
     learning = trigger_learning(db, config_manager.settings, retrain=req.retrain, async_retrain=req.async_retrain)
     return {
         "person": _build_person_out(person).model_dump(),
@@ -1204,6 +1225,7 @@ def batch_face_action(req: BatchFaceActionRequest) -> dict[str, Any]:
                 entry["crop_rel_path"] = final["crop_rel_path"]
             items.append(entry)
         op_ids: list[str] = []
+        face_op_map: dict[str, str] = {}
         if items:
             if req.action == "restore_fg":
                 # Emit standard face.set_background ops (fully compatible with existing v3 merge replay)
@@ -1211,11 +1233,18 @@ def batch_face_action(req: BatchFaceActionRequest) -> dict[str, Any]:
                     payload = {"is_background": False}
                     if entry.get("crop_rel_path"):
                         payload["crop_rel_path"] = entry["crop_rel_path"]
-                    op_ids.append(_record(db, conn, "face.set_background", entry["face_id"], payload))
+                    oid = _record(db, conn, "face.set_background", entry["face_id"], payload)
+                    op_ids.append(oid)
+                    face_op_map[str(entry["face_id"])] = oid
             else:
-                op_ids.append(_record(db, conn, "face.batch_action", items[0]["face_id"], {"action": req.action, "items": items}))
+                oid = _record(db, conn, "face.batch_action", items[0]["face_id"], {"action": req.action, "items": items})
+                op_ids.append(oid)
+                for entry in items:
+                    face_op_map[str(entry["face_id"])] = oid
         if touched_ids:
-            batch_undo_token = review_actions.save_batch_undo(conn, touched_ids, before_map, op_ids=op_ids)
+            batch_undo_token = review_actions.save_batch_undo(
+                conn, touched_ids, before_map, op_ids=op_ids, face_op_map=face_op_map
+            )
         for pid in affected_persons:
             db.refresh_person_cover_in(conn, pid)
     learning = (

@@ -3,6 +3,7 @@ import { Check, CheckSquare, ChevronLeft, ChevronRight, Copy, FolderOpen, Loader
 import { api, reviewFailure, undoFaceAction } from '../api'
 import { AvatarImg } from './AvatarImg'
 import { PersonCombobox } from './PersonCombobox'
+import { copyText, joinWinPath } from '../utils/clipboard'
 import type { FaceBox, PersonOut, PhotoSummary, ToastAction } from '../types'
 
 function sortFacesSpatially(faces: FaceBox[]): FaceBox[] {
@@ -86,7 +87,9 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
   const [showFaces, setShowFaces] = useState(true)
   const [showBgFaces, setShowBgFaces] = useState(false)
   const [onlyPendingFaces, setOnlyPendingFaces] = useState(false)
-  const [bgLoadedFaces, setBgLoadedFaces] = useState<FaceBox[] | null>(null)
+  const [loadedFaces, setLoadedFaces] = useState<{ photoId: string; includeBg: boolean; faces: FaceBox[] } | null>(null)
+  const loadedFacesRef = useRef(loadedFaces)
+  loadedFacesRef.current = loadedFaces
   const currentView = useRef({ id: photo?.id, showBgFaces })
   currentView.current = { id: photo?.id, showBgFaces }
   const bgReqSeqRef = useRef(0)
@@ -105,7 +108,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
   const [hover, setHover] = useState('')
   const [ready, setReady] = useState('')
   const [retry, setRetry] = useState(0)
-  const [naturalRatio, setNaturalRatio] = useState<number | null>(null)
+  const [naturalRatioState, setNaturalRatioState] = useState<{ photoId: string; ratio: number } | null>(null)
   const prev = photos[index - 1]?.id
   const next = photos[index + 1]?.id
   const preview = (id: string, attempt = 0) => '/api/photos/' + id + '/preview?max_side=1800' + (attempt ? '&r=' + attempt : '')
@@ -121,8 +124,8 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
     setHover('')
     setFocusedFaceId('')
     setNameInputs({})
-    setBgLoadedFaces(null)
-    setNaturalRatio(null)
+    setLoadedFaces(null)
+    setNaturalRatioState(null)
     setOnlyPendingFaces(false)
     pendingFocusNextRef.current = ''
   }, [photo?.id])
@@ -130,33 +133,40 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
   useEffect(() => {
     if (!photo || !photo.scanned) {
       bgReqSeqRef.current++
-      setBgLoadedFaces(null)
+      setLoadedFaces(null)
       setLoadingBg(false)
       return
     }
     const needBg = publisher && showBgFaces
-    const needFg = (photo.face_count > 0 && (photo.faces?.length ?? 0) === 0)
-    if (!needBg && !needFg) {
-      bgReqSeqRef.current++
-      setBgLoadedFaces(null)
+    const cur = loadedFacesRef.current
+    const hasCurrent = cur?.photoId === photo.id
+    const hasRequiredBg = !needBg || Boolean(hasCurrent && cur.includeBg)
+    const needFg = photo.face_count > 0 && (photo.faces?.length ?? 0) === 0 && !hasCurrent
+    if (hasRequiredBg && !needFg) {
       setLoadingBg(false)
       return
     }
     const seq = ++bgReqSeqRef.current
+    const ctrl = new AbortController()
     setLoadingBg(true)
-    api.getPhoto(photo.id, needBg)
+    api.getPhoto(photo.id, needBg, ctrl.signal)
       .then((res) => {
-        if (seq === bgReqSeqRef.current && currentView.current.id === photo.id) {
-          setBgLoadedFaces(res.faces ?? [])
+        if (!ctrl.signal.aborted && seq === bgReqSeqRef.current && currentView.current.id === photo.id) {
+          setLoadedFaces({ photoId: photo.id, includeBg: needBg, faces: res.faces ?? [] })
         }
       })
       .catch((e: any) => {
-        if (seq === bgReqSeqRef.current) onToast(e.message || '加载本图人脸失败')
+        if (!ctrl.signal.aborted && e?.name !== 'AbortError' && seq === bgReqSeqRef.current) {
+          onToast(e.message || '加载本图人脸失败')
+        }
       })
       .finally(() => {
-        if (seq === bgReqSeqRef.current) setLoadingBg(false)
+        if (!ctrl.signal.aborted && seq === bgReqSeqRef.current) setLoadingBg(false)
       })
-    return () => { bgReqSeqRef.current++ }
+    return () => {
+      bgReqSeqRef.current++
+      ctrl.abort()
+    }
   }, [photo?.id, photo?.scanned, photo?.face_count, photo?.faces?.length, publisher, showBgFaces, onToast])
 
   useEffect(() => {
@@ -243,7 +253,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
       if (document.querySelector('dialog[open]')) return
       const target = e.target as HTMLElement | null
       const tag = target?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable || target?.closest('.person-combobox-menu')) return
       if (e.key === 'Escape') {
         pendingStepRef.current = null
         onClose()
@@ -278,6 +288,24 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
     return () => window.removeEventListener('keydown', onKey)
   }, [suspended, index, photos.length, hasMore, stepTo, stepNext, onClose, onToggleSelect, photo])
 
+  const currentLoaded = photo && loadedFaces?.photoId === photo.id ? loadedFaces : null
+  const naturalRatio = photo && naturalRatioState?.photoId === photo.id ? naturalRatioState.ratio : null
+  const allFaces = currentLoaded?.faces ?? (photo?.faces ?? [])
+  const fgFaces = useMemo(() => sortFacesSpatially(allFaces.filter((f) => !f.is_background)), [allFaces])
+  const pendingFgCount = useMemo(
+    () => fgFaces.filter((f) => f.assignment_source === 'unassigned' || f.assignment_source === 'suggested').length,
+    [fgFaces],
+  )
+  const effectiveOnlyPending = onlyPendingFaces && pendingFgCount > 0
+  const visibleFgFaces = useMemo(
+    () => (effectiveOnlyPending ? fgFaces.filter((f) => f.assignment_source === 'unassigned' || f.assignment_source === 'suggested') : fgFaces),
+    [fgFaces, effectiveOnlyPending],
+  )
+
+  useEffect(() => {
+    if (onlyPendingFaces && pendingFgCount === 0) setOnlyPendingFaces(false)
+  }, [onlyPendingFaces, pendingFgCount])
+
   if (!photo) return null
 
   const refreshCurrent = async () => {
@@ -286,7 +314,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
     const seq = ++bgReqSeqRef.current
     const updated = await api.getPhoto(photoId, wantBg)
     if (currentView.current.id === photoId && seq === bgReqSeqRef.current) {
-      setBgLoadedFaces(updated.faces ?? [])
+      setLoadedFaces({ photoId, includeBg: wantBg, faces: updated.faces ?? [] })
       setLoadingBg(false)
     }
     onPhotoUpdated({ ...updated, faces: (updated.faces ?? []).filter((f) => !f.is_background) })
@@ -298,7 +326,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
     if (advanceFocus) {
       const idxCur = fgFaces.findIndex((x) => x.id === face.id)
       const remaining = [...fgFaces.slice(idxCur + 1), ...fgFaces.slice(0, Math.max(0, idxCur))]
-      const nextTarget = remaining.find((x) => !x.person_id) ?? remaining[0]
+      const nextTarget = remaining.find((x) => !x.person_id)
       pendingFocusNextRef.current = nextTarget?.id ?? ''
     } else {
       pendingFocusNextRef.current = ''
@@ -342,19 +370,9 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
   const rejectFace = (face: FaceBox) => editFace(face,
     () => api.rejectFace(face, face.person_id || face.suggested_person_id || undefined), '已剔除该人物关联')
 
-  const allFaces = bgLoadedFaces ?? (photo.faces ?? [])
-  const fgFaces = useMemo(() => sortFacesSpatially(allFaces.filter((f) => !f.is_background)), [allFaces])
-  const visibleFgFaces = useMemo(
-    () => (onlyPendingFaces ? fgFaces.filter((f) => f.assignment_source === 'unassigned' || f.assignment_source === 'suggested') : fgFaces),
-    [fgFaces, onlyPendingFaces],
-  )
-  const pendingFgCount = useMemo(
-    () => fgFaces.filter((f) => f.assignment_source === 'unassigned' || f.assignment_source === 'suggested').length,
-    [fgFaces],
-  )
   const bgFaces = publisher && showBgFaces ? allFaces.filter((f) => f.is_background) : []
   const loadingHd = ready !== photo.id && !offline
-  const displayFaceCount = fgFaces.length || (bgLoadedFaces !== null || photo.faces?.length ? 0 : photo.face_count)
+  const displayFaceCount = fgFaces.length || (currentLoaded !== null || photo.faces?.length ? 0 : photo.face_count)
 
   const boundPan = (v: number, size: number, z: number) => Math.max(-size * (z - 1) / 2, Math.min(v, size * (z - 1) / 2))
   const panToFace = (f: FaceBox) => {
@@ -389,9 +407,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
   }
 
   const relPath = photo.rel_path || [photo.batch_name, photo.file_name].filter(Boolean).join('/')
-  const fullWinPath = photoRoot.trim()
-    ? `${photoRoot.trim().replace(/[\\/]+$/, '')}\\${relPath.replace(/\//g, '\\')}`
-    : relPath
+  const fullWinPath = joinWinPath(photoRoot, relPath)
   const subtitle = [
     photo.captured_at?.replace('T', ' '), photo.width && photo.height ? photo.width + ' × ' + photo.height : '', photo.rel_path || photo.batch_name,
     !photo.rel_path && photo.file_name,
@@ -418,7 +434,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
           aria-label="复制完整路径"
           onClick={async () => {
             try {
-              await navigator.clipboard.writeText(fullWinPath)
+              await copyText(fullWinPath)
               onToast(`已复制路径：${fullWinPath}`)
             } catch {
               onToast('复制路径失败')
@@ -528,7 +544,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
               onLoad={(e) => {
                 const im = e.currentTarget
                 if (im.naturalWidth > 0 && im.naturalHeight > 0) {
-                  setNaturalRatio(im.naturalWidth / im.naturalHeight)
+                  setNaturalRatioState({ photoId: photo.id, ratio: im.naturalWidth / im.naturalHeight })
                 }
               }}
             />
@@ -626,7 +642,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
                 <button
                   type="button"
                   className="flex-1"
-                  aria-pressed={!onlyPendingFaces}
+                  aria-pressed={!effectiveOnlyPending}
                   onClick={() => setOnlyPendingFaces(false)}
                 >
                   全部 ({fgFaces.length})
@@ -634,7 +650,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
                 <button
                   type="button"
                   className="flex-1"
-                  aria-pressed={onlyPendingFaces}
+                  aria-pressed={effectiveOnlyPending}
                   onClick={() => setOnlyPendingFaces(true)}
                 >
                   仅看待处理 ({pendingFgCount})

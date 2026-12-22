@@ -104,7 +104,12 @@ export function undoBatchAction(
 export const api = {
   syncCheck: () => request<SyncCheckStatus>('/api/system/sync/check'),
   syncProbe: (indexShare: string, signal?: AbortSignal) =>
-    request<SyncProbeStatus>('/api/system/sync/probe?' + new URLSearchParams({ index_share: indexShare }), { signal }),
+    request<SyncProbeStatus>('/api/system/sync/probe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ index_share: indexShare }),
+      signal,
+    }),
   syncProgress: () => request<SyncProgress>('/api/system/sync/progress'),
   cancelSync: () => post<{ cancelled: boolean }>('/api/system/sync/cancel', {}),
   previewCleanup: () => request<{ plan_id: string; file_count: number; total_bytes: number; grace_days: number; revision: number }>('/api/system/sync/cleanup/preview'),
@@ -229,8 +234,8 @@ export const api = {
   analyzePending: () => request<JobState>('/api/photos/analyze-pending', { method: 'POST' }),
   revealPhoto: (id: string) =>
     request<{ revealed: string; folder: string; file_name: string }>(`/api/photos/${id}/reveal`, { method: 'POST' }),
-  getPhoto: (id: string, includeBg = false) =>
-    request<PhotoSummary>(`/api/photos/${id}?include_bg=${includeBg ? 'true' : 'false'}`),
+  getPhoto: (id: string, includeBg = false, signal?: AbortSignal) =>
+    request<PhotoSummary>(`/api/photos/${id}?include_bg=${includeBg ? 'true' : 'false'}`, { signal }),
   estimateExport: (body: {
     output_dir: string; folder?: string; q?: string; batch_name?: string
     photo_ids?: string[]; person_ids?: string[]; role_tag?: string; group_by_person?: boolean; group_by_all_persons?: boolean
@@ -271,7 +276,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ source_person_id: sourceId, async_retrain }),
     }),
-  getPersonFaces: (id: string, limit = 0, offset = 0, source: '' | 'auto' | 'manual' = '', signal?: AbortSignal) => {
+  getPersonFaces: (id: string, limit = 80, offset = 0, source: '' | 'auto' | 'manual' = '', signal?: AbortSignal) => {
     const sp = new URLSearchParams({ limit: String(limit), offset: String(offset) })
     if (source) sp.set('source', source)
     return request<FaceBox[]>(`/api/people/${id}/faces?${sp.toString()}`, { signal })
@@ -336,5 +341,5 @@ export const api = {
       body: JSON.stringify({ name, role_tag: roleTag, exclude_face_ids: excludeFaceIds, reviewed_face_ids: reviewedFaceIds, async_retrain, apply_all: applyAll }),
     }),
   retrainFaces: ({ background = false, recluster = false }: { background?: boolean; recluster?: boolean } = {}) =>
-    request(`/api/people/retrain?background=${background}&recluster=${recluster}`, { method: 'POST' }),
+    request<LearningStatus>(`/api/people/retrain?background=${background}&recluster=${recluster}`, { method: 'POST' }),
 }

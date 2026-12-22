@@ -18,12 +18,13 @@ type Props = {
   readOnly: boolean
   select: (id: string) => void
   selectCategory: (roleTag: string) => void
+  onCategoryRenamed?: (oldTag: string, newTag: string) => void
   updated: () => Promise<void>
   notify: (message: string) => void
 }
 
 export const PersonFolders = React.memo(function PersonFolders({
-  people, selected, selectedRoleTag = '', editable, readOnly, select, selectCategory, updated, notify,
+  people, selected, selectedRoleTag = '', editable, readOnly, select, selectCategory, onCategoryRenamed, updated, notify,
 }: Props) {
   const [query, search] = useState('')
   const term = useDeferredValue(query.trim().toLowerCase())
@@ -76,15 +77,30 @@ export const PersonFolders = React.memo(function PersonFolders({
     {readOnly ? '同步后可按姓名查找。' : '在「人物」中为照片里的人命名。'}
   </p></div>
 
+  const renameTargetTag = renameValue.trim() || uncategorized
+  const renameTargetGroup = renamingTag && renameTargetTag !== renamingTag
+    ? groups.find(([tag, members]) => tag === renameTargetTag && members.length > 0)
+    : undefined
+  const targetExists = Boolean(renameTargetGroup)
+
   const submitRenameCategory = async () => {
-    const nextTag = renameValue.trim()
-    if (!editable || saving || !renamingTag || nextTag === renamingTag) return
+    const rawNext = renameValue.trim()
+    const nextTag = rawNext === uncategorized ? '' : rawNext
+    const displayNext = nextTag || uncategorized
+    if (!editable || saving || !renamingTag || displayNext === renamingTag) return
     setSaving(true)
     setRenameError('')
     try {
-      const res = await api.renameCategory(renamingTag, nextTag)
+      const oldTag = renamingTag
+      const merging = targetExists
+      const res = await api.renameCategory(oldTag, nextTag)
       setRenamingTag('')
-      notify(`已将分类「${renamingTag}」重命名为「${nextTag || uncategorized}」（更新 ${res.updated} 人）`)
+      onCategoryRenamed?.(oldTag, nextTag)
+      notify(
+        merging
+          ? `已将分类「${oldTag}」合并到「${displayNext}」（更新 ${res.updated} 人）`
+          : `已将分类「${oldTag}」重命名为「${displayNext}」（更新 ${res.updated} 人）`,
+      )
       try { await updated() } catch { notify('分类已重命名，刷新列表失败，请检查本机服务') }
     } catch (e: any) {
       setRenameError(e.message || '重命名分类失败')
@@ -132,6 +148,7 @@ export const PersonFolders = React.memo(function PersonFolders({
         {editable && tag !== uncategorized && members.length > 0 && (
           <button
             type="button"
+            disabled={saving}
             className="person-move"
             title={'重命名分类「' + tag + '」'}
             aria-label={'重命名分类 ' + tag}
@@ -202,11 +219,16 @@ export const PersonFolders = React.memo(function PersonFolders({
           <input className="mt-2 block w-full" value={renameValue} placeholder="例如 高三教师（留空即未分类）" autoFocus
             onFocus={e => e.target.select()} onChange={e => setRenameValue(e.target.value)} />
         </label>
+        {targetExists && renameTargetGroup && (
+          <p role="alert" className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 text-xs mt-2">
+            目标分类「{renameTargetTag}」已存在（现有 {renameTargetGroup[1].length} 人）。继续保存将把「{renamingTag}」下的所有人物合并进「{renameTargetTag}」。
+          </p>
+        )}
         {renameError && <p role="alert" className="text-red-700 text-sm mt-2">{renameError}</p>}
         <footer className="flex gap-2 justify-end">
           <button type="button" className="control secondary" disabled={saving} onClick={() => setRenamingTag('')}>取消</button>
-          <button className="control primary" disabled={saving || !editable || renameValue.trim() === renamingTag}>
-            {saving ? '保存中…' : '确认重命名'}
+          <button className="control primary" disabled={saving || !editable || renameTargetTag === renamingTag}>
+            {saving ? '保存中…' : targetExists ? '确认合并到已有分类' : '确认重命名'}
           </button>
         </footer>
       </form>

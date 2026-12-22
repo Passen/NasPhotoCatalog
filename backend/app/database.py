@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from copy import deepcopy
 from functools import wraps
 import threading
 import uuid
+import weakref
 from collections import OrderedDict
 from contextlib import contextmanager
 from datetime import datetime
@@ -253,6 +255,14 @@ CREATE TABLE IF NOT EXISTS sync_pushed_embeddings (
     model_fp TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS sync_remote_emb_index (
+    face_id TEXT NOT NULL,
+    model_fp TEXT NOT NULL,
+    shard TEXT NOT NULL,
+    PRIMARY KEY(face_id, model_fp)
+);
+CREATE INDEX IF NOT EXISTS idx_sync_remote_emb_shard ON sync_remote_emb_index(model_fp, shard);
+
 CREATE TABLE IF NOT EXISTS sync_pushed_media (
     key TEXT PRIMARY KEY,
     sha256 TEXT NOT NULL
@@ -339,6 +349,10 @@ def _reading(method):
     return guarded
 
 
+class _ReadConnGuard:
+    __slots__ = ("__weakref__",)
+
+
 class Database:
     _QUERY_CACHE_MAX = 128
 
@@ -355,8 +369,11 @@ class Database:
         self._read_conns_lock = threading.Condition()
         self._reading_count = 0
         self._read_conns: set[sqlite3.Connection] = set()
+        self._read_finalizers: dict[sqlite3.Connection, tuple[weakref.finalize, ...]] = {}
         self._closed = False
         self.write_seq = 0
+        self.thumb_write_seq: int = 0
+        self._thumb_seq_lock = threading.Lock()
         self.cluster_labels: dict[tuple, np.ndarray] = {}
         self.media_hashes: dict[Path, tuple[tuple[int, ...], list]] = {}
         self.visual_cache: dict[Any, Any] = {}
@@ -368,7 +385,9 @@ class Database:
             with self._lock:
                 # 512-float embeddings plus metadata typically consume >2 KiB each.
                 # Choose the page size before WAL creation; never rewrite an existing library.
-                if self._conn.execute("PRAGMA page_count").fetchone()[0] == 0:
+                is_fresh = self._conn.execute("PRAGMA page_count").fetchone()[0] == 0
+                self._is_fresh_db = is_fresh
+                if is_fresh:
                     self._conn.execute("PRAGMA page_size=16384")
                 self._conn.executescript(SCHEMA_SQL)
                 self._conn.execute("""INSERT OR IGNORE INTO sync_pushed_photos
@@ -507,23 +526,24 @@ class Database:
             self._conn.execute(f"DROP INDEX IF EXISTS {obsolete}")
         mig_v3_row = self._conn.execute("SELECT value FROM nas_state WHERE key='schema_mig_v3'").fetchone()
         if not (mig_v3_row and mig_v3_row[0] == "1"):
-            # Upgrade pre-v3 non-covering indexes in place on existing production libraries
-            self._conn.execute("DROP INDEX IF EXISTS idx_faces_person_bg_photo")
-            self._conn.execute(
-                """CREATE INDEX idx_faces_person_bg_photo
-                   ON faces(person_id, is_background, photo_id, assignment_source)
-                   WHERE person_id IS NOT NULL AND is_background=0"""
-            )
-            self._conn.execute("DROP INDEX IF EXISTS idx_faces_person_source_conf")
-            self._conn.execute(
-                """CREATE INDEX idx_faces_person_source_conf
-                   ON faces(person_id, is_background, assignment_source, confidence ASC, id, photo_id)
-                   WHERE person_id IS NOT NULL AND is_background=0"""
-            )
-            self._conn.execute("DROP INDEX IF EXISTS idx_visible_ids")
-            self._conn.execute(
-                "CREATE INDEX idx_visible_ids ON photos(id, captured_at, file_name) WHERE archived=0"
-            )
+            if not getattr(self, "_is_fresh_db", False):
+                # Upgrade pre-v3 non-covering indexes in place on existing production libraries
+                self._conn.execute("DROP INDEX IF EXISTS idx_faces_person_bg_photo")
+                self._conn.execute(
+                    """CREATE INDEX idx_faces_person_bg_photo
+                       ON faces(person_id, is_background, photo_id, assignment_source)
+                       WHERE person_id IS NOT NULL AND is_background=0"""
+                )
+                self._conn.execute("DROP INDEX IF EXISTS idx_faces_person_source_conf")
+                self._conn.execute(
+                    """CREATE INDEX idx_faces_person_source_conf
+                       ON faces(person_id, is_background, assignment_source, confidence ASC, id, photo_id)
+                       WHERE person_id IS NOT NULL AND is_background=0"""
+                )
+                self._conn.execute("DROP INDEX IF EXISTS idx_visible_ids")
+                self._conn.execute(
+                    "CREATE INDEX idx_visible_ids ON photos(id, captured_at, file_name) WHERE archived=0"
+                )
             self._conn.execute("INSERT OR REPLACE INTO nas_state(key, value) VALUES ('schema_mig_v3', '1')")
         self._conn.executescript(
             """
@@ -657,6 +677,28 @@ class Database:
                 self._conn.execute("INSERT OR REPLACE INTO nas_state(key, value) VALUES ('fts5_v2_built', '1')")
             self._conn.execute("INSERT OR REPLACE INTO nas_state(key, value) VALUES ('schema_mig_v2', '1')")
 
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
+    def bump_thumb_write_seq(self) -> int:
+        with self._thumb_seq_lock:
+            self.thumb_write_seq += 1
+            return self.thumb_write_seq
+
+    def _reap_read_conn(self, conn: sqlite3.Connection) -> None:
+        with self._read_conns_lock:
+            removed = conn in self._read_conns
+            self._read_conns.discard(conn)
+            fins = self._read_finalizers.pop(conn, ())
+        for fin in fins:
+            fin.detach()
+        if removed:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
     def _in_tx(self) -> bool:
         return bool(getattr(self._tx_local, "depth", 0) > 0)
 
@@ -674,12 +716,23 @@ class Database:
         conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA cache_size=-16384")
         conn.execute("PRAGMA mmap_size=536870912")
+        guard = _ReadConnGuard()
         with self._read_conns_lock:
             if self._closed:
                 conn.close()
                 raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
             self._read_conns.add(conn)
+            fins: list[weakref.finalize] = []
+            for target in (guard, threading.current_thread()):
+                try:
+                    fin = weakref.finalize(target, self._reap_read_conn, conn)
+                    fin.atexit = False
+                    fins.append(fin)
+                except TypeError:
+                    pass
+            self._read_finalizers[conn] = tuple(fins)
         self._read_local.conn = conn
+        self._read_local.guard = guard
         return conn
 
     def invalidate_read_cache(self) -> None:
@@ -768,12 +821,20 @@ class Database:
             return None
 
     def close(self) -> None:
+        with self._read_conns_lock:
+            already_closed = self._closed
+            self._closed = True
+        with self.visual_lock:
+            self.visual_cache.clear()
         with self._lock:
             with self._read_conns_lock:
-                self._closed = True
                 self._read_conns_lock.wait_for(lambda: not self._reading_count)
                 conns = list(self._read_conns)
                 self._read_conns.clear()
+                for fins in list(self._read_finalizers.values()):
+                    for fin in fins:
+                        fin.detach()
+                self._read_finalizers.clear()
             for rc in conns:
                 try:
                     rc.close()
@@ -781,17 +842,20 @@ class Database:
                     pass
             try:
                 self._read_local.conn = None
+                self._read_local.guard = None
             except Exception:
                 pass
-            self.visual_cache.clear()
             try:
                 from .services.media_store import close_pack_index
                 close_pack_index(self.library_dir)
             except Exception:
                 pass
-            if self.write_seq:
+            if not already_closed and self.write_seq:
                 self._optimize()
-            self._conn.close()
+            try:
+                self._conn.close()
+            except sqlite3.Error:
+                pass
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Cursor:
         with self.transaction() as conn:
@@ -1248,32 +1312,31 @@ class Database:
         """Covering-index-only summary returning {photo_id: (fg_face_count, sorted_person_names)} with ZERO faces heap seeks."""
         if not photo_ids:
             return {}
-        if len(photo_ids) > 900:
-            merged: dict[str, tuple[int, list[str]]] = {}
-            for start in range(0, len(photo_ids), 900):
-                merged.update(self.get_face_summaries_for_photos(photo_ids[start:start + 900]))
-            return merged
-        placeholders = ",".join("?" for _ in photo_ids)
+
         def _query(conn: sqlite3.Connection) -> dict[str, tuple[int, list[str]]]:
             cur = conn.cursor()
             cur.row_factory = None
-            raw = cur.execute(
-                f"""
-                SELECT f.photo_id, f.person_id, COUNT(*)
-                FROM faces f INDEXED BY idx_face_stats
-                WHERE f.photo_id IN ({placeholders}) AND f.is_background=0
-                GROUP BY f.photo_id, f.person_id
-                """,
-                tuple(photo_ids),
-            ).fetchall()
             counts: dict[str, int] = {pid: 0 for pid in photo_ids}
             pids_by_photo: dict[str, set[str]] = {}
             distinct_person_ids: set[str] = set()
-            for photo_id, person_id, cnt in raw:
-                counts[photo_id] = counts.get(photo_id, 0) + int(cnt or 0)
-                if person_id:
-                    distinct_person_ids.add(person_id)
-                    pids_by_photo.setdefault(photo_id, set()).add(person_id)
+            unique_pids = list(dict.fromkeys(photo_ids))
+            for start in range(0, len(unique_pids), 900):
+                chunk = unique_pids[start:start + 900]
+                placeholders = ",".join("?" for _ in chunk)
+                raw = cur.execute(
+                    f"""
+                    SELECT f.photo_id, f.person_id, COUNT(*)
+                    FROM faces f INDEXED BY idx_face_stats
+                    WHERE f.photo_id IN ({placeholders}) AND f.is_background=0
+                    GROUP BY f.photo_id, f.person_id
+                    """,
+                    tuple(chunk),
+                ).fetchall()
+                for photo_id, person_id, cnt in raw:
+                    counts[photo_id] = counts.get(photo_id, 0) + int(cnt or 0)
+                    if person_id:
+                        distinct_person_ids.add(person_id)
+                        pids_by_photo.setdefault(photo_id, set()).add(person_id)
             name_map: dict[str, str] = {}
             if distinct_person_ids:
                 p_list = list(distinct_person_ids)
@@ -1333,26 +1396,41 @@ class Database:
         return out
 
 
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    if val is None:
+        return default
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return default
+    return f if math.isfinite(f) else default
+
+
 def sort_faces_by_rows(faces: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Adaptive row-by-row spatial ordering (top->bottom rows, left->right within each row) for group photos."""
     if len(faces) < 3:
-        return sorted(faces, key=lambda f: (float(f.get("x", 0.0)), float(f.get("y", 0.0))))
-    heights = sorted(max(0.01, float(f.get("h", 0.05))) for f in faces)
+        return sorted(faces, key=lambda f: (_safe_float(f.get("x"), 0.0), _safe_float(f.get("y"), 0.0)))
+    heights = sorted(max(0.01, _safe_float(f.get("h"), 0.05)) for f in faces)
     med_h = heights[len(heights) // 2]
     row_tol = max(0.035, med_h * 0.65)
-    by_y = sorted(faces, key=lambda f: (float(f.get("y", 0.0)) + float(f.get("h", 0.0)) * 0.5, float(f.get("x", 0.0))))
-    rows: list[tuple[float, list[dict[str, Any]]]] = []
+    max_row_spread = row_tol * 1.4
+
+    def _cy(f: dict[str, Any]) -> float:
+        return _safe_float(f.get("y"), 0.0) + max(0.0, _safe_float(f.get("h"), 0.0)) * 0.5
+
+    by_y = sorted(faces, key=lambda f: (_cy(f), _safe_float(f.get("x"), 0.0)))
+    rows: list[tuple[float, float, list[dict[str, Any]]]] = []
     for f in by_y:
-        cy = float(f.get("y", 0.0)) + float(f.get("h", 0.0)) * 0.5
-        if rows and abs(cy - rows[-1][0]) <= row_tol:
-            grp = rows[-1][1]
+        cy = _cy(f)
+        if rows and abs(cy - rows[-1][1]) <= row_tol and (cy - rows[-1][0]) <= max_row_spread:
+            row_start_y, _, grp = rows[-1]
             grp.append(f)
-            avg_y = sum(float(x.get("y", 0.0)) + float(x.get("h", 0.0)) * 0.5 for x in grp) / len(grp)
-            rows[-1] = (avg_y, grp)
+            avg_y = sum(_cy(x) for x in grp) / len(grp)
+            rows[-1] = (row_start_y, avg_y, grp)
         else:
-            rows.append((cy, [f]))
+            rows.append((cy, cy, [f]))
     ordered: list[dict[str, Any]] = []
-    for _, grp in rows:
-        grp.sort(key=lambda f: (float(f.get("x", 0.0)), float(f.get("y", 0.0))))
+    for _, _, grp in rows:
+        grp.sort(key=lambda f: (_safe_float(f.get("x"), 0.0), _safe_float(f.get("y"), 0.0)))
         ordered.extend(grp)
     return ordered

@@ -22,14 +22,71 @@ _MANIFEST_TTL = 5.0
 _OFFLINE_BACKOFF = 10.0
 
 _index_lock = threading.Lock()
-_manifest_state: dict[str, tuple[float, int, int]] = {}  # share_root -> (checked_monotonic, st_size, st_mtime_ns)
-_offline_until: dict[str, float] = {}  # share_root -> monotonic deadline
+_manifest_state: dict[tuple[str, str], tuple[float, int, int]] = {}  # (lib_key, share_key) -> (checked_monotonic, st_size, st_mtime_ns)
+_offline_until: dict[tuple[str, str], float] = {}  # (lib_key, share_key) -> monotonic deadline
+_refresh_locks: dict[tuple[str, str], threading.Lock] = {}  # (lib_key, share_key) -> singleflight refresh lock
 _pack_dbs: dict[str, tuple[threading.Lock, sqlite3.Connection]] = {}
+_lib_generation: dict[str, int] = {}
+_global_close_gen = 0
+_state_epoch = 0
 
 
-def _pack_db(library_dir: Path) -> tuple[threading.Lock, sqlite3.Connection]:
-    key = str(library_dir.resolve())
+def _norm_lib_key(library_dir: Path) -> str:
+    try:
+        return os.path.normcase(str(library_dir.resolve()))
+    except OSError:
+        return os.path.normcase(str(library_dir))
+
+
+def _norm_share_key(root: Path | str) -> str:
+    return os.path.normcase(str(Path(root)))
+
+
+def _current_gen(lib_key: str) -> tuple[int, int]:
+    """Must be called while holding _index_lock."""
+    return (_global_close_gen, _lib_generation.get(lib_key, 0))
+
+
+def invalidate_pack_manifest(
+    index_share: Path | str | None = None,
+    library_dir: Path | None = None,
+) -> None:
+    """Clear cached pack manifest state and offline circuit-breaker entries for matching library/share."""
+    global _state_epoch
+    share_str = str(index_share).strip() if index_share is not None else ""
+    target_lib = _norm_lib_key(library_dir) if library_dir is not None else None
+    target_shares: set[str] | None = None
+    if share_str:
+        sp = Path(share_str)
+        target_shares = {
+            os.path.normcase(str(sp)),
+            os.path.normcase(str(sp / "v3")),
+        }
+        if sp.name.lower() == "v3" and sp.parent != sp:
+            target_shares.add(os.path.normcase(str(sp.parent)))
     with _index_lock:
+        _state_epoch += 1
+        if target_lib is None and target_shares is None:
+            _manifest_state.clear()
+            _offline_until.clear()
+            return
+        for store in (_manifest_state, _offline_until):
+            for state_key in list(store.keys()):
+                lk_k, sk_k = state_key
+                if (target_lib is None or lk_k == target_lib) and (
+                    target_shares is None or sk_k in target_shares
+                ):
+                    store.pop(state_key, None)
+
+
+def _pack_db(
+    library_dir: Path,
+    expected_gen: tuple[int, int] | None = None,
+) -> tuple[threading.Lock, sqlite3.Connection] | None:
+    key = _norm_lib_key(library_dir)
+    with _index_lock:
+        if expected_gen is not None and _current_gen(key) != expected_gen:
+            return None
         entry = _pack_dbs.get(key)
         if entry is not None:
             return entry
@@ -67,14 +124,23 @@ def _pack_db(library_dir: Path) -> tuple[threading.Lock, sqlite3.Connection]:
 
 def close_pack_index(library_dir: Path | None = None) -> None:
     """Close local pack_index.db handles cleanly (e.g., on Database.close or library switch)."""
+    global _global_close_gen
     with _index_lock:
         if library_dir is None:
+            _global_close_gen += 1
             items = list(_pack_dbs.items())
             _pack_dbs.clear()
+            _manifest_state.clear()
+            _offline_until.clear()
+            _refresh_locks.clear()
         else:
-            key = str(library_dir.resolve())
+            key = _norm_lib_key(library_dir)
+            _lib_generation[key] = _lib_generation.get(key, 0) + 1
             entry = _pack_dbs.pop(key, None)
             items = [(key, entry)] if entry is not None else []
+            for store in (_manifest_state, _offline_until, _refresh_locks):
+                for state_key in [k for k in store if k[0] == key]:
+                    store.pop(state_key, None)
     for _, (lk, conn) in items:
         with lk:
             try:
@@ -85,87 +151,141 @@ def close_pack_index(library_dir: Path | None = None) -> None:
 
 def _lookup_pack_entry(library_dir: Path, root: Path, key: str) -> dict[str, Any] | None:
     """Lookup pack location from local SQLite WITHOUT ROWID table with incremental SMB sync + offline circuit breaker."""
-    share_key = str(root)
+    lib_key = _norm_lib_key(library_dir)
+    share_key = _norm_share_key(root)
+    state_key = (lib_key, share_key)
     now = time.monotonic()
     with _index_lock:
-        if now < _offline_until.get(share_key, 0.0):
+        start_gen = _current_gen(lib_key)
+        if now < _offline_until.get(state_key, 0.0):
             return None
-        cached_st = _manifest_state.get(share_key)
-    need_refresh = cached_st is None or (now - cached_st[0]) >= _MANIFEST_TTL
-    if need_refresh:
-        try:
-            mf_st = (root / "manifest.json").stat()
-            sig = (mf_st.st_size, mf_st.st_mtime_ns)
-        except OSError:
+        cached_st = _manifest_state.get(state_key)
+        need_refresh = cached_st is None or (now - cached_st[0]) >= _MANIFEST_TTL
+        refresh_lock = _refresh_locks.setdefault(state_key, threading.Lock()) if need_refresh else None
+
+    if refresh_lock is not None:
+        with refresh_lock:
+            now2 = time.monotonic()
             with _index_lock:
-                _offline_until[share_key] = time.monotonic() + _OFFLINE_BACKOFF
-            return None
-        changed = cached_st is None or (cached_st[1], cached_st[2]) != sig
-        if changed:
-            try:
-                manifest = json.loads((root / "manifest.json").read_bytes())
-                all_packs = [
-                    str(p) for p in (manifest.get("all_packs") or [])
-                    if isinstance(p, str) and p.replace("-", "").isalnum()
-                ]
-                packs_dir = root / "packs"
-                lk, conn = _pack_db(library_dir)
-                with lk:
-                    loaded = {
-                        r[0]
-                        for r in conn.execute(
-                            "SELECT pack_id FROM pack_loaded WHERE share_root=?", (share_key,)
-                        ).fetchall()
-                    }
-                    desired = set(all_packs)
-                    removed = loaded - desired
-                    added = [p for p in all_packs if p not in loaded]
-                    if removed or added:
-                        with conn:
-                            for pid in removed:
-                                conn.execute(
-                                    "DELETE FROM pack_entries WHERE share_root=? AND pack_id=?",
-                                    (share_key, pid),
+                if _current_gen(lib_key) != start_gen:
+                    return None
+                if now2 < _offline_until.get(state_key, 0.0):
+                    return None
+                cached_st = _manifest_state.get(state_key)
+                still_need_refresh = cached_st is None or (now2 - cached_st[0]) >= _MANIFEST_TTL
+                refresh_epoch = _state_epoch
+            if still_need_refresh:
+                try:
+                    mf_st = (root / "manifest.json").stat()
+                    sig = (mf_st.st_size, mf_st.st_mtime_ns)
+                except OSError:
+                    with _index_lock:
+                        if _current_gen(lib_key) == start_gen:
+                            _offline_until[state_key] = time.monotonic() + _OFFLINE_BACKOFF
+                    return None
+                changed = cached_st is None or (cached_st[1], cached_st[2]) != sig
+                incomplete = False
+                if changed:
+                    try:
+                        manifest = json.loads((root / "manifest.json").read_bytes())
+                        if not isinstance(manifest, dict):
+                            raise ValueError("manifest.json 格式无效")
+                        all_packs = list(
+                            dict.fromkeys(
+                                str(p)
+                                for p in (manifest.get("all_packs") or [])
+                                if isinstance(p, str) and p.replace("-", "").isalnum()
+                            )
+                        )
+                        db_entry = _pack_db(library_dir, expected_gen=start_gen)
+                        if db_entry is None:
+                            return None
+                        lk, conn = db_entry
+                        with lk:
+                            loaded = {
+                                r[0]
+                                for r in conn.execute(
+                                    "SELECT pack_id FROM pack_loaded WHERE share_root=?", (share_key,)
+                                ).fetchall()
+                            }
+                        desired = set(all_packs)
+                        removed = loaded - desired
+                        full_rebuild = bool(removed)
+                        to_load = all_packs if full_rebuild else [p for p in all_packs if p not in loaded]
+
+                        packs_dir = root / "packs"
+                        parsed_packs: list[tuple[str, list[tuple[str, str, str, int, int, str]]]] = []
+                        for pid in to_load:
+                            idx_path = packs_dir / f"{pid}.idx.json"
+                            if not idx_path.is_file():
+                                incomplete = True
+                                if full_rebuild:
+                                    # Preserve pack application order during rollback rebuilds
+                                    break
+                                continue
+                            doc = json.loads(idx_path.read_text(encoding="utf-8"))
+                            if not isinstance(doc, dict):
+                                raise ValueError("媒体包索引无效")
+                            entries = doc.get("entries") or {}
+                            if not isinstance(entries, dict):
+                                raise ValueError("媒体包索引无效")
+                            batch: list[tuple[str, str, str, int, int, str]] = []
+                            for k, meta in entries.items():
+                                if not isinstance(meta, dict):
+                                    raise ValueError("媒体包索引无效")
+                                length = int(meta["length"])
+                                if meta.get("pack") != pid or not 0 < length <= _MAX_WEBP:
+                                    raise ValueError("媒体包索引无效")
+                                batch.append(
+                                    (share_key, str(k), pid, int(meta["offset"]), length, str(meta["sha256"]))
                                 )
-                                conn.execute(
-                                    "DELETE FROM pack_loaded WHERE share_root=? AND pack_id=?",
-                                    (share_key, pid),
-                                )
-                            for pid in added:
-                                idx_path = packs_dir / f"{pid}.idx.json"
-                                if not idx_path.is_file():
-                                    continue
-                                doc = json.loads(idx_path.read_text(encoding="utf-8"))
-                                entries = doc.get("entries") or {}
-                                batch: list[tuple[str, str, str, int, int, str]] = []
-                                for k, meta in entries.items():
-                                    length = int(meta["length"])
-                                    if meta.get("pack") != pid or not 0 < length <= _MAX_WEBP:
-                                        raise ValueError("媒体包索引无效")
-                                    batch.append(
-                                        (share_key, str(k), pid, int(meta["offset"]), length, str(meta["sha256"]))
-                                    )
-                                if batch:
-                                    conn.executemany(
-                                        """INSERT OR REPLACE INTO pack_entries
-                                           (share_root, key, pack_id, offset, length, sha256)
-                                           VALUES (?,?,?,?,?,?)""",
-                                        batch,
-                                    )
-                                conn.execute(
-                                    "INSERT OR REPLACE INTO pack_loaded(share_root, pack_id) VALUES (?,?)",
-                                    (share_key, pid),
-                                )
-            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                            parsed_packs.append((pid, batch))
+
+                        if full_rebuild or parsed_packs:
+                            with _index_lock:
+                                if _current_gen(lib_key) != start_gen:
+                                    return None
+                            with lk:
+                                with conn:
+                                    if full_rebuild:
+                                        conn.execute(
+                                            "DELETE FROM pack_entries WHERE share_root=?",
+                                            (share_key,),
+                                        )
+                                        conn.execute(
+                                            "DELETE FROM pack_loaded WHERE share_root=?",
+                                            (share_key,),
+                                        )
+                                    for pid, batch in parsed_packs:
+                                        if batch:
+                                            conn.executemany(
+                                                """INSERT OR REPLACE INTO pack_entries
+                                                   (share_root, key, pack_id, offset, length, sha256)
+                                                   VALUES (?,?,?,?,?,?)""",
+                                                batch,
+                                            )
+                                        conn.execute(
+                                            "INSERT OR REPLACE INTO pack_loaded(share_root, pack_id) VALUES (?,?)",
+                                            (share_key, pid),
+                                        )
+                    except sqlite3.ProgrammingError:
+                        return None
+                    except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                        with _index_lock:
+                            if _current_gen(lib_key) == start_gen:
+                                _offline_until[state_key] = time.monotonic() + _OFFLINE_BACKOFF
+                        return None
                 with _index_lock:
-                    _offline_until[share_key] = time.monotonic() + _OFFLINE_BACKOFF
-                return None
-        with _index_lock:
-            _manifest_state[share_key] = (time.monotonic(), sig[0], sig[1])
-            _offline_until.pop(share_key, None)
+                    if _current_gen(lib_key) == start_gen:
+                        if not incomplete and _state_epoch == refresh_epoch:
+                            _manifest_state[state_key] = (time.monotonic(), sig[0], sig[1])
+                        _offline_until.pop(state_key, None)
 
     try:
-        lk, conn = _pack_db(library_dir)
+        db_entry = _pack_db(library_dir, expected_gen=start_gen)
+        if db_entry is None:
+            return None
+        lk, conn = db_entry
         with lk:
             row = conn.execute(
                 "SELECT pack_id, offset, length, sha256 FROM pack_entries WHERE share_root=? AND key=?",
@@ -273,6 +393,10 @@ class MediaStore:
                     time.sleep(0.005 * (attempt + 1))
         finally:
             tmp.unlink(missing_ok=True)
+        if Path(rel_path).parts[1] == "thumbs":
+            bump = getattr(self.db, "bump_thumb_write_seq", None)
+            if bump is not None:
+                bump()
         return target
 
     def read_with_etag(
@@ -346,6 +470,8 @@ class MediaStore:
 
         # Fallback 3: NAS shared media (v3 content-addressed or v2 key-named)
         if self.index_share is not None:
+            if getattr(self.db, "is_closed", getattr(self.db, "_closed", False)):
+                return None
             from .sync.packs import read_from_pack
 
             root = self.index_share / "v3"

@@ -319,29 +319,51 @@ def scan_folder_pairs(
 ) -> list[tuple[Path | None, Path | None]]:
     """Scan folder (with bounded 8-thread concurrency over SMB subtrees) and pair JPG + RAW files with the same stem."""
     by_dir_stem: dict[tuple[Path, str], dict[str, Path]] = {}
-    skip_dirs = {"_NasPhotoCatalog", "_AutoSelectZP", "library_data", "cache", ".git", "__pycache__"}
+    skip_dirs = {
+        "_nasphotocatalog",
+        "_autoselectzp",
+        "library_data",
+        "cache",
+        ".git",
+        "__pycache__",
+        "#recycle",
+        "@eadir",
+        "@recycle",
+        "$recycle.bin",
+        "system volume information",
+    }
+    abort_ev = threading.Event()
+
+    def _stopped() -> bool:
+        return abort_ev.is_set() or (cancel is not None and cancel.is_set())
 
     def scan_one_dir(cur: Path) -> tuple[list[Path], list[tuple[tuple[Path, str], str, Path]], dict[Path, tuple[int, int]]]:
         subdirs: list[Path] = []
         found: list[tuple[tuple[Path, str], str, Path]] = []
         local_stamps: dict[Path, tuple[int, int]] = {}
+        if _stopped():
+            return subdirs, found, local_stamps
         try:
             with os.scandir(cur) as directory:
                 entries = sorted(directory, key=lambda p: p.name.lower())
         except OSError:
             if excluded is not None:
+                abort_ev.set()
                 raise
             return subdirs, found, local_stamps
         for item in entries:
-            if cancel is not None and cancel.is_set():
+            if _stopped():
                 return [], found, local_stamps
             entry = Path(item.path)
             if entry == excluded or (ignored and entry in ignored):
+                continue
+            if item.name.lower() in skip_dirs:
                 continue
             try:
                 info = item.stat(follow_symlinks=False)
             except OSError:
                 if excluded is not None:
+                    abort_ev.set()
                     raise
                 continue
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
@@ -349,7 +371,7 @@ def scan_folder_pairs(
             if stat.S_ISDIR(info.st_mode):
                 if (
                     recursive
-                    and entry.name not in skip_dirs
+                    and entry.name.lower() not in skip_dirs
                     and not entry.name.startswith(("NasPhotoCatalog_导出", "AutoSelectZP_导出"))
                 ):
                     subdirs.append(entry)
@@ -372,18 +394,18 @@ def scan_folder_pairs(
     first_subdirs, first_found, first_stamps = scan_one_dir(folder)
     merge_result(first_found, first_stamps)
 
-    if recursive and first_subdirs and (cancel is None or not cancel.is_set()):
+    if recursive and first_subdirs and not _stopped():
         if len(first_subdirs) == 1:
             # Small subtree fast path: avoid threadpool spinup until branching grows
             queue = list(first_subdirs)
-            while queue and (cancel is None or not cancel.is_set()):
+            while queue and not _stopped():
                 if len(queue) >= 3:
                     break
                 sd, fd, ls = scan_one_dir(queue.pop(0))
                 merge_result(fd, ls)
                 queue.extend(sd)
             first_subdirs = queue
-        if first_subdirs and (cancel is None or not cancel.is_set()):
+        if first_subdirs and not _stopped():
             with ThreadPoolExecutor(max_workers=8, thread_name_prefix="scan") as pool:
                 pending_futures = {pool.submit(scan_one_dir, d) for d in first_subdirs}
                 try:
@@ -392,14 +414,15 @@ def scan_folder_pairs(
                         for fut in done:
                             sd, fd, ls = fut.result()
                             merge_result(fd, ls)
-                            if cancel is None or not cancel.is_set():
+                            if not _stopped():
                                 for child in sd:
                                     pending_futures.add(pool.submit(scan_one_dir, child))
-                        if cancel is not None and cancel.is_set():
+                        if _stopped():
                             for fut in pending_futures:
                                 fut.cancel()
                             break
                 except BaseException:
+                    abort_ev.set()
                     for fut in pending_futures:
                         fut.cancel()
                     raise

@@ -3,29 +3,29 @@
 const zhCollator = new Intl.Collator('zh-CN', { sensitivity: 'base' })
 
 const BOUNDARIES: readonly [string, string][] = [
-  ['a', '阿'],
-  ['b', '芭'],
-  ['c', '擦'],
-  ['d', '搭'],
-  ['e', '蛾'],
+  ['a', '吖'],
+  ['b', '八'],
+  ['c', '嚓'],
+  ['d', '咑'],
+  ['e', '娿'],
   ['f', '发'],
-  ['g', '噶'],
+  ['g', '旮'],
   ['h', '哈'],
-  ['j', '击'],
-  ['k', '喀'],
+  ['j', '丌'],
+  ['k', '咔'],
   ['l', '垃'],
-  ['m', '妈'],
-  ['n', '拿'],
-  ['o', '哦'],
-  ['p', '啪'],
-  ['q', '期'],
-  ['r', '然'],
-  ['s', '撒'],
-  ['t', '塌'],
-  ['w', '挖'],
-  ['x', '昔'],
-  ['y', '压'],
-  ['z', '匝'],
+  ['m', '呣'],
+  ['n', '拏'],
+  ['o', '喔'],
+  ['p', '妑'],
+  ['q', '七'],
+  ['r', '呥'],
+  ['s', '仨'],
+  ['t', '他'],
+  ['w', '屲'],
+  ['x', '夕'],
+  ['y', '丫'],
+  ['z', '帀'],
 ]
 
 const SURNAME_OVERRIDES: Record<string, string> = {
@@ -58,7 +58,7 @@ const charInitialCache = new Map<string, string>()
 export function charPinyinInitial(ch: string, isFirst = false): string {
   if (!ch) return ''
   const code = ch.charCodeAt(0)
-  if (code < 128) return ch.toLowerCase()
+  if (code < 128) return /[a-zA-Z0-9]/.test(ch) ? ch.toLowerCase() : ''
   if (isFirst && SURNAME_OVERRIDES[ch]) return SURNAME_OVERRIDES[ch]
   const cached = charInitialCache.get(ch)
   if (cached !== undefined) return cached

@@ -134,7 +134,7 @@ def _import_faces(conn, db, faces, feedback, affected, *, alias_map: dict[str, s
             if existing["person_id"]:
                 affected.add(existing["person_id"])
             conn.execute("""UPDATE faces SET person_id=?,suggested_person_id=NULL,cluster_id=NULL,
-                         assignment_source='manual',confidence=1 WHERE id=?""", (pid, fid))
+                         assignment_source='manual',confidence=1,hidden_at='' WHERE id=?""", (pid, fid))
         else:
             inserted.add(fid)
             fields = ("id photo_id x y w h det_score sharpness salience_score yaw pitch is_background "
@@ -301,7 +301,7 @@ def _apply_single_op_in(
             crop_rel = _valid_face_crop_rel(payload.get("crop_rel_path"))
             conn.execute(
                 """UPDATE faces SET person_id=?, suggested_person_id=NULL, cluster_id=NULL,
-                   assignment_source='manual', confidence=1.0, is_background=0,
+                   assignment_source='manual', confidence=1.0, is_background=0, hidden_at='',
                    crop_rel_path=CASE WHEN crop_rel_path='' AND ?!='' THEN ? ELSE crop_rel_path END
                    WHERE id=?""",
                 (target_pid, crop_rel, crop_rel, eid),
@@ -330,18 +330,18 @@ def _apply_single_op_in(
                 return
             if is_bg:
                 conn.execute(
-                    "UPDATE faces SET is_background=1, person_id=NULL, suggested_person_id=NULL, cluster_id=NULL, assignment_source='unassigned', confidence=0 WHERE id=?",
-                    (eid,),
+                    "UPDATE faces SET is_background=1, hidden_at=?, person_id=NULL, suggested_person_id=NULL, cluster_id=NULL, assignment_source='unassigned', confidence=0 WHERE id=?",
+                    (created_at, eid),
                 )
             else:
                 crop_rel = _valid_face_crop_rel(payload.get("crop_rel_path"))
                 if crop_rel:
                     conn.execute(
-                        "UPDATE faces SET is_background=0, crop_rel_path=CASE WHEN crop_rel_path='' THEN ? ELSE crop_rel_path END WHERE id=?",
+                        "UPDATE faces SET is_background=0, hidden_at='', crop_rel_path=CASE WHEN crop_rel_path='' THEN ? ELSE crop_rel_path END WHERE id=?",
                         (crop_rel, eid),
                     )
                 else:
-                    conn.execute("UPDATE faces SET is_background=0 WHERE id=?", (eid,))
+                    conn.execute("UPDATE faces SET is_background=0, hidden_at='' WHERE id=?", (eid,))
             if row["person_id"]:
                 affected_persons.add(row["person_id"])
         elif operation == "face.batch_action":
@@ -404,7 +404,7 @@ def _apply_single_op_in(
                 continue
             conn.execute(
                 """UPDATE faces SET person_id=?, suggested_person_id=NULL, cluster_id=NULL,
-                   assignment_source='manual', confidence=1.0, is_background=0 WHERE id=?""",
+                   assignment_source='manual', confidence=1.0, is_background=0, hidden_at='' WHERE id=?""",
                 (target_pid, fid),
             )
             db.add_feedback_in(conn, fid, target_pid, "confirmed")
@@ -858,6 +858,15 @@ def merge_and_apply_remote_ops(
                         continue
 
                     has_conflict = True
+                    extra_assign_ops = (
+                        list(_local_assign_refs(conn, index, eid))
+                        if (etype == "person" and r_field == "__delete__")
+                        else []
+                    )
+                    if extra_assign_ops:
+                        all_local_ids = list(
+                            dict.fromkeys([*all_local_ids, *(o["op_id"] for o, _, _, _ in extra_assign_ops)])
+                        )
                     local = _describe(conn, etype, eid, latest_lop, latest_val, field=latest_field)
                     remote = _describe(conn, etype, eid, rop, r_val, field=r_field)
                     if etype == "face":
@@ -874,6 +883,8 @@ def merge_and_apply_remote_ops(
                             local_label=str(local.get("display_label") or ""),
                             remote_label=str(remote.get("display_label") or ""),
                         )
+                        if extra_assign_ops:
+                            summary = f"{summary}（含 {len(extra_assign_ops)} 条本机人脸归类）"
                     else:
                         summary = _conflict_summary(etype, eid, r_field if same_field else "__delete__", latest_val, r_val)
                     _record_conflict(
@@ -1114,13 +1125,59 @@ def _resolve_conflict_row_in(
         for lid in related_ids:
             conn.execute("UPDATE sync_ops SET status='dropped' WHERE op_id=?", (lid,))
     else:
-        # Keep local: re-mark latest local op pending so next push commits it, drop superseded earlier conflicted ops
-        if local_op:
-            _apply_single_op_in(conn, db, local_op, affected_persons=affected)
-        conn.execute("UPDATE sync_ops SET status='pending' WHERE op_id=?", (local_op_id,))
+        # Keep local: drop only earlier ops superseded on the same (entity_type, entity_id, field);
+        # preserve & re-mark pending every distinct entity/field op (e.g. multiple face.assign ops vs remote person.delete).
+        loaded_ops: list[tuple[str, dict[str, Any], set[tuple[str, str, str]]]] = []
         for lid in related_ids:
-            if lid != local_op_id:
-                conn.execute("UPDATE sync_ops SET status='dropped' WHERE op_id=? AND status='conflict'", (lid,))
+            op_row = conn.execute("SELECT * FROM sync_ops WHERE op_id=?", (lid,)).fetchone()
+            if not op_row:
+                continue
+            op_dict = dict(op_row)
+            atoms = {(et, eid, fld) for et, eid, fld, _ in _op_targets(op_dict, conn)}
+            loaded_ops.append((lid, op_dict, atoms))
+        loaded_ops.sort(key=lambda item: (int(item[1].get("local_seq") or 0), item[0] == local_op_id))
+
+        local_op_obj = next((d for lid, d, _ in loaded_ops if lid == local_op_id), local_op)
+        destructive_person_ids: set[str] = set()
+        if isinstance(local_op_obj, dict) and str(local_op_obj.get("operation") or "") in ("person.delete", "person.merge"):
+            for et, eid, fld, _ in _op_targets(local_op_obj, conn):
+                if et == "person" and fld in ("__delete__", "__merge__"):
+                    destructive_person_ids.add(eid)
+
+        latest_for_atom: dict[tuple[str, str, str], str] = {}
+        for lid, _, atoms in loaded_ops:
+            for atom in atoms:
+                latest_for_atom[atom] = lid
+
+        kept_ops: list[tuple[str, dict[str, Any]]] = []
+        dropped_ids: list[str] = []
+        for lid, op_dict, atoms in loaded_ops:
+            if lid == local_op_id:
+                kept_ops.append((lid, op_dict))
+                continue
+            if atoms and destructive_person_ids and all(
+                et == "person" and eid in destructive_person_ids for et, eid, _ in atoms
+            ):
+                dropped_ids.append(lid)
+                continue
+            if atoms and all(latest_for_atom.get(atom) != lid for atom in atoms):
+                dropped_ids.append(lid)
+                continue
+            kept_ops.append((lid, op_dict))
+
+        if kept_ops:
+            for lid, op_dict in kept_ops:
+                _apply_single_op_in(conn, db, op_dict, affected_persons=affected)
+                if lid == local_op_id:
+                    conn.execute("UPDATE sync_ops SET status='pending' WHERE op_id=?", (lid,))
+                else:
+                    conn.execute("UPDATE sync_ops SET status='pending' WHERE op_id=? AND status='conflict'", (lid,))
+        else:
+            if local_op:
+                _apply_single_op_in(conn, db, local_op, affected_persons=affected)
+            conn.execute("UPDATE sync_ops SET status='pending' WHERE op_id=?", (local_op_id,))
+        for lid in dropped_ids:
+            conn.execute("UPDATE sync_ops SET status='dropped' WHERE op_id=? AND status='conflict'", (lid,))
         rop_id = str((remote_op or {}).get("op_id") or row["remote_op_id"])
         if rop_id:
             conn.execute(

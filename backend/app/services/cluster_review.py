@@ -93,23 +93,24 @@ def enrich_cluster_metadata(db: Database, cluster_ids: list[int]) -> dict[int, d
                 "photo_count": 0,
                 "first_at": "",
                 "last_at": "",
-                "top_batches": [],
-                "top_folders": [],
+                "batch_totals": defaultdict(int),
+                "batch_dir_counts": defaultdict(lambda: defaultdict(int)),
             }
             acc[cid_i] = entry
-        entry["photo_count"] += int(r.get("photo_count") or 0)
+        cnt = int(r.get("photo_count") or 0)
+        entry["photo_count"] += cnt
         fa = str(r.get("first_at") or "")
         la = str(r.get("last_at") or "")
         if fa and (not entry["first_at"] or fa < entry["first_at"]):
             entry["first_at"] = fa
         if la and (not entry["last_at"] or la > entry["last_at"]):
             entry["last_at"] = la
-        if len(entry["top_batches"]) < 2:
-            rel_dir = str(r.get("rel_dir") or "").strip("/")
-            bname = str(r.get("batch_name") or "").strip() or rel_dir
-            if bname and bname not in entry["top_batches"]:
-                entry["top_batches"].append(bname)
-                entry["top_folders"].append(rel_dir)
+        rel_dir = str(r.get("rel_dir") or "").strip("/")
+        bname = str(r.get("batch_name") or "").strip() or rel_dir
+        if bname:
+            entry["batch_totals"][bname] += cnt
+            if rel_dir:
+                entry["batch_dir_counts"][bname][rel_dir] += cnt
 
     out: dict[int, dict[str, Any]] = {}
     for cid_i, entry in acc.items():
@@ -118,13 +119,23 @@ def enrich_cluster_metadata(db: Database, cluster_ids: list[int]) -> dict[int, d
         span = ""
         if first_at and last_at:
             span = first_at if first_at == last_at else f"{first_at} ~ {last_at}"
+        ranked = sorted(entry["batch_totals"].items(), key=lambda kv: (-kv[1], kv[0]))[:2]
+        top_batches = [bname for bname, _ in ranked]
+        top_folders: list[str] = []
+        for bname in top_batches:
+            dcounts = entry["batch_dir_counts"].get(bname)
+            if dcounts:
+                best_dir = min(dcounts.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+                top_folders.append(best_dir)
+            else:
+                top_folders.append("")
         out[cid_i] = {
             "photo_count": entry["photo_count"],
             "first_captured_at": first_at,
             "last_captured_at": last_at,
             "date_span": span,
-            "top_batches": entry["top_batches"],
-            "top_folders": entry["top_folders"],
+            "top_batches": top_batches,
+            "top_folders": top_folders,
         }
     return out
 
@@ -418,19 +429,22 @@ def merge_unknown_clusters(
         before_map = {fid: review_actions.snapshot(conn, fid) for fid in (all_ids if clean_name else src_ids)}
 
         if clean_name:
+            existed_person = conn.execute("SELECT 1 FROM persons WHERE name=?", (clean_name,)).fetchone() is not None
             person = db.get_or_create_person_in(conn, clean_name, role_tag)
+            created_person_id = "" if existed_person else str(person["id"])
             for start in range(0, len(all_ids), 500):
                 chunk = all_ids[start : start + 500]
                 ph = ",".join("?" for _ in chunk)
                 conn.execute(
                     f"""UPDATE faces
                         SET person_id=?, suggested_person_id=NULL, cluster_id=NULL,
-                            assignment_source='manual', confidence=1.0
+                            assignment_source='manual', confidence=1.0, hidden_at=''
                         WHERE id IN ({ph})""",
                     (person["id"], *chunk),
                 )
             for fid in all_ids:
                 db.add_feedback_in(conn, fid, person["id"], "confirmed")
+                review_actions.invalidate_undo_in(conn, fid)
             person["cover_face_id"] = db.refresh_person_cover_in(conn, person["id"])
             op_id = db.record_op_in(
                 conn,
@@ -446,7 +460,9 @@ def merge_unknown_clusters(
                     "excluded_face_ids": [],
                 },
             )
-            batch_undo_token = review_actions.save_batch_undo(conn, all_ids, before_map, op_id=op_id)
+            batch_undo_token = review_actions.save_batch_undo(
+                conn, all_ids, before_map, op_id=op_id, created_person_id=created_person_id
+            )
             return {
                 "mode": "named",
                 "person": person,
@@ -465,6 +481,8 @@ def merge_unknown_clusters(
                 f"UPDATE faces SET cluster_id=? WHERE id IN ({ph})",
                 (target_cluster_id, *chunk),
             )
+        for fid in src_ids:
+            review_actions.invalidate_undo_in(conn, fid)
         batch_undo_token = review_actions.save_batch_undo(conn, src_ids, before_map, op_id="")
         return {
             "mode": "merged",
@@ -537,6 +555,8 @@ def dismiss_clusters_as_background(
                     WHERE id IN ({ph})""",
                 (ts_now, *chunk),
             )
+        for fid in face_ids:
+            review_actions.invalidate_undo_in(conn, fid)
         if face_ids:
             op_id = db.record_op_in(
                 conn,

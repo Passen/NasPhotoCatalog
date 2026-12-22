@@ -29,7 +29,7 @@ from typing import Any, Iterable
 
 from ...config import AppSettings, config_manager
 from ...database import Database, compute_rel_dir, now_iso
-from .. import catalog as legacy_catalog
+from .. import catalog as legacy_catalog, media_store
 from ..media_store import MediaStore
 from ..nas_folders import cleanup_cache, read_scope, sync_settings_scope
 from .locking import smb_commit_lock
@@ -786,49 +786,131 @@ def _read_state_json_list(db: Database, key: str) -> list[str]:
         return []
 
 
+def _invalidate_pack_manifest(index_share: str | Path | None, library_dir: Path | None) -> None:
+    fn = getattr(media_store, "invalidate_pack_manifest", None)
+    if callable(fn):
+        fn(index_share, library_dir)
+
+
+def _sync_remote_emb_index(
+    db: Database,
+    v3: Path,
+    shards: list[dict[str, Any]],
+    expected_fp: str | None = None,
+) -> None:
+    """Incrementally index remote embedding shard headers into local `sync_remote_emb_index` and `sync_pushed_embeddings`."""
+    indexed_set = set(_read_state_json_list(db, "sync_v3_indexed_emb_shards"))
+    legacy_seen = db.get_state("sync_v3_seen_emb_shards", "")
+    remote_all_set = {_shard_key(sh) for sh in shards}
+    if expected_fp:
+        scoped_indexed = {k for k in indexed_set if k.startswith(f"{expected_fp}/")}
+        scoped_remote = {_shard_key(sh) for sh in shards if str(sh.get("model_fp") or "") == expected_fp}
+        dropped = (scoped_indexed - scoped_remote) or (indexed_set if not shards else set())
+    else:
+        dropped = indexed_set - remote_all_set
+
+    need_reset = bool(dropped) or bool(legacy_seen)
+    if not need_reset and not shards:
+        has_stale = db.fetchone("SELECT 1 FROM sync_pushed_embeddings LIMIT 1") or db.fetchone(
+            "SELECT 1 FROM sync_remote_emb_index LIMIT 1"
+        )
+        need_reset = bool(has_stale)
+
+    if need_reset:
+        with db.transaction() as conn:
+            conn.execute("DELETE FROM sync_remote_emb_index")
+            conn.execute("DELETE FROM sync_pushed_embeddings")
+            db.set_state_in(conn, "sync_v3_indexed_emb_shards", "[]")
+            conn.execute("DELETE FROM nas_state WHERE key='sync_v3_seen_emb_shards'")
+        indexed_set = set()
+
+    target_shards = (
+        [sh for sh in shards if str(sh.get("model_fp") or "") == expected_fp]
+        if expected_fp
+        else list(shards)
+    )
+    unindexed = [sh for sh in target_shards if _shard_key(sh) not in indexed_set]
+    if not unindexed:
+        return
+
+    emb_root = v3 / "embeddings"
+    alias_map = {
+        str(r["alias_face_id"]): str(r["canonical_face_id"])
+        for r in db.fetchall("SELECT alias_face_id, canonical_face_id FROM face_id_aliases")
+    }
+    for sh in unindexed:
+        _sync_check_cancel()
+        fp = str(sh.get("model_fp") or "")
+        shard_name = str(sh.get("shard") or "")
+        if not fp or not shard_name:
+            continue
+        try:
+            fids = read_embeddings_shard_ids(emb_root, sh)
+        except Exception:
+            continue
+        idx_rows = [(fid, fp, shard_name) for fid in fids]
+        push_rows: list[tuple[str, str]] = []
+        for fid in fids:
+            push_rows.append((fid, fp))
+            canon = alias_map.get(fid)
+            if canon and canon != fid:
+                push_rows.append((canon, fp))
+        indexed_set.add(_shard_key(sh))
+        with db.transaction() as conn:
+            if idx_rows:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO sync_remote_emb_index(face_id, model_fp, shard) VALUES (?,?,?)",
+                    idx_rows,
+                )
+            if push_rows:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO sync_pushed_embeddings(face_id, model_fp) VALUES (?,?)",
+                    push_rows,
+                )
+            db.set_state_in(conn, "sync_v3_indexed_emb_shards", json.dumps(sorted(indexed_set)))
+
+
+def _record_pushed_embeddings_in(
+    conn: sqlite3.Connection,
+    db: Database,
+    exported_records: list[tuple[str, str, str]],
+    added_shards: list[dict[str, Any]],
+) -> None:
+    if exported_records:
+        conn.executemany(
+            "INSERT OR REPLACE INTO sync_pushed_embeddings(face_id, model_fp) VALUES (?,?)",
+            [(fid, fp) for fid, fp, _ in exported_records],
+        )
+        conn.executemany(
+            "INSERT OR REPLACE INTO sync_remote_emb_index(face_id, model_fp, shard) VALUES (?,?,?)",
+            exported_records,
+        )
+    if added_shards:
+        row = conn.execute("SELECT value FROM nas_state WHERE key='sync_v3_indexed_emb_shards'").fetchone()
+        try:
+            existing = set(json.loads(row[0])) if row and row[0] else set()
+        except (TypeError, ValueError):
+            existing = set()
+        for meta in added_shards:
+            existing.add(_shard_key(meta))
+        db.set_state_in(conn, "sync_v3_indexed_emb_shards", json.dumps(sorted(existing)))
+
+
 def _export_missing_embeddings(
     db: Database,
     v3: Path,
     existing_shards: list[dict[str, Any]],
     *,
     backend_name: str = "insightface_buffalo_l",
-) -> list[dict[str, Any]]:
-    """Incrementally export ONLY foreground embeddings not yet recorded in `sync_pushed_embeddings`."""
-    emb_root = v3 / "embeddings"
-    seen_shards = set(_read_state_json_list(db, "sync_v3_seen_emb_shards"))
-    unseen_shards = [sh for sh in existing_shards if _shard_key(sh) not in seen_shards]
-    # Incrementally seed local pushed-embeddings index from newly seen remote shard headers (zero matrix decompression!)
-    if unseen_shards:
-        alias_map = {
-            r["alias_face_id"]: r["canonical_face_id"]
-            for r in db.fetchall("SELECT alias_face_id, canonical_face_id FROM face_id_aliases")
-        }
-        seed_rows: list[tuple[str, str]] = []
-        newly_seen: list[str] = []
-        for sh in unseen_shards:
-            _sync_check_cancel()
-            fp = str(sh.get("model_fp") or "")
-            try:
-                for fid in read_embeddings_shard_ids(emb_root, sh):
-                    seed_rows.append((fid, fp))
-                    canon = alias_map.get(fid)
-                    if canon and canon != fid:
-                        seed_rows.append((canon, fp))
-                newly_seen.append(_shard_key(sh))
-            except Exception:
-                continue
-        if seed_rows or newly_seen:
-            seen_shards.update(newly_seen)
-            with db.transaction() as conn:
-                if seed_rows:
-                    conn.executemany(
-                        "INSERT OR IGNORE INTO sync_pushed_embeddings(face_id, model_fp) VALUES (?,?)",
-                        seed_rows,
-                    )
-                db.set_state_in(conn, "sync_v3_seen_emb_shards", json.dumps(sorted(seen_shards)))
+) -> tuple[list[dict[str, Any]], list[tuple[str, str, str]]]:
+    """Incrementally export ONLY foreground embeddings not yet recorded in `sync_pushed_embeddings`.
 
+    Does NOT mutate `sync_pushed_embeddings` until the caller atomically swaps `manifest.json`.
+    """
+    _sync_remote_emb_index(db, v3, existing_shards, expected_fp=None)
+    emb_root = v3 / "embeddings"
     added: list[dict[str, Any]] = []
-    exported_records: list[tuple[str, str]] = []
+    exported_records: list[tuple[str, str, str]] = []
 
     def _collect_and_write(conn) -> None:
         cur = conn.execute(
@@ -837,7 +919,12 @@ def _export_missing_embeddings(
                JOIN photos p ON p.id=f.photo_id AND p.archived=0
                LEFT JOIN sync_pushed_embeddings s ON s.face_id=f.id
                WHERE f.is_background=0 AND f.embedding IS NOT NULL AND f.embedding_dim > 0
-                 AND s.face_id IS NULL"""
+                 AND s.face_id IS NULL
+                 AND NOT EXISTS (
+                     SELECT 1 FROM face_id_aliases a
+                     JOIN sync_remote_emb_index r ON r.face_id=a.alias_face_id
+                     WHERE a.canonical_face_id=f.id
+                 )"""
         )
         buffers: dict[int, list[tuple[str, bytes]]] = {}
 
@@ -850,8 +937,9 @@ def _export_missing_embeddings(
             if meta:
                 added.append(meta)
                 _sync_add_bytes(int(meta.get("bytes") or 0), step=len(pairs))
+                shard_name = str(meta.get("shard") or "")
                 for fid, _ in pairs:
-                    exported_records.append((fid, fp))
+                    exported_records.append((fid, fp, shard_name))
             buffers[dim] = []
 
         while True:
@@ -870,17 +958,7 @@ def _export_missing_embeddings(
             flush_dim(dim)
 
     db.read_query(_collect_and_write)
-    if exported_records or added:
-        for meta in added:
-            seen_shards.add(_shard_key(meta))
-        with db.transaction() as conn:
-            if exported_records:
-                conn.executemany(
-                    "INSERT OR REPLACE INTO sync_pushed_embeddings(face_id, model_fp) VALUES (?,?)",
-                    exported_records,
-                )
-            db.set_state_in(conn, "sync_v3_seen_emb_shards", json.dumps(sorted(seen_shards)))
-    return added
+    return added, exported_records
 
 
 def _import_embeddings_shards(
@@ -891,7 +969,9 @@ def _import_embeddings_shards(
     allowed_dim: int = 512,
     min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
 ) -> int:
-    """Download compatible float16 embedding shards ONLY for faces missing local vectors."""
+    """Download compatible float16 embedding shards ONLY for faces currently missing local vectors."""
+    expected_fp = model_fingerprint("insightface_buffalo_l", allowed_dim)
+    _sync_remote_emb_index(db, v3, shards, expected_fp)
     if not shards:
         return 0
     missing_ids = {
@@ -905,69 +985,85 @@ def _import_embeddings_shards(
     }
     if not missing_ids:
         return 0
-    expected_fp = model_fingerprint("insightface_buffalo_l", allowed_dim)
-    matching_shards = [
-        sh for sh in shards if int(sh.get("dim") or 0) == allowed_dim and sh.get("model_fp") == expected_fp
-    ]
-    if not matching_shards:
+    matching_by_name = {
+        str(sh.get("shard") or ""): sh
+        for sh in shards
+        if int(sh.get("dim") or 0) == allowed_dim
+        and sh.get("model_fp") == expected_fp
+        and sh.get("shard")
+    }
+    if not matching_by_name:
         return 0
-    seen_shards = set(_read_state_json_list(db, "sync_v3_seen_emb_shards"))
-    unseen_shards = [sh for sh in matching_shards if _shard_key(sh) not in seen_shards]
-    if not unseen_shards:
+
+    alias_map: dict[str, str] = {}
+    lookup_ids: set[str] = set(missing_ids)
+    for r in db.fetchall("SELECT alias_face_id, canonical_face_id FROM face_id_aliases"):
+        aid = str(r["alias_face_id"])
+        cid = str(r["canonical_face_id"])
+        alias_map[aid] = cid
+        if cid in missing_ids:
+            lookup_ids.add(aid)
+        if aid in missing_ids:
+            lookup_ids.add(cid)
+
+    needed_shard_names: set[str] = set()
+    lookup_list = list(lookup_ids)
+    for start in range(0, len(lookup_list), 500):
+        _sync_check_cancel()
+        chunk = lookup_list[start : start + 500]
+        ph = ",".join("?" for _ in chunk)
+        for r in db.fetchall(
+            f"SELECT DISTINCT shard FROM sync_remote_emb_index WHERE model_fp=? AND face_id IN ({ph})",
+            (expected_fp, *chunk),
+        ):
+            sname = str(r["shard"] or "")
+            if sname in matching_by_name:
+                needed_shard_names.add(sname)
+
+    if not needed_shard_names:
         return 0
-    total_shard_bytes = sum(int(sh.get("bytes") or 0) for sh in unseen_shards)
+    needed_shards = [matching_by_name[name] for name in sorted(needed_shard_names)]
+    total_shard_bytes = sum(int(sh.get("bytes") or 0) for sh in needed_shards)
     est_bytes = len(missing_ids) * allowed_dim * 8
     if total_shard_bytes > 0:
         est_bytes = min(est_bytes, total_shard_bytes * 6)
     check_disk_space(db.library_dir, est_bytes, min_free_bytes=min_free_bytes)
 
-    alias_map = {
-        r["alias_face_id"]: r["canonical_face_id"]
-        for r in db.fetchall("SELECT alias_face_id, canonical_face_id FROM face_id_aliases")
-    }
     emb_root = v3 / "embeddings"
     imported = 0
-    seen_dirty = False
-    try:
-        for sh in unseen_shards:
-            _sync_check_cancel()
-            try:
-                entries = read_embeddings_shard(emb_root, sh)
-            except Exception:
-                continue
-            updates: list[tuple[bytes, int, str]] = []
-            pushed_rows: list[tuple[str, str]] = []
-            for fid, blob, dim in entries:
-                target_fid = alias_map.get(fid, fid)
-                if target_fid in missing_ids:
-                    updates.append((blob, dim, target_fid))
-                    pushed_rows.append((target_fid, expected_fp))
-                    if target_fid != fid:
-                        pushed_rows.append((fid, expected_fp))
-            seen_shards.add(_shard_key(sh))
-            seen_dirty = True
-            if updates:
-                with db.transaction() as conn:
-                    conn.executemany(
-                        "UPDATE faces SET embedding=?, embedding_dim=? WHERE id=? AND (embedding IS NULL OR embedding_dim <= 0)",
-                        updates,
-                    )
-                    conn.executemany(
-                        "INSERT OR REPLACE INTO sync_pushed_embeddings(face_id, model_fp) VALUES (?,?)",
-                        pushed_rows,
-                    )
-                    db.set_state_in(conn, "sync_v3_seen_emb_shards", json.dumps(sorted(seen_shards)))
-                seen_dirty = False
-                imported += len(updates)
-                _sync_add_bytes(int(sh.get("bytes") or 0), step=len(updates))
-                for _, _, fid in updates:
-                    missing_ids.discard(fid)
-                if not missing_ids:
-                    break
-    finally:
-        if seen_dirty:
+    for sh in needed_shards:
+        _sync_check_cancel()
+        try:
+            entries = read_embeddings_shard(emb_root, sh)
+        except Exception:
+            continue
+        updates: list[tuple[bytes, int, str]] = []
+        pushed_rows: list[tuple[str, str]] = []
+        for fid, blob, dim in entries:
+            target_fid = alias_map.get(fid, fid)
+            if target_fid not in missing_ids and fid in missing_ids:
+                target_fid = fid
+            if target_fid in missing_ids:
+                updates.append((blob, dim, target_fid))
+                pushed_rows.append((target_fid, expected_fp))
+                if target_fid != fid:
+                    pushed_rows.append((fid, expected_fp))
+        if updates:
             with db.transaction() as conn:
-                db.set_state_in(conn, "sync_v3_seen_emb_shards", json.dumps(sorted(seen_shards)))
+                conn.executemany(
+                    "UPDATE faces SET embedding=?, embedding_dim=? WHERE id=? AND (embedding IS NULL OR embedding_dim <= 0)",
+                    updates,
+                )
+                conn.executemany(
+                    "INSERT OR REPLACE INTO sync_pushed_embeddings(face_id, model_fp) VALUES (?,?)",
+                    pushed_rows,
+                )
+            imported += len(updates)
+            _sync_add_bytes(int(sh.get("bytes") or 0), step=len(updates))
+            for _, _, fid in updates:
+                missing_ids.discard(fid)
+            if not missing_ids:
+                break
     return imported
 
 
@@ -1122,6 +1218,8 @@ def _sync_bidirectional_impl(
             except _RetrySync:
                 continue
             cleanup_cache(db, discard)
+            if result.get("status") != "empty":
+                _invalidate_pack_manifest(settings.index_share, db.library_dir)
             if (result.get("source_scope_changed") or result.get("recovered")) and not pull_only and not settings.is_readonly:
                 sync_settings_scope(db, config_manager)
             return result
@@ -1739,7 +1837,7 @@ def _sync_attempt(db, settings, mf, checkpoint, logs, packs, stage, discard, syn
         new_pack_ids = db.read_query(_pack_initial_media)
         snap_capture: dict[str, Any] = {}
         snap_name, snap_sha, snap_bytes, snap_counts = _write_snapshot(db, v3, capture=snap_capture)
-        emb_shards = _export_missing_embeddings(db, v3, []) if sync_emb else []
+        emb_shards, exported_emb_records = _export_missing_embeddings(db, v3, []) if sync_emb else ([], [])
         commit_id = uuid.uuid4().hex[:16]
         catalog_id = settings.catalog_id or f"cat_{uuid.uuid4().hex[:12]}"
         rev_num = 1
@@ -1806,6 +1904,7 @@ def _sync_attempt(db, settings, mf, checkpoint, logs, packs, stage, discard, syn
             if photo_sigs:
                 conn.executemany("INSERT OR REPLACE INTO sync_pushed_photos VALUES (?,?)", photo_sigs)
             _record_pushed_media_in(conn, db, uploaded_media_pairs, new_pack_ids)
+            _record_pushed_embeddings_in(conn, db, exported_emb_records, emb_shards)
             db.set_state_in(conn, "sync_v3_revision", str(rev_num))
             db.set_state_in(conn, "sync_v3_commit_id", commit_id)
             db.set_state_in(conn, "sync_v3_catalog_id", catalog_id)
@@ -1856,8 +1955,9 @@ def _sync_attempt(db, settings, mf, checkpoint, logs, packs, stage, discard, syn
                 if recover or (pull_only and legacy):
                     reset_branch(conn, _sync_check_cancel)
                     conn.execute("DELETE FROM sync_pushed_media")
+                    conn.execute("DELETE FROM sync_remote_emb_index")
                     conn.execute(
-                        "DELETE FROM nas_state WHERE key IN ('sync_v3_indexed_packs','sync_v3_seen_emb_shards','sync_v3_pending_packs')"
+                        "DELETE FROM nas_state WHERE key IN ('sync_v3_indexed_packs','sync_v3_seen_emb_shards','sync_v3_indexed_emb_shards','sync_v3_pending_packs')"
                     )
                     saved_pending_packs = []
 
@@ -1966,7 +2066,7 @@ def _sync_attempt(db, settings, mf, checkpoint, logs, packs, stage, discard, syn
     meta_db = stage / "pushed_meta.db"
     photo_count, op_count, has_media_ops = _prepare_delta(db, settings.device_id, log, meta_db)
     existing_emb_shards = list(mf.get("embedding_shards") or [])
-    added_emb_shards = _export_missing_embeddings(db, v3, existing_emb_shards) if sync_emb else []
+    added_emb_shards, exported_emb_records = _export_missing_embeddings(db, v3, existing_emb_shards) if sync_emb else ([], [])
     if not op_count and not added_emb_shards:
         _sync_commit_phase("正在提交本机同步结果…")
         p_cnt = int((db.fetchone("SELECT COUNT(*) AS c FROM visible_photos") or {"c": 0})["c"])
@@ -2088,6 +2188,7 @@ def _sync_attempt(db, settings, mf, checkpoint, logs, packs, stage, discard, syn
         while batch := sig_cur.fetchmany(2000):
             conn.executemany("INSERT OR REPLACE INTO sync_pushed_photos VALUES (?,?)", batch)
         _record_pushed_media_in(conn, db, uploaded_media_pairs, added_packs)
+        _record_pushed_embeddings_in(conn, db, exported_emb_records, added_emb_shards)
         db.set_state_in(conn, "sync_v3_revision", str(next_rev))
         db.set_state_in(conn, "sync_v3_commit_id", commit_id)
     db.checkpoint_passive()
@@ -2163,6 +2264,7 @@ def rollback_revision(db: Database, settings: AppSettings, target_revision: int)
             "history": kept_history,
         }
         _atomic_json(v3 / V3_MANIFEST, rolled)
+    _invalidate_pack_manifest(settings.index_share, db.library_dir)
     return {"rolled_back_to": int(target_revision), "commit_id": rolled["commit_id"]}
 
 
@@ -2250,7 +2352,8 @@ def purge_remote_embeddings(db: Database, settings: AppSettings) -> dict[str, An
             new_rev = next_rev
     with db.transaction() as conn:
         conn.execute("DELETE FROM sync_pushed_embeddings")
-        conn.execute("DELETE FROM nas_state WHERE key='sync_v3_seen_emb_shards'")
+        conn.execute("DELETE FROM sync_remote_emb_index")
+        conn.execute("DELETE FROM nas_state WHERE key IN ('sync_v3_seen_emb_shards','sync_v3_indexed_emb_shards')")
         if new_rev and was_at_head:
             cur_rev = db.sync_base_revision_in(conn)
             cur_cid_row = conn.execute("SELECT value FROM nas_state WHERE key='sync_v3_commit_id'").fetchone()

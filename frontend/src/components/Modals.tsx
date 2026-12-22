@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import { Check, Cpu, Loader2, Sliders, X } from 'lucide-react'
 import { api } from '../api'
 import { AvatarImg } from './AvatarImg'
+import { copyText, joinWinPath } from '../utils/clipboard'
 import type { ExportEstimate, IssuePage, IssueStatus, SyncProbeStatus, SyncRevision, SyncConflict, JobState, PersonOut, PhotoSummary, SystemInfo } from '../types'
 
 export function Sheet({ onClose, children }: { onClose: () => void; children: React.ReactNode }) {
@@ -205,11 +206,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           <button disabled={submitting || picker.picking} onClick={onClose} aria-label="关闭" className="icon-control"><X size={18} /></button>
         </div>
         <div className="sheet-body space-y-4 text-sm">
-          {isFullLibrary && (
-            <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900 font-medium">
-              注意：当前未选择任何目录或人物筛选，将导出{(est?.eligible_photos ?? libraryTotal) ? `全部 ${(est?.eligible_photos ?? libraryTotal ?? 0).toLocaleString()} 张照片` : '图库全部照片'}
-            </div>
-          )}
+          {isFullLibrary && (() => {
+            const fullCount = est?.eligible_photos ?? libraryTotal
+            return (
+              <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900 font-medium">
+                注意：当前未选择任何目录或人物筛选，将导出{fullCount != null ? (fullCount === 0 ? ' 0 张照片' : `全部 ${fullCount.toLocaleString()} 张照片`) : '图库全部照片'}
+              </div>
+            )
+          })()}
           <div className="bg-gray-100 rounded-lg px-3 py-2 text-xs text-gray-700 space-y-1.5">
             <div>
               {single
@@ -311,7 +315,7 @@ export function ExportErrorsModal({ errors, onClose }: { errors: string[]; onClo
             className="control secondary"
             onClick={async () => {
               try {
-                await navigator.clipboard.writeText(errors.join('\n'))
+                await copyText(errors.join('\n'))
                 setCopied(true)
                 window.setTimeout(() => setCopied(false), 2000)
               } catch { /* ignore */ }
@@ -699,8 +703,12 @@ function suggestedIndex(root: string) {
   return root.trim() ? root.trim().replace(/[\\/]+$/, '') + '\\_NasPhotoCatalog' : ''
 }
 
+function isProbeablePath(value: string) {
+  return /^(?:[A-Za-z]:[\\/]|\\\\)/.test(value.trim())
+}
+
 export function NasSetup({ settings, busy, onSaved, onJobStarted, onSyncExisting }: {
-  settings: SystemInfo['settings']; busy: boolean; onSaved: () => Promise<void>; onJobStarted: (job: JobState) => void; onSyncExisting?: () => Promise<void>
+  settings: SystemInfo['settings']; busy: boolean; onSaved: () => Promise<void>; onJobStarted: (job: JobState) => void; onSyncExisting?: (protocol?: number) => Promise<void>
 }) {
   const [root, setRoot] = useState(settings.photo_root)
   const [folders, setFolders] = useState<string[]>([])
@@ -709,42 +717,92 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted, onSyncExisting
   const [err, setError] = useState('')
   const [saving, setSaving] = useState(false)
   const [syncing, setSyncing] = useState(false)
+  const [resolving, setResolving] = useState(false)
+  const resolvingRef = useRef(false)
   const [probe, setProbe] = useState<SyncProbeStatus | null>(null)
-  const [probing, setProbing] = useState(false)
+  const [probing, setProbing] = useState(() => isProbeablePath(settings.index_share || suggestedIndex(settings.photo_root)))
+  const probedShareRef = useRef('')
+
+  const updateShare = (next: string) => {
+    setShare(next)
+    probedShareRef.current = ''
+    setProbe(null)
+    setProbing(isProbeablePath(next))
+  }
 
   useEffect(() => {
     const trimmed = share.trim()
-    if (!trimmed || !/^(?:[A-Za-z]:[\\/]|\\\\)/.test(trimmed)) {
-      setProbe(null)
+    probedShareRef.current = ''
+    setProbe(null)
+    if (!isProbeablePath(trimmed)) {
       setProbing(false)
       return
     }
+    setProbing(true)
     const ctrl = new AbortController()
     const timer = window.setTimeout(() => {
-      setProbing(true)
       api.syncProbe(trimmed, ctrl.signal)
-        .then((res) => { if (!ctrl.signal.aborted) setProbe(res) })
-        .catch(() => { if (!ctrl.signal.aborted) setProbe(null) })
+        .then((res) => {
+          if (!ctrl.signal.aborted) {
+            probedShareRef.current = trimmed
+            setProbe(res)
+          }
+        })
+        .catch(() => {
+          if (!ctrl.signal.aborted) {
+            probedShareRef.current = ''
+            setProbe(null)
+          }
+        })
         .finally(() => { if (!ctrl.signal.aborted) setProbing(false) })
     }, 350)
     return () => { window.clearTimeout(timer); ctrl.abort() }
   }, [share])
 
+  const resolveProbe = async (): Promise<SyncProbeStatus | null> => {
+    const trimmed = share.trim()
+    if (!isProbeablePath(trimmed)) return null
+    if (!probing && probe !== null && probedShareRef.current === trimmed) {
+      return probe
+    }
+    setProbing(true)
+    try {
+      const res = await api.syncProbe(trimmed)
+      probedShareRef.current = trimmed
+      setProbe(res)
+      return res
+    } catch {
+      probedShareRef.current = ''
+      setProbe(null)
+      return null
+    } finally {
+      setProbing(false)
+    }
+  }
+
   const changeRoot = (value: string) => {
-    if (!share.trim() || share === suggestedIndex(root)) setShare(suggestedIndex(value))
+    if (!share.trim() || share === suggestedIndex(root)) updateShare(suggestedIndex(value))
     setFolders([])
     setRoot(value)
   }
   const source = useFolderPicker('选择 NAS 原片路径', changeRoot, setError)
-  const target = useFolderPicker('选择 NAS 索引保存路径', setShare, setError)
-  const syncFromNas = async () => {
-    if (busy || saving || syncing) return
+  const target = useFolderPicker('选择 NAS 索引保存路径', updateShare, setError)
+  const syncFromNas = async (resolvedProbe?: SyncProbeStatus | null) => {
+    if (busy || saving || syncing || resolvingRef.current) return
     setSyncing(true)
     setError('')
     try {
+      const latestProbe = resolvedProbe !== undefined ? resolvedProbe : await resolveProbe()
       await api.updateSettings({ photo_root: root.trim(), index_share: share.trim(), nas_source_folders: [] })
-      if (onSyncExisting) {
-        await onSyncExisting()
+      if (latestProbe?.protocol === 2) {
+        if (onSyncExisting) {
+          await onSyncExisting(2)
+        } else {
+          await api.transferCatalog('sync')
+          await onSaved()
+        }
+      } else if (onSyncExisting) {
+        await onSyncExisting(3)
       } else {
         await api.syncRun()
         await onSaved()
@@ -755,9 +813,20 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted, onSyncExisting
       setSyncing(false)
     }
   }
-  const startFirstScan = async () => {
-    if (busy || saving || syncing) return
-    if (probe?.exists && !window.confirm('检测到该共享目录已存在团队图库索引，建议直接「同步现有图库」免重扫。确定仍要重新扫描原片建库吗？')) {
+  const startFirstScan = async (resolvedProbe?: SyncProbeStatus | null) => {
+    if (busy || saving || syncing || resolvingRef.current) return
+    let latestProbe = resolvedProbe
+    if (latestProbe === undefined) {
+      resolvingRef.current = true
+      setResolving(true)
+      try {
+        latestProbe = await resolveProbe()
+      } finally {
+        resolvingRef.current = false
+        setResolving(false)
+      }
+    }
+    if (latestProbe?.exists && !window.confirm('检测到该共享目录已存在团队图库索引，建议直接「同步现有图库」免重扫。确定仍要重新扫描原片建库吗？')) {
       return
     }
     setSaving(true)
@@ -774,18 +843,28 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted, onSyncExisting
   }
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
-    if (probe?.exists) {
-      await syncFromNas()
+    if (busy || saving || syncing || resolvingRef.current) return
+    resolvingRef.current = true
+    setResolving(true)
+    let latestProbe: SyncProbeStatus | null = null
+    try {
+      latestProbe = await resolveProbe()
+    } finally {
+      resolvingRef.current = false
+      setResolving(false)
+    }
+    if (latestProbe?.exists) {
+      await syncFromNas(latestProbe)
       return
     }
-    await startFirstScan()
+    await startFirstScan(latestProbe)
   }
   return (
     <main className="nas-setup">
       <form onSubmit={submit}>
         <h1>连接你的 NAS 图库</h1>
         <p>所有工作站共享同一份 NAS 索引与原片。若 NAS 已有其他电脑建立的共享索引，请直接同步免重扫。</p>
-        <fieldset disabled={busy || saving || syncing || source.picking || target.picking}>
+        <fieldset disabled={busy || saving || syncing || resolving || source.picking || target.picking}>
           <label htmlFor="nas-source">NAS 原片路径</label>
           <div className="nas-field-row">
             <input
@@ -802,22 +881,41 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted, onSyncExisting
               id="nas-share"
               value={share}
               placeholder="\\NAS\Photos\_NasPhotoCatalog"
-              onChange={(e) => setShare(e.target.value)}
+              onChange={(e) => updateShare(e.target.value)}
             />
             <BrowseButton {...target} />
           </div>
           <div className={`rounded-lg border p-4 mt-5 space-y-2 text-xs ${probe?.exists ? 'bg-blue-50 border-blue-400 text-blue-950 ring-2 ring-blue-100' : 'bg-blue-50 border-blue-200 text-blue-900'}`}>
             <div className="flex items-center justify-between gap-2">
-              <strong>{probe?.exists ? '已检测到 NAS 现有共享图库（强烈推荐直接同步）' : '新电脑接入已有图库（推荐）'}</strong>
+              <strong>
+                {probe?.exists
+                  ? (probe.protocol === 2 ? '已检测到旧版 v2 共享图库（可直接拉取免重扫）' : '已检测到 NAS 现有共享图库（强烈推荐直接同步）')
+                  : '新电脑接入已有图库（推荐）'}
+              </strong>
               {probing && <span className="text-blue-600 inline-flex items-center gap-1"><Loader2 size={12} className="animate-spin" /> 探测中…</span>}
             </div>
             {probe?.exists ? (
               <p className="!my-1 text-blue-900 font-medium">
-                发现 {probe.protocol === 3 ? `v3 共享库 (R${probe.revision ?? 0})` : 'v2 共享库'}
-                {probe.photos ? ` · ${probe.photos.toLocaleString()} 张照片` : ''}
-                {probe.persons ? ` · ${probe.persons.toLocaleString()} 位人物` : ''}
-                {probe.device_name ? ` · 最近维护：${probe.device_name}` : ''}
-                。直接同步即可复用全部索引与人脸标签，无需重新扫描原片。
+                {probe.protocol === 3 ? (
+                  <>
+                    发现 v3 双向同步共享库 (R{probe.revision ?? 0})
+                    {probe.photos ? ` · ${probe.photos.toLocaleString()} 张照片` : ''}
+                    {probe.persons ? ` · ${probe.persons.toLocaleString()} 位人物` : ''}
+                    {probe.device_name ? ` · 最近维护：${probe.device_name}` : ''}
+                    。直接双向同步即可复用全部索引与人脸标签，无需重新扫描原片。
+                  </>
+                ) : (
+                  <>
+                    发现旧版 v2 共享库
+                    {probe.photos ? ` · ${probe.photos.toLocaleString()} 张照片` : ''}
+                    {probe.persons ? ` · ${probe.persons.toLocaleString()} 位人物` : ''}
+                    。将通过 v2 协议拉取现有索引与人物标签（免重扫），拉取后可随时执行「双向同步 NAS」升级为 v3。
+                  </>
+                )}
+              </p>
+            ) : probe?.error ? (
+              <p className="!my-1 text-amber-900">
+                探测共享索引目录失败：{probe.error}。请检查路径或网络权限。
               </p>
             ) : (
               <p className="!my-1">如果团队其他电脑已经扫描并同步过该共享目录，直接点击下方按钮拉取现有索引与人物标签，避免重复扫描原片。</p>
@@ -828,7 +926,11 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted, onSyncExisting
               disabled={!root.trim() || !share.trim() || syncing}
               onClick={probe?.exists ? undefined : () => void syncFromNas()}
             >
-              {syncing ? '正在从 NAS 同步现有图库…' : '直接从 NAS 同步现有图库（免重扫）'}
+              {syncing
+                ? (probe?.protocol === 2 ? '正在从 NAS 拉取 v2 图库…' : '正在从 NAS 同步现有图库…')
+                : (probe?.exists && probe.protocol === 2
+                  ? '从 NAS 拉取现有 v2 图库（免重扫）'
+                  : '直接从 NAS 同步现有图库（免重扫）')}
             </button>
           </div>
           <section className="setup-folders">
@@ -1061,7 +1163,7 @@ export function IssuesModal({root,readonly,busy:externalBusy=false,job,track,ref
         <p>{row.detail}</p>
         <div className="flex gap-4 text-blue-700">
           <button disabled={acting} onClick={()=>act(async()=>{
-            await navigator.clipboard.writeText([root,row.rel_path].join('/').split('/').join(String.fromCharCode(92)))
+            await copyText(joinWinPath(root, row.rel_path))
             setMsg('已复制路径')
           })}>复制路径</button>
           <button disabled={acting} onClick={()=>act(()=>api.revealIssue(row.id))}>定位文件</button>

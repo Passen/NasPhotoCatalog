@@ -8,14 +8,18 @@ type GridProps = {
   selectMode?: boolean
   fillCrop?: boolean
   dense?: boolean
+  revision?: number
   photos: PhotoSummary[]
   onOpen: (index: number) => void
   onReveal?: (photo: PhotoSummary) => void
 }
 
-export function PhotoGrid({ selected, pick, selectMode = false, fillCrop = false, dense = false, photos, onOpen, onReveal }: GridProps) {
+export function PhotoGrid({ selected, pick, selectMode = false, fillCrop = false, dense = false, revision = 0, photos, onOpen, onReveal }: GridProps) {
   const grid=React.useRef<HTMLDivElement>(null)
   const [brokenThumbs, setBrokenThumbs] = React.useState<Set<string>>(() => new Set())
+  React.useEffect(() => {
+    setBrokenThumbs((prev) => (prev.size ? new Set() : prev))
+  }, [photos, revision])
   const virtual=photos.length>80
   const [windowRows,setRows]=React.useState({start:0,end:80,top:0,bottom:0})
   React.useLayoutEffect(()=>{
@@ -29,11 +33,13 @@ export function PhotoGrid({ selected, pick, selectMode = false, fillCrop = false
       const style=getComputedStyle(el)
       const widths=style.gridTemplateColumns.split(' ')
       const cols=widths.length
+      const colW=parseFloat(widths[0])
+      if(!colW || colW <= 0 || root.clientHeight <= 0) return
       const captionEl=el.querySelector<HTMLElement>('.photo-caption')
       const captionH=captionEl
         ? captionEl.getBoundingClientRect().height + (parseFloat(getComputedStyle(captionEl).marginTop) || 0)
         : (window.innerWidth >= 1700 ? 34 : 32)
-      const pitch=parseFloat(widths[0])*2/3+captionH+(parseFloat(style.rowGap)||0)
+      const pitch=colW*2/3+captionH+(parseFloat(style.rowGap)||0)
       if(!pitch) return
       const y=root.getBoundingClientRect().top-el.getBoundingClientRect().top
       const rows=Math.ceil(photos.length/cols)

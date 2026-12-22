@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import os
+import sqlite3
 import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -147,7 +148,7 @@ class Thumb(NamedTuple):
     stamp: str
 
 
-def _read(db: Database, thumb: Thumb, reader: bool):
+def _read(db: Database, thumb: Thumb, lib_resolved: Path | None = None):
     try:
         if thumb.stamp.startswith(f"{VERSION}blob:"):
             row = db.fetchone("SELECT data FROM catalog_media WHERE key=?", ("thumb-" + thumb.pid,))
@@ -156,7 +157,8 @@ def _read(db: Database, thumb: Thumb, reader: bool):
             data = row["data"]
         else:
             path = db.library_dir / thumb.rel
-            if path.is_symlink() or path.resolve() != db.library_dir.resolve() / thumb.rel:
+            resolved_base = lib_resolved if lib_resolved is not None else db.library_dir.resolve()
+            if path.is_symlink() or path.resolve() != resolved_base / thumb.rel:
                 return None
             data = path.read_bytes()
         if data:
@@ -166,7 +168,7 @@ def _read(db: Database, thumb: Thumb, reader: bool):
     return None
 
 
-def _stat_one(library: Path, rel: str) -> str | None:
+def _stat_one(library: Path, rel: str, lib_resolved: Path | None = None) -> str | None:
     if not rel or ":" in rel or "\x00" in rel:
         return None
     rel_p = Path(rel)
@@ -186,7 +188,8 @@ def _stat_one(library: Path, rel: str) -> str | None:
             or getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
         ):
             return None
-        if p.resolve(strict=True) != library.resolve() / rel_p:
+        resolved_base = lib_resolved if lib_resolved is not None else library.resolve()
+        if p.resolve(strict=True) != resolved_base / rel_p:
             return None
         return _stamp(rel, st)
     except OSError:
@@ -223,16 +226,23 @@ def _candidates(db: Database, reader: bool, folder: str, people: str):
         conditions.append("p.id IN (SELECT photo_id FROM faces WHERE person_id=? AND is_background=0)")
         params.append(person)
 
-    token = db.photo_data_token()
-    dir_mtime = _dir_mtime_ns(db.library_dir)
-    full_entry = db.visual_cache.get("full")
+    snap_token = db.photo_data_token()
+    snap_dir_mtime = _dir_mtime_ns(db.library_dir)
+    snap_thumb_seq = getattr(db, "thumb_write_seq", 0)
+    with db.visual_lock:
+        full_entry = db.visual_cache.get("full")
 
     # Fast path 1: Reuse the single cached full-library float16 matrix!
-    # Bound to photo_data_token() so daily face naming/retraining NEVER invalidates visual cache.
-    if full_entry and full_entry["token"] == token and full_entry["reader"] == reader:
+    # Bound to photo_data_token() + thumb_write_seq so daily face naming/retraining NEVER invalidates visual cache.
+    if (
+        full_entry
+        and full_entry["token"] == snap_token
+        and full_entry["reader"] == reader
+        and full_entry.get("thumb_seq") == snap_thumb_seq
+    ):
         full_count = len(full_entry["pack"][0])
         full_valid = (
-            (full_count >= 1000 and full_entry["dir_mtime"] == dir_mtime)
+            (full_count >= 1000 and full_entry["dir_mtime"] == snap_dir_mtime)
             or (full_count < 1000 and full_entry["inventory"] == _inventory(db.library_dir))
         )
         if full_valid:
@@ -264,15 +274,20 @@ def _candidates(db: Database, reader: bool, folder: str, people: str):
                 FROM photos p {media} LEFT JOIN photo_visual_sigs s ON s.photo_id=p.id
                 WHERE {' AND '.join(conditions)}""", params).fetchall()
 
+    # Capture snapshot BEFORE _load_rows and _inventory to eliminate TOCTOU stale-cache stamping.
+    snap_token = db.photo_data_token()
+    snap_dir_mtime = _dir_mtime_ns(db.library_dir)
+    snap_thumb_seq = getattr(db, "thumb_write_seq", 0)
     rows = db.read_query(_load_rows)
 
+    lib_resolved = db.library_dir.resolve()
     # For scoped queries (folder/people), stat ONLY the matched rows instead of walking 130k thumbs!
     scoped = bool(folder or people)
     if scoped and len(rows) <= 2000:
         inventory: dict[str, str] = {}
         for _, rel, rowid, *_ in rows:
             if rel and rel not in inventory:
-                st_str = _stat_one(db.library_dir, rel)
+                st_str = _stat_one(db.library_dir, rel, lib_resolved)
                 if st_str:
                     inventory[rel] = st_str
     else:
@@ -289,7 +304,7 @@ def _candidates(db: Database, reader: bool, folder: str, people: str):
             missing.append(Thumb(pid, rel, stamp))
 
     def rebuild(thumb):
-        bgr = _read(db, thumb, reader)
+        bgr = _read(db, thumb, lib_resolved)
         if bgr is not None:
             return (thumb, *signature(bgr))
 
@@ -308,15 +323,28 @@ def _candidates(db: Database, reader: bool, folder: str, people: str):
     # Keep vectors as float16 in RAM (~44 MB vs ~87 MB float32 at 130k photos) and avoid 130k Thumb NamedTuples.
     result = pids, rels, stamps, ph, dh, vectors
     # Retain ONLY ONE single full-library feature matrix in memory (prevents 4x RAM duplication!).
-    if not scoped and len(available) == len(rows):
-        db.visual_cache.clear()
-        db.visual_cache["full"] = {
-            "token": db.photo_data_token(),
-            "reader": reader,
-            "dir_mtime": _dir_mtime_ns(db.library_dir),
-            "inventory": inventory if len(available) < 1000 else None,
-            "pack": result,
-        }
+    if not scoped:
+        with db.visual_lock:
+            if not getattr(db, "is_closed", getattr(db, "_closed", False)):
+                try:
+                    cur_token = db.photo_data_token()
+                except sqlite3.ProgrammingError:
+                    cur_token = None
+                if (
+                    cur_token == snap_token
+                    and getattr(db, "thumb_write_seq", 0) == snap_thumb_seq
+                    and _dir_mtime_ns(db.library_dir) == snap_dir_mtime
+                    and not getattr(db, "is_closed", getattr(db, "_closed", False))
+                ):
+                    db.visual_cache.clear()
+                    db.visual_cache["full"] = {
+                        "token": snap_token,
+                        "thumb_seq": snap_thumb_seq,
+                        "reader": reader,
+                        "dir_mtime": snap_dir_mtime,
+                        "inventory": inventory if len(available) < 1000 else None,
+                        "pack": result,
+                    }
     return result
 
 
@@ -386,8 +414,7 @@ def _refine(a: Detail, b: Detail, coarse: float) -> float:
 def search(db: Database, reader: bool, stream, *, folder="", person_ids="", limit=30, min_score=.45):
     bgr = decode_reference(stream)
     queries = [bgr, cv2.rotate(bgr, cv2.ROTATE_90_CLOCKWISE), cv2.rotate(bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)]
-    with db.visual_lock:
-        candidates = _candidates(db, reader, folder, person_ids)
+    candidates = _candidates(db, reader, folder, person_ids)
     if not candidates:
         return 0, []
     pids, rels, stamps, ph, dh, vectors = candidates
@@ -402,10 +429,11 @@ def search(db: Database, reader: bool, stream, *, folder="", person_ids="", limi
     else:
         best = np.argsort(-scores, kind="stable")[:k]
     details = [_detail(image) for image in queries]
+    lib_resolved = db.library_dir.resolve()
 
     def rank(i):
         thumb = Thumb(pids[i], rels[i], stamps[i])
-        image = _read(db, thumb, reader)
+        image = _read(db, thumb, lib_resolved)
         if image is not None:
             score = _refine(details[rotations[i]], _detail(image), float(scores[i]))
             if score >= min_score:

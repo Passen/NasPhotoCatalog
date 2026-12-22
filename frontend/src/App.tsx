@@ -290,6 +290,11 @@ export default function App() {
     }
     return hints
   }, [persons, folders])
+  const toolbarSearchDatalist = useMemo(() => (
+    <datalist id="toolbar-search-hints">
+      {toolbarSearchHints.map((hint) => <option key={hint} value={hint} />)}
+    </datalist>
+  ), [toolbarSearchHints])
   const peopleSeq = React.useRef(0)
   const loadPeople = useCallback(async () => {
     const seq = ++peopleSeq.current
@@ -308,14 +313,28 @@ export default function App() {
     setPeopleActivePersonId((prev) => (prev && !ids.has(prev) ? '' : prev))
   }, [])
 
+  const [peopleDataRev, bumpPeopleDataRev] = React.useReducer((n: number) => n + 1, 0)
   const lastFetchedSig = React.useRef('')
   const viewRef = React.useRef(view)
   viewRef.current = view
+  const selectedRoleTagRef = React.useRef(selectedRoleTag)
+  selectedRoleTagRef.current = selectedRoleTag
+  const [revision, refreshView] = React.useReducer((n: number) => n + 1, 0)
+  const handleCategoryRenamed = useCallback((oldTag: string, newTag: string) => {
+    const oldParam = oldTag === '未分类' ? '__uncategorized__' : oldTag
+    const newParam = !newTag.trim() || newTag.trim() === '未分类' ? '__uncategorized__' : newTag.trim()
+    setSelectedRoleTag((prev) => (prev === oldParam ? newParam : prev))
+  }, [])
+
   const onPeopleUpdated = useCallback(async () => {
     if (viewRef.current === 'people') lastFetchedSig.current = ''
+    bumpPeopleDataRev()
     await Promise.all([loadPeople(), loadSystem(false)])
+    if (selectedRoleTagRef.current) {
+      lastFetchedSig.current = ''
+      refreshView()
+    }
   }, [loadPeople, loadSystem])
-  const [revision, refreshView] = React.useReducer((n: number) => n + 1, 0)
   const nextCursor = React.useRef<string | null>(null)
   const hasMoreRef = React.useRef(false)
   const loadedLimit = React.useRef(120)
@@ -520,8 +539,8 @@ export default function App() {
     </div>
   )
 
-  const transferIndex = async (confirmed = false, pulling = reader) => {
-    if (pulling && publisher && (sysInfo?.library_stats.photo_count || sysInfo?.library_stats.pending_ops_count)
+  const transferIndex = async (confirmed = false, pulling = reader, opts?: { skipConfirm?: boolean; throwOnError?: boolean }) => {
+    if (pulling && publisher && !opts?.skipConfirm && (sysInfo?.library_stats.photo_count || sysInfo?.library_stats.pending_ops_count)
       && !window.confirm('同步索引会用 NAS 版本替换本机图库，未保存的修改会丢失。继续同步？')) return
     setSyncMode('v2')
     setTransfer(true)
@@ -535,6 +554,7 @@ export default function App() {
       if (!pulling) await loadSystem(false)
       if (pulling) {
         if (result.unchanged) {
+          await Promise.all([loadSystem(true), loadPeople()])
           showToast(`索引已是最新 · ${result.photos} 张 · ${result.persons} 人`)
           return
         }
@@ -544,7 +564,9 @@ export default function App() {
       }
       showToast(`已${pulling ? '同步' : '保存'}索引 · ${result.photos} 张 · ${result.persons} 人 · ${result.published_at.replace('T', ' ')}`)
     } catch (e: any) {
+      await loadSystem(false).catch(() => {})
       showToast(e.message)
+      if (opts?.throwOnError) throw e
     } finally {
       if (confirmed) setEstimate(null)
       setTransfer(false)
@@ -712,6 +734,7 @@ export default function App() {
     setOnlyRaw(false)
   }, [visualExit])
 
+  const visualRun = visual.run
   const findSimilarFromPhoto = useCallback(async (photo: PhotoSummary) => {
     try {
       const resp = await fetch(photo.thumb_url)
@@ -719,11 +742,11 @@ export default function App() {
       const blob = await resp.blob()
       const file = new File([blob], `${photo.id}.webp`, { type: blob.type || 'image/webp' })
       setViewerId('')
-      await visual.run(file)
+      await visualRun(file)
     } catch (e: any) {
       showToast(e.message || '启动相似画面搜索失败')
     }
-  }, [visual, showToast])
+  }, [visualRun, showToast])
   const selectCategory = useCallback((roleTag: string) => {
     const wasVisual = Boolean(visualResultRef.current)
     visualExit()
@@ -774,7 +797,7 @@ export default function App() {
   const notice = status && (status.open_conflicts || (status.protocol === 3 && status.has_update))
     ? [status.remote_revision, status.remote_published_at, status.open_conflicts].join('/') : ''
   const pending = status?.pending_ops ?? sysInfo?.library_stats.pending_ops_count ?? 0
-  const syncNow = async () => {
+  const syncNow = async (opts?: { throwOnError?: boolean }) => {
     setConflicts(false)
     setSyncMode('v3')
     setTransfer(true)
@@ -788,7 +811,11 @@ export default function App() {
       const prefix = result.bootstrapped_remote ? '已发布初始快照 · ' : result.bootstrapped_local ? '已拉取快照 · ' : ''
       showToast(result.message || (result.unchanged ? '已是最新版本' :
         prefix + '拉取 ' + result.pulled_ops + ' 项 · 推送 ' + result.pushed_ops + ' 项 · 自动合并 ' + result.auto_merged + ' 项'))
-    } catch (e: any) { showToast(e.message) }
+    } catch (e: any) {
+      await loadSystem(false).catch(() => {})
+      showToast(e.message)
+      if (opts?.throwOnError) throw e
+    }
     finally { setTransfer(false) }
   }
 
@@ -921,6 +948,7 @@ export default function App() {
                 editable={publisher && !blockReview}
                 readOnly={reader}
                 updated={onPeopleUpdated}
+                onCategoryRenamed={handleCategoryRenamed}
                 notify={showToast}
                 select={selectPerson}
                 selectCategory={selectCategory}
@@ -958,9 +986,7 @@ export default function App() {
               title="可用「姓名 + 姓名」查找合照"
               aria-label="搜索图库"
             />
-            <datalist id="toolbar-search-hints">
-              {toolbarSearchHints.map((hint) => <option key={hint} value={hint} />)}
-            </datalist>
+            {toolbarSearchDatalist}
             {(searchInput || searchQuery) ? (
               <>
                 <button
@@ -1051,12 +1077,20 @@ export default function App() {
             busy={jobBusy || transfer}
             onSaved={async () => { await Promise.all([loadSystem(true), loadPeople()]); refreshView() }}
             onJobStarted={trackJob}
-            onSyncExisting={async () => { await syncNow() }}
+            onSyncExisting={async (protocol) => {
+              if (protocol === 2) {
+                await transferIndex(false, true, { skipConfirm: true, throwOnError: true })
+              } else {
+                await syncNow({ throwOnError: true })
+              }
+            }}
           />
         )}
         {!setup && (
           <div className={view === 'library' ? 'view-panel' : 'view-hidden'}>
             <LibraryView
+              active={view === 'library'}
+              revision={revision}
               selectionKey={JSON.stringify([activeFolder,selectedPersonIds,selectedRoleTag,searchQuery,dateFrom,dateTo,onlyRaw,personMode,visualResultIds])}
               searchQuery={visual.result ? '' : searchQuery}
               canClear={allowPaste && !visual.open}
@@ -1110,6 +1144,7 @@ export default function App() {
               key={sysInfo?.library_stats.active_dir}
               active={view === 'people'}
               reviewRevision={revision}
+              peopleDataRev={peopleDataRev}
               onPreviewPhotoId={id=>api.getPhoto(id).then(p=>{setSnapshot([p]);setViewerId(p.id)}).catch(e=>showToast(e.message))}
               learningStatus={learningStatus}
               onLearningStatusChange={setLearningStatus}
@@ -1194,6 +1229,8 @@ export default function App() {
               visual.exit()
               setActiveFolder('')
               setSelectedRoleTag('')
+              setSearchInput('')
+              setSearchQuery('')
               setDateFrom('')
               setDateTo('')
               setOnlyRaw(false)
@@ -1326,7 +1363,7 @@ export default function App() {
         setStatus(undefined)
         refreshView()
         void Promise.all([loadSystem(true), loadPeople()])
-      }} onContinue={syncNow} />}
+      }} onContinue={() => void syncNow()} />}
       {showIssues && sysInfo && <IssuesModal root={sysInfo.settings.photo_root} readonly={reader}
         busy={jobBusy || transfer}
         job={activeJob} track={trackJob} refresh={() => loadSystem(false)} onClose={()=>setShowIssues(false)}/>}
@@ -1346,7 +1383,8 @@ export default function App() {
               showToast('设置已保存（聚类宽松度已更新）', {
                 label: '立即按新阈值重聚未命名组',
                 onClick: async () => {
-                  await api.retrainFaces({ background: true, recluster: true })
+                  const st = await api.retrainFaces({ background: true, recluster: true })
+                  if (st && typeof st.revision === 'number') setLearningStatus(st)
                   await onPeopleUpdated()
                   showToast('已启动按新阈值重新聚类，完成后自动刷新')
                 },

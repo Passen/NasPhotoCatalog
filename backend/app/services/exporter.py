@@ -8,7 +8,7 @@ import stat
 import tempfile
 import threading
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -17,7 +17,7 @@ from ..config import config_manager
 from ..database import Database, add_search_filter
 from ..models import ExportRequest
 from .catalog import indexed_source
-from .library import safe_filename
+from .library import replace_with_retry, safe_filename
 from .nas_folders import folder_filter
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$")
@@ -134,14 +134,25 @@ def _copy_originals(
         if dest_lock is not None:
             with dest_lock:
                 paths = _unique_dest_paths(folder, src_files)
-                for p in paths:
-                    p.touch(exist_ok=False)
+                created: list[Path] = []
+                try:
+                    for p in paths:
+                        p.touch(exist_ok=False)
+                        created.append(p)
+                except BaseException:
+                    for p in created:
+                        try:
+                            p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    raise
                 return paths
         return _unique_dest_paths(folder, src_files)
 
     if local_sources is not None:
         paths = _reserve_paths(local_sources)
         staged_pairs: list[tuple[Path, Path]] = []
+        replaced_dests: list[Path] = []
         committed = False
         try:
             for src, dest in zip(local_sources, paths):
@@ -157,14 +168,21 @@ def _copy_originals(
                 else:
                     shutil.copy2(src, tmp_path)
             for tmp_path, dest in staged_pairs:
-                os.replace(tmp_path, dest)
+                replace_with_retry(tmp_path, dest)
+                replaced_dests.append(dest)
             committed = True
         finally:
-            for tmp_path, dest in staged_pairs:
-                tmp_path.unlink(missing_ok=True)
-            if not committed and dest_lock is not None:
-                for p in paths:
-                    p.unlink(missing_ok=True)
+            for tmp_path, _ in staged_pairs:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if not committed:
+                for p in (paths if dest_lock is not None else replaced_dests):
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         return len(paths), paths
 
     root = photo_root if photo_root is not None else Path(config_manager.settings.photo_root)
@@ -174,6 +192,7 @@ def _copy_originals(
     files = [(i, indexed_source(root, photo, component=i, resolved_root=resolved_root)) for i, _ in comps]
     paths = _reserve_paths([src for _, src in files])
     staged_pairs = []
+    replaced_dests = []
     committed = False
     try:
         for (i, src), dest in zip(files, paths):
@@ -183,14 +202,21 @@ def _copy_originals(
             shutil.copyfile(src, tmp_path)
             indexed_source(root, photo, component=i, resolved_root=resolved_root)
         for tmp_path, dest in staged_pairs:
-            os.replace(tmp_path, dest)
+            replace_with_retry(tmp_path, dest)
+            replaced_dests.append(dest)
         committed = True
     finally:
         for tmp_path, _ in staged_pairs:
-            tmp_path.unlink(missing_ok=True)
-        if not committed and dest_lock is not None:
-            for p in paths:
-                p.unlink(missing_ok=True)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if not committed:
+            for p in (paths if dest_lock is not None else replaced_dests):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
     return len(files), paths
 
 
@@ -301,7 +327,9 @@ def _build_person_scope_clause(person_ids: list[str], role_tag: str) -> tuple[st
         params.append(role_tag)
     if not clauses:
         return "", []
-    return " AND " + " AND ".join(clauses), params
+    if len(clauses) == 1:
+        return f" AND {clauses[0]}", params
+    return f" AND ({' OR '.join(clauses)})", params
 
 
 def _named_person_counts(
@@ -331,7 +359,7 @@ def _named_person_counts(
         return counts
     for row in db.fetchall(
         f"""SELECT f.photo_id, COUNT(DISTINCT pe.name) AS c
-            FROM faces f
+            FROM faces f INDEXED BY idx_faces_person_bg_photo
             JOIN persons pe ON pe.id = f.person_id
             WHERE f.is_background = 0 AND f.person_id IS NOT NULL AND pe.name != ''{scope_sql}
             GROUP BY f.photo_id""",
@@ -455,9 +483,10 @@ def export_photos(
     failed_photo_ids: list[str] = []
     dest_lock = threading.Lock()
 
-    def _export_one(photo: dict[str, Any], use_lock: bool) -> tuple[int, int, str | None, str]:
+    def _export_one(photo: dict[str, Any], use_lock: bool) -> tuple[int, int, str | None, str, bool]:
         if cancel is not None and cancel.is_set():
-            return 0, 0, None, photo["id"]
+            return 0, 0, None, photo["id"], True
+        all_written: list[Path] = []
         try:
             rel = (photo.get("jpg_rel_path") or photo.get("raw_rel_path") or "").replace("\\", "/")
             rel_parts = [safe_filename(part, "dir") for part in rel.split("/")[:-1] if part and part not in (".", "..")]
@@ -467,7 +496,7 @@ def export_photos(
             if req.group_by_person:
                 person_names = person_names_map.get(photo["id"], [])
                 if person_names:
-                    folders = [dest_root / safe_filename(pn, "人物") / rel_sub for pn in person_names]
+                    folders = list(dict.fromkeys(dest_root / safe_filename(pn, "人物") / rel_sub for pn in person_names))
                 else:
                     folders = [dest_root / "未命名" / rel_sub]
 
@@ -488,12 +517,18 @@ def export_photos(
                 if count == 0:
                     skipped = 1
                     break
+                all_written.extend(written)
                 if local_first is None:
                     local_first = written
                 photo_files += count
-            return photo_files, skipped, None, photo["id"]
+            return photo_files, skipped, None, photo["id"], False
         except Exception as exc:
-            return 0, 0, f"{photo['file_name']}: {exc}", photo["id"]
+            for p in all_written:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return 0, 0, f"{photo['file_name']}: {exc}", photo["id"], False
 
     total_n = len(photos)
     if total_n < 4:
@@ -502,7 +537,9 @@ def export_photos(
                 break
             if progress_cb:
                 progress_cb(idx, total_n, f"正在导出原片 {idx}/{total_n} · {photo['file_name']}")
-            p_files, p_skip, err_msg, pid = _export_one(photo, False)
+            p_files, p_skip, err_msg, pid, was_cancelled = _export_one(photo, False)
+            if was_cancelled:
+                break
             skipped_format += p_skip
             if err_msg:
                 errors.append(err_msg)
@@ -514,7 +551,7 @@ def export_photos(
         done_count = 0
         with ThreadPoolExecutor(max_workers=4, thread_name_prefix="export") as pool:
             it = iter(photos)
-            inflight = {}
+            inflight: dict[Any, dict[str, Any]] = {}
             for _ in range(min(8, total_n)):
                 if cancel is not None and cancel.is_set():
                     break
@@ -523,24 +560,29 @@ def export_photos(
                     break
                 inflight[pool.submit(_export_one, p, True)] = p
             while inflight:
-                for fut in as_completed(list(inflight)):
+                done, _ = wait(inflight, return_when=FIRST_COMPLETED)
+                for fut in done:
                     p = inflight.pop(fut)
-                    done_count += 1
-                    p_files, p_skip, err_msg, pid = fut.result()
-                    skipped_format += p_skip
-                    if err_msg:
-                        errors.append(err_msg)
-                        failed_photo_ids.append(pid)
-                    elif p_files > 0:
-                        exported += p_files
-                        exported_photos += 1
-                    if progress_cb:
-                        progress_cb(done_count, total_n, f"正在导出原片 {done_count}/{total_n} · {p['file_name']}")
+                    p_files, p_skip, err_msg, pid, was_cancelled = fut.result()
+                    if not was_cancelled:
+                        done_count += 1
+                        skipped_format += p_skip
+                        if err_msg:
+                            errors.append(err_msg)
+                            failed_photo_ids.append(pid)
+                        elif p_files > 0:
+                            exported += p_files
+                            exported_photos += 1
+                        if progress_cb:
+                            progress_cb(done_count, total_n, f"正在导出原片 {done_count}/{total_n} · {p['file_name']}")
                     if cancel is None or not cancel.is_set():
                         nxt = next(it, None)
                         if nxt is not None:
                             inflight[pool.submit(_export_one, nxt, True)] = nxt
-                    break
+                if cancel is not None and cancel.is_set():
+                    for rem_fut in list(inflight):
+                        if rem_fut.cancel():
+                            inflight.pop(rem_fut, None)
 
     return {
         "exported": exported,

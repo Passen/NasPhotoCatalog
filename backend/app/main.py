@@ -107,7 +107,7 @@ async def catalog_access(request, call_next):
         request.method in ("GET", "HEAD", "OPTIONS")
         or (request.method == "POST" and path in {"/api/system/catalog/cancel", "/api/system/sync/cancel", "/api/system/shutdown"})
         or path.startswith("/api/system/jobs/")
-        or (request.method == "POST" and path in {"/api/system/pick-folder", "/api/system/open-folder", "/api/photos/export/estimate"})
+        or (request.method == "POST" and path in {"/api/system/pick-folder", "/api/system/open-folder", "/api/photos/export/estimate", "/api/system/sync/probe"})
         or (request.method == "POST" and re.fullmatch(r"/api/(?:photos|system/issues)/[^/]+/reveal", path))
     ):
         return await call_next(request)

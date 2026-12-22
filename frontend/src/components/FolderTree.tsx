@@ -52,8 +52,9 @@ function buildTree(folders: FolderInfo[]) {
 export const FolderTree = React.memo(function FolderTree({ folders, active, query, publisher, busy, select, scan, remove }: Props) {
   const tree = useMemo(() => buildTree(folders), [folders])
   const [manual, setManual] = useState<Set<string>>(new Set())
-  const prevActiveRef = React.useRef(active)
+  const prevActiveRef = React.useRef('')
   useEffect(() => {
+    if (tree.nodes.size === 0) return
     if (active === prevActiveRef.current) return
     prevActiveRef.current = active
     if (!active) return

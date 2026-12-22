@@ -21,12 +21,24 @@ import type { MergeCandidate, ClusterOut, FaceBox, LearningStatus, PendingItem, 
 const pendingId = (item: PendingItem) => JSON.stringify([item.face.id, item.suggested_person.id])
 const category = (value: string) => value.trim() === '未分类' ? '' : value.trim()
 
+function groupPendingItems(items: PendingItem[]) {
+  const map = new Map<string, { person: PersonOut; items: PendingItem[] }>()
+  for (const item of items) {
+    const pid = item.suggested_person.id
+    const g = map.get(pid)
+    if (g) g.items.push(item)
+    else map.set(pid, { person: item.suggested_person, items: [item] })
+  }
+  return Array.from(map.values()).sort((a, b) => b.items.length - a.items.length || a.person.name.localeCompare(b.person.name, 'zh-CN'))
+}
+
 interface PeopleStudioProps {
   active?: boolean
   readerOnly?: boolean
   blockReview?: boolean
   blockStructural?: boolean
   reviewRevision?: number
+  peopleDataRev?: number
   persons: PersonOut[]
   stats: PeopleStats
   learningStatus?: LearningStatus
@@ -48,6 +60,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
   blockReview = false,
   blockStructural = false,
   reviewRevision = 0,
+  peopleDataRev = 0,
   persons,
   stats,
   learningStatus,
@@ -87,6 +100,8 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
   const [bgSort, setBgSort] = useState<'recent' | 'salience'>('recent')
   const [checkedBg, setCheckedBg] = useState<string[]>([])
   const [pendingView, setPendingView] = useState<'grouped' | 'flat'>('grouped')
+  const pendingViewRef = React.useRef(pendingView)
+  pendingViewRef.current = pendingView
   const [multiMergeName, setMultiMergeName] = useState('')
   const [pairMergeNames, setPairMergeNames] = useState<Record<string, string>>({})
   const [applyAllByCluster, setApplyAllByCluster] = useState<Record<number, boolean>>({})
@@ -184,12 +199,64 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
   const searchBox = <input className="person-search" type="search" aria-label="搜索人物" placeholder="搜索姓名、拼音首字母或分类"
     value={search} onChange={e => setSearch(e.target.value)} />
 
+  // Track external data / learning updates while kept-alive & hidden, then silentReload on reactivate.
+  const dirtyWhileHiddenRef = React.useRef(false)
+  const prevActiveRef = React.useRef(active)
+  const hiddenSnapRef = React.useRef({
+    persons,
+    stats,
+    learningRev: learningStatus?.revision ?? 0,
+    learningFinished: learningStatus?.last_finished_at ?? '',
+    peopleDataRev,
+    reviewRevision,
+  })
+  useEffect(() => {
+    const prev = hiddenSnapRef.current
+    const curRev = learningStatus?.revision ?? 0
+    const curFin = learningStatus?.last_finished_at ?? ''
+    const changed =
+      prev.persons !== persons
+      || prev.stats !== stats
+      || prev.learningRev !== curRev
+      || prev.learningFinished !== curFin
+      || prev.peopleDataRev !== peopleDataRev
+      || prev.reviewRevision !== reviewRevision
+    hiddenSnapRef.current = {
+      persons,
+      stats,
+      learningRev: curRev,
+      learningFinished: curFin,
+      peopleDataRev,
+      reviewRevision,
+    }
+    if (!active && changed) {
+      dirtyWhileHiddenRef.current = true
+    }
+  }, [active, persons, stats, learningStatus?.revision, learningStatus?.last_finished_at, peopleDataRev, reviewRevision])
+
+  useEffect(() => {
+    const wasActive = prevActiveRef.current
+    prevActiveRef.current = active
+    if (!wasActive && active && dirtyWhileHiddenRef.current) {
+      dirtyWhileHiddenRef.current = false
+      silentReload()
+    }
+  }, [active])
+
   // Lightweight polling via /api/system/status every 2.5s during background face learning;
   // only trigger heavy onPeopleUpdated every ~10s or immediately upon completion.
   const learning = active && !readerOnly && !!(learningStatus?.running || learningStatus?.queued)
   const wasLearning = React.useRef(false)
+  const lastLearningSigRef = React.useRef(`${learningStatus?.revision ?? 0}:${learningStatus?.last_finished_at ?? ''}`)
   useEffect(() => {
-    if (wasLearning.current && !learning) silentReload()
+    const sig = `${learningStatus?.revision ?? 0}:${learningStatus?.last_finished_at ?? ''}`
+    const sigChanged = sig !== lastLearningSigRef.current
+    lastLearningSigRef.current = sig
+    if (wasLearning.current && !learning) {
+      silentReload()
+    } else if (active && !learning && sigChanged && learningStatus?.last_finished_at) {
+      silentReload()
+    }
     wasLearning.current = learning
     if (!learning) return
     let inFlight = false
@@ -214,7 +281,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
       }
     }, 2500)
     return () => window.clearInterval(timer)
-  }, [learning, onLearningStatusChange, onPeopleUpdated, onToast])
+  }, [active, learning, learningStatus?.revision, learningStatus?.last_finished_at, onLearningStatusChange, onPeopleUpdated, onToast])
 
   useEffect(() => {
     if (readerOnly || subTab === 'wall') {
@@ -228,7 +295,6 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
       setError('')
       try {
         if (subTab === 'clusters') {
-          setSelected([])
           if (tier === 'merge') {
             const data = await api.getClusterMergeCandidates(signal)
             if (!signal.aborted) setPairs(data.candidates)
@@ -251,10 +317,13 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
           if (signal.aborted) return
           if (epoch !== pendingMutation.current) return reload()
           setQueue(previous => {
-            const active = previous.view !== viewKey
-              ? (rows.length ? pendingId(rows[0]) : null)
+            const firstVisual = pendingViewRef.current === 'grouped'
+              ? groupPendingItems(rows)[0]?.items[0]
+              : rows[0]
+            const activeItem = previous.view !== viewKey
+              ? (firstVisual ? pendingId(firstVisual) : null)
               : rows.some(item => pendingId(item) === previous.active) ? previous.active : null
-            return { view: viewKey, items: rows, active, drained: false }
+            return { view: viewKey, items: rows, active: activeItem, drained: false }
           })
         } else if (subTab === 'background') {
           const res = await api.listBackgroundFaces(pageSize, offset, debouncedBgQuery, bgSort, signal)
@@ -315,8 +384,12 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     if (recluster && !window.confirm('按当前聚类宽松度重新聚类全部未命名人脸？已命名人物与人工确认结果不受影响。')) return
     setRetraining(true)
     try {
-      await api.retrainFaces({ background: true, recluster })
+      const status = await api.retrainFaces({ background: true, recluster })
+      if (status && typeof status.revision === 'number') {
+        onLearningStatusChange?.(status)
+      }
       await onPeopleUpdated()
+      reload()
       if (recluster) onToast('已启动全量未命名组重新聚类，完成后自动刷新')
     } catch (e: any) { onToast(e.message) }
     finally { setRetraining(false) }
@@ -380,6 +453,14 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
 
   const [deleting, setDeleting] = useState(false)
   const [checked, setChecked] = useState<string[]>([])
+  useEffect(() => setSelected([]), [viewKey])
+  useEffect(() => {
+    const valid = new Set(clusters.map(c => c.cluster_id))
+    setSelected(prev => {
+      const next = prev.filter(id => valid.has(id))
+      return next.length === prev.length ? prev : next
+    })
+  }, [clusters])
   useEffect(() => setChecked([]), [viewKey])
   useEffect(() => {
     const valid = new Set(pending.map(pendingId))
@@ -408,12 +489,16 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     pendingMutation.current++
     const key = pendingId(item)
     setQueue(previous => {
-      const index = previous.items.findIndex(row => pendingId(row) === key)
-      if (index < 0) return previous
-      const items = previous.items.filter((_, i) => i !== index)
-      const neighbour = items[index] ?? items[index - 1]
-      const active = previous.active === key ? (neighbour ? pendingId(neighbour) : null) : previous.active
-      return { ...previous, items, active, drained: !items.length }
+      const visual = pendingViewRef.current === 'grouped'
+        ? groupPendingItems(previous.items).flatMap(g => g.items)
+        : previous.items
+      const vIdx = visual.findIndex(row => pendingId(row) === key)
+      if (vIdx < 0) return previous
+      const items = previous.items.filter(row => pendingId(row) !== key)
+      const remainingVisual = visual.filter((_, i) => i !== vIdx)
+      const neighbour = remainingVisual[vIdx] ?? remainingVisual[vIdx - 1]
+      const activeItem = previous.active === key ? (neighbour ? pendingId(neighbour) : null) : previous.active
+      return { ...previous, items, active: activeItem, drained: !items.length }
     })
     setReassignInputs(prev => {
       if (!(key in prev)) return prev
@@ -491,16 +576,11 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     })
   }
 
-  const pendingGroups = useMemo(() => {
-    const map = new Map<string, { person: PersonOut; items: PendingItem[] }>()
-    for (const item of pending) {
-      const pid = item.suggested_person.id
-      const g = map.get(pid)
-      if (g) g.items.push(item)
-      else map.set(pid, { person: item.suggested_person, items: [item] })
-    }
-    return Array.from(map.values()).sort((a, b) => b.items.length - a.items.length || a.person.name.localeCompare(b.person.name, 'zh-CN'))
-  }, [pending])
+  const pendingGroups = useMemo(() => groupPendingItems(pending), [pending])
+  const orderedPending = useMemo(
+    () => (pendingView === 'grouped' ? pendingGroups.flatMap(g => g.items) : pending),
+    [pendingView, pendingGroups, pending],
+  )
 
   const markPasserby = React.useCallback((face: FaceBox, pendingItem?: PendingItem, fromKnown = false) => run(face.id, async () => {
     if (reviewDisabled) return
@@ -556,9 +636,9 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     onToast(`已剔除「${item.suggested_person.name}」的误判建议`, undoFaceAction(edit, refreshReview))
   }, [reviewDisabled, onPeopleUpdated, onToast, refreshReview, removePending])
 
-  const reassignPending = async (item: PendingItem) => {
+  const reassignPending = async (item: PendingItem, explicitName?: string) => {
     if (reviewDisabled) return
-    const targetName = (reassignInputs[pendingId(item)] || '').trim()
+    const targetName = (explicitName ?? reassignInputs[pendingId(item)] ?? '').trim()
     if (!targetName) return onToast('请输入或选择目标人物姓名')
     const edit = await api.assignFace(item.face, { person_name: targetName })
     removePending(item)
@@ -568,21 +648,22 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
 
   // Keyboard shortcuts for rapid pending review: Y confirm, N reject, B passerby, Left/Right focus card
   React.useLayoutEffect(() => {
-    if (reviewDisabled || subTab !== 'pending' || !pending.length || loadingTab || error) return
+    if (!active) return
+    if (reviewDisabled || subTab !== 'pending' || !orderedPending.length || loadingTab || error) return
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null
       const tag = target?.tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable || target?.closest('.person-combobox-menu')) return
       if (e.metaKey || e.ctrlKey || e.altKey || e.repeat || e.isComposing || e.defaultPrevented || locks.current.size) return
       if (document.querySelector('dialog[open], .nas-viewer')) return
-      const index = pending.findIndex(row => pendingId(row) === activePending)
-      const item = pending[index]
+      const index = orderedPending.findIndex(row => pendingId(row) === activePending)
+      const item = orderedPending[index]
       if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
         e.preventDefault()
         const next = e.key === 'ArrowLeft'
-          ? (index < 0 ? pending.length - 1 : Math.max(0, index - 1))
-          : Math.min(pending.length - 1, index + 1)
-        setQueue(q => ({ ...q, active: pendingId(pending[next]) }))
+          ? (index < 0 ? orderedPending.length - 1 : Math.max(0, index - 1))
+          : Math.min(orderedPending.length - 1, index + 1)
+        setQueue(q => ({ ...q, active: pendingId(orderedPending[next]) }))
       } else if (item && (e.key === 'y' || e.key === 'Y')) {
         e.preventDefault()
         void run(item.face.id, () => confirmPending(item))
@@ -596,7 +677,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [reviewDisabled, subTab, pending, activePending, loadingTab, error, run, confirmPending, rejectPending, markPasserby])
+  }, [active, reviewDisabled, subTab, orderedPending, activePending, loadingTab, error, run, confirmPending, rejectPending, markPasserby])
 
   const openPerson = (p: PersonOut) => {
     if (p.id !== personId) {
@@ -654,8 +735,8 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                 className="control subtle"
                 onClick={() => void handleRetrain(false)}
               >
-                <RefreshCw size={15} className={retraining ? 'animate-spin' : ''} />
-                {retraining ? '正在重新归类…' : '重新训练并归类'}
+                <RefreshCw size={15} className={(retraining || learning) ? 'animate-spin' : ''} />
+                {retraining ? '正在启动归类…' : learning ? '后台归类中…' : '重新训练并归类'}
               </button>
               <button
                 disabled={retraining || learning || structuralDisabled}
@@ -663,7 +744,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                 className="control secondary"
                 onClick={() => void handleRetrain(true)}
               >
-                重聚未命名组
+                {retraining ? '正在重聚…' : learning ? '后台重聚中…' : '重聚未命名组'}
               </button>
             </div>
           )}
@@ -810,7 +891,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                       onChange={(val) => setPairMergeNames(prev => ({ ...prev, [a.rep_face_id + ':' + b.rep_face_id]: val }))}
                       placeholder="输入或选择姓名"
                       ariaLabel="合并并命名"
-                      className="bg-white border border-gray-200 rounded-lg px-2.5 py-1 text-xs text-gray-900"
+                      className="bg-white border border-gray-200 rounded-lg px-2.5 py-1 text-xs text-gray-900 h-[33px]"
                     />
                   </div>
                   <button className="control primary" disabled={structuralDisabled || !!busyFaceIds.size || !(pairMergeNames[a.rep_face_id + ':' + b.rep_face_id] || '').trim()} title={structuralTip}>合并并命名</button>
@@ -994,7 +1075,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                             onSubmitEnter={(name) => { if (!confirmDisabled) void run(key, () => submitClusterName(cl.cluster_id, name)) }}
                             placeholder="输入或选择姓名（支持拼音）"
                             ariaLabel="人物姓名"
-                            className="bg-white border border-gray-200 rounded-lg px-2.5 py-1 text-xs text-gray-900"
+                            className="bg-white border border-gray-200 rounded-lg px-2.5 py-1 text-xs text-gray-900 h-[33px]"
                           />
                         </div>
                         <input
@@ -1176,13 +1257,13 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                     <div className="flex gap-1.5 pt-2 border-t border-gray-100">
                       <PersonCombobox
                         persons={persons}
-                        disabled={reviewDisabled}
+                        disabled={reviewDisabled || busyFaceIds.has(item.face.id) || busyFaceIds.has('batch')}
                         value={reassignInputs[pendingId(item)] || ''}
                         onChange={(val) => setReassignInputs((prev) => ({ ...prev, [pendingId(item)]: val }))}
                         onSubmitEnter={(val) => {
-                          if (!reviewDisabled && !locks.current.has('batch') && val.trim()) {
+                          if (!reviewDisabled && !locks.current.has('batch') && !locks.current.has(item.face.id) && val.trim()) {
                             setReassignInputs((prev) => ({ ...prev, [pendingId(item)]: val }))
-                            void run(item.face.id, () => reassignPending(item))
+                            void run(item.face.id, () => reassignPending(item, val))
                           }
                         }}
                         placeholder="改归他人：输入或选择姓名…"
@@ -1204,7 +1285,10 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                 if (pendingView === 'flat') {
                   return <div className="pending-grid">{pending.map(renderPendingCard)}</div>
                 }
-                return pendingGroups.map((grp) => (
+                return pendingGroups.map((grp) => {
+                  const gKeys = grp.items.map(pendingId)
+                  const allInGroup = gKeys.length > 0 && gKeys.every((k) => checked.includes(k))
+                  return (
                   <section key={grp.person.id} className="space-y-3 border border-gray-200 rounded-2xl p-4 bg-gray-50/40">
                     <div className="flex items-center justify-between gap-3 flex-wrap">
                       <div className="flex items-center gap-2.5">
@@ -1224,12 +1308,10 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                           type="button"
                           className="control secondary !h-8 !px-3 !text-xs"
                           onClick={() => {
-                            const gKeys = grp.items.map(pendingId)
-                            const allIn = gKeys.every((k) => checked.includes(k))
-                            setChecked((prev) => allIn ? prev.filter((k) => !gKeys.includes(k)) : Array.from(new Set([...prev, ...gKeys])))
+                            setChecked((prev) => allInGroup ? prev.filter((k) => !gKeys.includes(k)) : Array.from(new Set([...prev, ...gKeys])))
                           }}
                         >
-                          全选本组
+                          {allInGroup ? '取消全选本组' : '全选本组'}
                         </button>
                         <button
                           type="button"
@@ -1244,7 +1326,8 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                     </div>
                     <div className="pending-grid">{grp.items.map(renderPendingCard)}</div>
                   </section>
-                ))
+                  )
+                })
               })()}
             </div>
           ))}
@@ -1646,6 +1729,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                     </button>
                     <input
                       type="checkbox"
+                      disabled={reviewDisabled || busyFaceIds.has(f.id) || busyFaceIds.has('batch-bg')}
                       aria-label={'选择路人 ' + (f.photo_file_name || f.id)}
                       checked={checkedBg.includes(f.id)}
                       onChange={(e) => setCheckedBg(e.target.checked ? [...checkedBg, f.id] : checkedBg.filter(id => id !== f.id))}
@@ -1656,7 +1740,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                     <div className="text-gray-500 truncate" title={f.photo_file_name}>{f.photo_file_name || f.photo_id.slice(0, 8)}</div>
                     <button
                       type="button"
-                      disabled={reviewDisabled || busyFaceIds.has(f.id)}
+                      disabled={reviewDisabled || busyFaceIds.has(f.id) || busyFaceIds.has('batch-bg')}
                       title={reviewTip}
                       onClick={() => run(f.id, async () => {
                         const edit = await api.toggleFaceBackground(f)

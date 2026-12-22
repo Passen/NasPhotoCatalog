@@ -134,24 +134,33 @@ def test_batch1_import_embeddings_shards_skips_seen_shards_even_with_zero_matche
     )
     assert shard_meta is not None
 
-    reads = []
+    full_reads = []
+    header_reads = []
     real_read = sync_engine.read_embeddings_shard
+    real_read_ids = sync_engine.read_embeddings_shard_ids
 
     def spy_read(emb_root, sh):
-        reads.append(sh["shard"])
+        full_reads.append(sh["shard"])
         return real_read(emb_root, sh)
 
-    monkeypatch.setattr(sync_engine, "read_embeddings_shard", spy_read)
+    def spy_read_ids(emb_root, sh):
+        header_reads.append(sh["shard"])
+        return real_read_ids(emb_root, sh)
 
-    # First run reads the shard once, finds 0 matches, and still marks it seen
+    monkeypatch.setattr(sync_engine, "read_embeddings_shard", spy_read)
+    monkeypatch.setattr(sync_engine, "read_embeddings_shard_ids", spy_read_ids)
+
+    # First run indexes the shard header once, downloads 0 full matrices (missing_f not in header)
     n1 = sync_engine._import_embeddings_shards(db, v3, [shard_meta])
     assert n1 == 0
-    assert len(reads) == 1
+    assert len(header_reads) == 1
+    assert len(full_reads) == 0
 
-    # Second run MUST skip reading the already-seen shard completely
+    # Second run skips both header read and full matrix read completely
     n2 = sync_engine._import_embeddings_shards(db, v3, [shard_meta])
     assert n2 == 0
-    assert len(reads) == 1
+    assert len(header_reads) == 1
+    assert len(full_reads) == 0
 
 
 # =========================================================================
@@ -247,9 +256,11 @@ def test_batch2_media_store_sqlite_pack_index_and_offline_circuit_breaker(tmp_pa
         assert (lib_dir / "cache" / "pack_index.db").is_file()
 
         # Verify offline share triggers circuit breaker cleanly without throwing
+        import os as _os
         missing_share = tmp_path / "offline_v3"
         assert media_store._lookup_pack_entry(lib_dir, missing_share, "thumb-abc") is None
-        assert str(missing_share) in media_store._offline_until
+        expected_key = (_os.path.normcase(str(lib_dir.resolve())), _os.path.normcase(str(missing_share)))
+        assert expected_key in media_store._offline_until
     finally:
         media_store.close_pack_index(lib_dir)
 
@@ -466,27 +477,27 @@ def test_batch3_rename_category_sync_probe_and_ignore_filtered_issues(client, tm
     roles = {r["id"]: r["role_tag"] for r in db.fetchall("SELECT id, role_tag FROM persons")}
     assert roles[p1] == "高二1班" and roles[p2] == "高二1班" and roles[p3] == "教务处"
 
-    # 2. Read-only sync/probe
+    # 2. Read-only POST sync/probe
     empty_share = tmp_path / "empty_share"
     empty_share.mkdir()
-    assert client.get("/api/system/sync/probe", params={"index_share": str(empty_share)}).raise_for_status().json()["exists"] is False
+    assert client.post("/api/system/sync/probe", json={"index_share": str(empty_share)}).raise_for_status().json()["exists"] is False
 
     v3_share = tmp_path / "v3_share"
     (v3_share / "v3").mkdir(parents=True)
     (v3_share / "v3" / "manifest.json").write_text(
-        json.dumps({"revision": 12, "photo_count": 130000, "person_count": 420, "device_name": "MainPC", "published_at": "2026-12-20T08:00:00Z"}),
+        json.dumps({"protocol": 3, "revision": 12, "photo_count": 130000, "person_count": 420, "device_name": "MainPC", "published_at": "2026-12-20T08:00:00Z"}),
         encoding="utf-8",
     )
-    p_v3 = client.get("/api/system/sync/probe", params={"index_share": str(v3_share)}).raise_for_status().json()
+    p_v3 = client.post("/api/system/sync/probe", json={"index_share": str(v3_share)}).raise_for_status().json()
     assert p_v3["exists"] is True and p_v3["protocol"] == 3 and p_v3["revision"] == 12 and p_v3["photos"] == 130000
 
     v2_share = tmp_path / "v2_share"
     v2_share.mkdir()
     (v2_share / "index-manifest.json").write_text(
-        json.dumps({"revision": 5, "photos": 800, "persons": 20, "published_at": "2026-01-01T00:00:00Z"}),
+        json.dumps({"version": 2, "revision": 5, "photos": 800, "persons": 20, "published_at": "2026-01-01T00:00:00Z"}),
         encoding="utf-8",
     )
-    p_v2 = client.get("/api/system/sync/probe", params={"index_share": str(v2_share)}).raise_for_status().json()
+    p_v2 = client.post("/api/system/sync/probe", json={"index_share": str(v2_share)}).raise_for_status().json()
     assert p_v2["exists"] is True and p_v2["protocol"] == 2 and p_v2["photos"] == 800
 
     # 3. Batch ignore filtered issues
