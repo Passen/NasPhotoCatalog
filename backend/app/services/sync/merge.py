@@ -1159,7 +1159,7 @@ def resolve_all_conflicts(db: Database, choice: str) -> dict[str, Any]:
     resolved_ids: list[str] = []
     with db.transaction() as conn:
         rows = conn.execute(
-            "SELECT * FROM sync_conflicts WHERE status='open' ORDER BY created_at ASC, id ASC"
+            "SELECT * FROM sync_conflicts WHERE status='open' ORDER BY rowid ASC"
         ).fetchall()
         for row in rows:
             _resolve_conflict_row_in(conn, db, row, choice, affected)

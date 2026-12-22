@@ -16,6 +16,15 @@ type Props = {
 
 const names = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
 
+const YEAR_RE = /^(19|20)\d{2}$/
+const compareBranch = (a: Branch, b: Branch) => {
+  const ay = YEAR_RE.test(a.label)
+  const by = YEAR_RE.test(b.label)
+  if (ay && by) return Number(b.label) - Number(a.label)
+  if (ay !== by) return ay ? -1 : 1
+  return names.compare(a.label, b.label) || a.path.localeCompare(b.path)
+}
+
 function buildTree(folders: FolderInfo[]) {
   const roots: Branch[] = []
   const nodes = new Map<string, Branch>()
@@ -36,14 +45,32 @@ function buildTree(folders: FolderInfo[]) {
     }
     if (!node.parent) roots.push(node)
   }
-  const compare = (a: Branch, b: Branch) => names.compare(a.label, b.label) || a.path.localeCompare(b.path)
-  for (const node of nodes.values()) node.children.sort(compare)
-  return { roots: roots.sort(compare), nodes }
+  for (const node of nodes.values()) node.children.sort(compareBranch)
+  return { roots: roots.sort(compareBranch), nodes }
 }
 
 export const FolderTree = React.memo(function FolderTree({ folders, active, query, publisher, busy, select, scan, remove }: Props) {
   const tree = useMemo(() => buildTree(folders), [folders])
   const [manual, setManual] = useState<Set<string>>(new Set())
+  const prevActiveRef = React.useRef(active)
+  useEffect(() => {
+    if (active === prevActiveRef.current) return
+    prevActiveRef.current = active
+    if (!active) return
+    const node = tree.nodes.get(active.toLowerCase())
+    if (!node?.parent) return
+    setManual((prev) => {
+      const next = new Set(prev)
+      let changed = false
+      for (let p = node.parent; p; p = p.parent) {
+        if (!next.has(p.path)) {
+          next.add(p.path)
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [active, tree])
   const rawTerm = query.trim().toLowerCase()
   const [term, setTerm] = useState(rawTerm)
   useEffect(() => {

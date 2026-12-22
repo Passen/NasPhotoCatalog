@@ -19,6 +19,7 @@ from typing import Any
 import numpy as np
 
 from ..database import Database, now_iso
+from . import review_actions
 
 _VISIBLE = "CROSS JOIN photos p INDEXED BY idx_visible_ids ON p.id=f.photo_id AND p.archived=0"
 _UNASSIGNED = "f.is_background=0 AND f.assignment_source='unassigned' AND f.cluster_id IS NOT NULL"
@@ -62,7 +63,7 @@ def cluster_tier_stats(db: Database) -> dict[str, int]:
 
 
 def enrich_cluster_metadata(db: Database, cluster_ids: list[int]) -> dict[int, dict[str, Any]]:
-    """Fetch photo_count and capture date span for ONLY the displayed page of clusters."""
+    """Fetch photo_count, capture date span, and top 2 event folders/batches in ONE covering-index query."""
     if not cluster_ids:
         return {}
     ph = ",".join("?" for _ in cluster_ids)
@@ -70,28 +71,60 @@ def enrich_cluster_metadata(db: Database, cluster_ids: list[int]) -> dict[int, d
     rows = db.fetchall(
         f"""
         SELECT f.cluster_id,
+               p.batch_name,
+               p.rel_dir,
                COUNT(DISTINCT f.photo_id) AS photo_count,
                MIN(NULLIF(p.captured_at, '')) AS first_at,
                MAX(NULLIF(p.captured_at, '')) AS last_at
         FROM faces f INDEXED BY idx_faces_unassigned_cluster_cover
         {visible}
         WHERE {_UNASSIGNED} AND f.cluster_id IN ({ph})
-        GROUP BY f.cluster_id
+        GROUP BY f.cluster_id, p.batch_name, p.rel_dir
+        ORDER BY f.cluster_id, photo_count DESC, p.batch_name ASC
         """,
         tuple(cluster_ids),
     )
-    out: dict[int, dict[str, Any]] = {}
+    acc: dict[int, dict[str, Any]] = {}
     for r in rows:
-        first_at = str(r.get("first_at") or "")[:10]
-        last_at = str(r.get("last_at") or "")[:10]
+        cid_i = int(r["cluster_id"])
+        entry = acc.get(cid_i)
+        if entry is None:
+            entry = {
+                "photo_count": 0,
+                "first_at": "",
+                "last_at": "",
+                "top_batches": [],
+                "top_folders": [],
+            }
+            acc[cid_i] = entry
+        entry["photo_count"] += int(r.get("photo_count") or 0)
+        fa = str(r.get("first_at") or "")
+        la = str(r.get("last_at") or "")
+        if fa and (not entry["first_at"] or fa < entry["first_at"]):
+            entry["first_at"] = fa
+        if la and (not entry["last_at"] or la > entry["last_at"]):
+            entry["last_at"] = la
+        if len(entry["top_batches"]) < 2:
+            rel_dir = str(r.get("rel_dir") or "").strip("/")
+            bname = str(r.get("batch_name") or "").strip() or rel_dir
+            if bname and bname not in entry["top_batches"]:
+                entry["top_batches"].append(bname)
+                entry["top_folders"].append(rel_dir)
+
+    out: dict[int, dict[str, Any]] = {}
+    for cid_i, entry in acc.items():
+        first_at = entry["first_at"][:10]
+        last_at = entry["last_at"][:10]
         span = ""
         if first_at and last_at:
             span = first_at if first_at == last_at else f"{first_at} ~ {last_at}"
-        out[int(r["cluster_id"])] = {
-            "photo_count": int(r.get("photo_count") or 0),
+        out[cid_i] = {
+            "photo_count": entry["photo_count"],
             "first_captured_at": first_at,
             "last_captured_at": last_at,
             "date_span": span,
+            "top_batches": entry["top_batches"],
+            "top_folders": entry["top_folders"],
         }
     return out
 
@@ -342,26 +375,34 @@ def merge_unknown_clusters(
     db: Database,
     *,
     target_cluster_id: int,
-    source_cluster_id: int,
+    source_cluster_id: int | None = None,
+    source_cluster_ids: list[int] | None = None,
     device_id: str,
     person_name: str = "",
     role_tag: str = "",
 ) -> dict[str, Any]:
-    """Merge two unknown clusters into one cluster, or assign both directly to a named person."""
-    if target_cluster_id == source_cluster_id:
+    """Merge two or more unknown clusters into one cluster, or assign all directly to a named person."""
+    sources = list(dict.fromkeys([*(source_cluster_ids or []), *([source_cluster_id] if source_cluster_id is not None else [])]))
+    sources = [int(c) for c in sources if int(c) != int(target_cluster_id)]
+    if not sources:
         raise ValueError("不能合并同一个未命名分组")
     visible = _VISIBLE if db.has_archived_photos() else ""
     clean_name = person_name.strip()
 
     with db.transaction() as conn:
-        src_ids = [
-            str(r[0])
-            for r in conn.execute(
-                f"SELECT f.id FROM faces f INDEXED BY idx_faces_unassigned_cluster_cover {visible} "
-                f"WHERE {_UNASSIGNED} AND f.cluster_id=?",
-                (source_cluster_id,),
-            ).fetchall()
-        ]
+        src_ids: list[str] = []
+        for s_cid in sources:
+            rows_s = [
+                str(r[0])
+                for r in conn.execute(
+                    f"SELECT f.id FROM faces f INDEXED BY idx_faces_unassigned_cluster_cover {visible} "
+                    f"WHERE {_UNASSIGNED} AND f.cluster_id=?",
+                    (s_cid,),
+                ).fetchall()
+            ]
+            if not rows_s:
+                raise ValueError("其中一个分组已为空或已被归类，请刷新后重试")
+            src_ids.extend(rows_s)
         tgt_ids = [
             str(r[0])
             for r in conn.execute(
@@ -373,9 +414,11 @@ def merge_unknown_clusters(
         if not src_ids or not tgt_ids:
             raise ValueError("其中一个分组已为空或已被归类，请刷新后重试")
 
+        all_ids = tgt_ids + src_ids
+        before_map = {fid: review_actions.snapshot(conn, fid) for fid in (all_ids if clean_name else src_ids)}
+
         if clean_name:
             person = db.get_or_create_person_in(conn, clean_name, role_tag)
-            all_ids = tgt_ids + src_ids
             for start in range(0, len(all_ids), 500):
                 chunk = all_ids[start : start + 500]
                 ph = ",".join("?" for _ in chunk)
@@ -389,7 +432,7 @@ def merge_unknown_clusters(
             for fid in all_ids:
                 db.add_feedback_in(conn, fid, person["id"], "confirmed")
             person["cover_face_id"] = db.refresh_person_cover_in(conn, person["id"])
-            db.record_op_in(
+            op_id = db.record_op_in(
                 conn,
                 device_id=device_id,
                 entity_type="cluster",
@@ -403,15 +446,18 @@ def merge_unknown_clusters(
                     "excluded_face_ids": [],
                 },
             )
+            batch_undo_token = review_actions.save_batch_undo(conn, all_ids, before_map, op_id=op_id)
             return {
                 "mode": "named",
                 "person": person,
                 "assigned": len(all_ids),
                 "target_cluster_id": target_cluster_id,
-                "source_cluster_id": source_cluster_id,
+                "source_cluster_id": sources[0],
+                "source_cluster_ids": sources,
+                "batch_undo_token": batch_undo_token,
             }
 
-        # Pure cluster-to-cluster merge: move all faces from source_cluster_id into target_cluster_id
+        # Pure cluster-to-cluster merge: move all faces from source clusters into target_cluster_id
         for start in range(0, len(src_ids), 500):
             chunk = src_ids[start : start + 500]
             ph = ",".join("?" for _ in chunk)
@@ -419,12 +465,15 @@ def merge_unknown_clusters(
                 f"UPDATE faces SET cluster_id=? WHERE id IN ({ph})",
                 (target_cluster_id, *chunk),
             )
+        batch_undo_token = review_actions.save_batch_undo(conn, src_ids, before_map, op_id="")
         return {
             "mode": "merged",
             "target_cluster_id": target_cluster_id,
-            "source_cluster_id": source_cluster_id,
+            "source_cluster_id": sources[0],
+            "source_cluster_ids": sources,
             "moved_faces": len(src_ids),
             "total_faces": len(tgt_ids) + len(src_ids),
+            "batch_undo_token": batch_undo_token,
         }
 
 
@@ -464,6 +513,8 @@ def dismiss_clusters_as_background(
     visible = _VISIBLE if db.has_archived_photos() else ""
     face_ids: list[str] = []
     matched = set()
+    batch_undo_token = ""
+    ts_now = now_iso()
     with db.transaction() as conn:
         for start in range(0, len(clean_ids), 400):
             chunk = clean_ids[start : start + 400]
@@ -475,18 +526,19 @@ def dismiss_clusters_as_background(
             ).fetchall()
             matched.update(r[1] for r in rows)
             face_ids.extend(str(r[0]) for r in rows)
+        before_map = {fid: review_actions.snapshot(conn, fid) for fid in face_ids}
         for start in range(0, len(face_ids), 500):
             chunk = face_ids[start : start + 500]
             ph = ",".join("?" for _ in chunk)
             conn.execute(
                 f"""UPDATE faces
-                    SET is_background=1, person_id=NULL, suggested_person_id=NULL,
+                    SET is_background=1, hidden_at=?, person_id=NULL, suggested_person_id=NULL,
                         cluster_id=NULL, assignment_source='unassigned', confidence=0.0
                     WHERE id IN ({ph})""",
-                tuple(chunk),
+                (ts_now, *chunk),
             )
         if face_ids:
-            db.record_op_in(
+            op_id = db.record_op_in(
                 conn,
                 device_id=device_id,
                 entity_type="face",
@@ -497,4 +549,5 @@ def dismiss_clusters_as_background(
                     "items": [{"face_id": fid, "person_id": None, "is_background": True} for fid in face_ids],
                 },
             )
-    return {"dismissed_clusters": len(matched), "dismissed_faces": len(face_ids)}
+            batch_undo_token = review_actions.save_batch_undo(conn, face_ids, before_map, op_id=op_id)
+    return {"dismissed_clusters": len(matched), "dismissed_faces": len(face_ids), "batch_undo_token": batch_undo_token}

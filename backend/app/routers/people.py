@@ -274,10 +274,43 @@ def delete_person(person_id: str, async_retrain: bool = False) -> dict[str, Any]
 
 class ClusterMergeRequest(BaseModel):
     target_cluster_id: int
-    source_cluster_id: int
+    source_cluster_id: int | None = None
+    source_cluster_ids: list[int] = Field(default_factory=list, max_length=100)
     person_name: str = ""
     role_tag: str = ""
     async_retrain: bool = True
+
+
+class RenameCategoryRequest(BaseModel):
+    old_name: str
+    new_name: str
+
+
+@router.post("/categories/rename")
+def rename_category(req: RenameCategoryRequest) -> dict[str, Any]:
+    old_clean = req.old_name.strip()
+    new_clean = req.new_name.strip()
+    if old_clean == "未分类":
+        old_clean = ""
+    if new_clean == "未分类":
+        new_clean = ""
+    if old_clean == new_clean:
+        return {"updated": 0, "old_name": old_clean, "new_name": new_clean}
+    db = runtime.db
+    with db.transaction() as conn:
+        rows = conn.execute(
+            "SELECT id, name, role_tag, threshold_override FROM persons WHERE TRIM(COALESCE(role_tag, '')) = ?",
+            (old_clean,),
+        ).fetchall()
+        for r in rows:
+            before = {
+                "name": r["name"],
+                "role_tag": r["role_tag"] or "",
+                "threshold_override": r["threshold_override"],
+            }
+            conn.execute("UPDATE persons SET role_tag=? WHERE id=?", (new_clean, r["id"]))
+            _record(db, conn, "person.update", r["id"], {"role_tag": new_clean}, before)
+    return {"updated": len(rows), "old_name": old_clean, "new_name": new_clean}
 
 
 class RejectClusterMergeRequest(BaseModel):
@@ -428,10 +461,17 @@ def list_background_faces(
     limit: int = Query(80, ge=1, le=200),
     offset: int = Query(0, ge=0),
     q: str = "",
+    sort: Literal["salience", "recent"] = "salience",
 ) -> dict[str, Any]:
     """List hidden/passerby faces, including those with deferred crops, so users can inspect and recover accidental markings."""
     db = runtime.db
     q_clean = q.strip()
+    use_recent = sort == "recent"
+    bg_order_idx = "idx_faces_background_recent" if use_recent else "idx_faces_background_order"
+    bg_order_sql = "hidden_at DESC, salience_score DESC, id ASC" if use_recent else "salience_score DESC, id ASC"
+    f_order_sql = "f.hidden_at DESC, f.salience_score DESC, f.id ASC" if use_recent else "f.salience_score DESC, f.id ASC"
+    bg_alias_order_sql = "bg.hidden_at DESC, bg.salience_score DESC, bg.id ASC" if use_recent else "bg.salience_score DESC, bg.id ASC"
+    page_order_sql = "page.hidden_at DESC, page.salience_score DESC, page.id ASC" if use_recent else "page.salience_score DESC, page.id ASC"
     if q_clean:
         like = "%" + q_clean.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
         like_clause = (
@@ -475,18 +515,18 @@ def list_background_faces(
                 f"""
                 WITH matched(pid) AS (SELECT value FROM json_each(?)),
                 page AS (
-                    SELECT f.rowid AS rid, f.salience_score, f.id
+                    SELECT f.rowid AS rid, f.hidden_at, f.salience_score, f.id
                     FROM matched m
                     CROSS JOIN faces f INDEXED BY idx_face_stats
                     WHERE f.photo_id=m.pid AND f.is_background=1
-                    ORDER BY f.salience_score DESC, f.id ASC
+                    ORDER BY {f_order_sql}
                     LIMIT ? OFFSET ?
                 )
                 SELECT {_FACE_LIGHT_COLS}, ph.file_name AS photo_file_name, ph.captured_at AS photo_captured_at
                 FROM page
                 CROSS JOIN faces f ON f.rowid=page.rid
                 CROSS JOIN photos ph ON f.photo_id=ph.id AND ph.archived=0
-                ORDER BY page.salience_score DESC, page.id ASC
+                ORDER BY {page_order_sql}
                 """,
                 (pids_json, limit, offset),
             )
@@ -507,14 +547,14 @@ def list_background_faces(
                 f"""
                 SELECT {_FACE_LIGHT_COLS}, ph.file_name AS photo_file_name, ph.captured_at AS photo_captured_at
                 FROM (
-                    SELECT bg.rowid AS rid FROM faces bg INDEXED BY idx_faces_background_order
+                    SELECT bg.rowid AS rid FROM faces bg INDEXED BY {bg_order_idx}
                     WHERE bg.is_background=1 AND bg.photo_id IN ({photo_sql})
-                    ORDER BY bg.salience_score DESC, bg.id ASC
+                    ORDER BY {bg_alias_order_sql}
                     LIMIT ? OFFSET ?
                 ) page
                 CROSS JOIN faces f ON f.rowid=page.rid
                 CROSS JOIN photos ph ON f.photo_id=ph.id AND ph.archived=0
-                ORDER BY f.salience_score DESC, f.id ASC
+                ORDER BY {f_order_sql}
                 """,
                 (*photo_params, limit, offset),
             )
@@ -546,14 +586,14 @@ def list_background_faces(
             f"""
             SELECT {_FACE_LIGHT_COLS}, ph.file_name AS photo_file_name, ph.captured_at AS photo_captured_at
             FROM (
-                SELECT bg.rowid AS rid FROM faces bg INDEXED BY idx_faces_background_order
+                SELECT bg.rowid AS rid FROM faces bg INDEXED BY {bg_order_idx}
                 WHERE bg.is_background=1 {scope}
-                ORDER BY bg.salience_score DESC, bg.id ASC
+                ORDER BY {bg_alias_order_sql}
                 LIMIT ? OFFSET ?
             ) page
             CROSS JOIN faces f ON f.rowid=page.rid
             CROSS JOIN photos ph ON f.photo_id=ph.id AND ph.archived=0
-            ORDER BY f.salience_score DESC, f.id ASC
+            ORDER BY {f_order_sql}
             """,
             (limit, offset),
         )
@@ -610,7 +650,7 @@ def list_pending_suggestions(
 @router.get("/clusters")
 def list_clusters(
     min_size: int = 1, limit: int = 0, offset: int = 0,
-    sample_limit: Annotated[int, Query(ge=1, le=96)] = 48,
+    sample_limit: Annotated[int, Query(ge=1, le=500)] = 48,
     cluster_id: int | None = None,
     tier: Literal["all", "frequent", "singletons"] = "all",
 ) -> list[dict[str, Any]]:
@@ -629,7 +669,8 @@ def list_clusters(
     start = max(0, offset)
     if tier == "singletons":
         start += bisect_right(groups, -2, key=lambda pair: -pair[1])
-    page = groups[start:min(end, start + limit) if limit > 0 else end]
+    effective_limit = 500 if limit <= 0 else min(limit, 500)
+    page = groups[start:min(end, start + effective_limit)]
     result = []
     if not page:
         return result
@@ -687,6 +728,8 @@ def list_clusters(
         if rows and cid in meta:
             result.append(ClusterOut(cluster_id=cid, face_count=size, photo_count=meta[cid]["photo_count"],
                                      date_span=meta[cid]["date_span"],
+                                     top_batches=meta[cid].get("top_batches", []),
+                                     top_folders=meta[cid].get("top_folders", []),
                                      sample_faces=[_row_to_facebox(r) for r in rows]).model_dump())
     return result
 
@@ -863,11 +906,11 @@ def toggle_face_background(face_id: str, req: ToggleRequest | None = None) -> di
         new_bg = 0 if face["is_background"] else 1
         if new_bg == 1:
             conn.execute(
-                "UPDATE faces SET is_background=1, person_id=NULL, suggested_person_id=NULL, cluster_id=NULL, assignment_source='unassigned', confidence=0 WHERE id=?",
-                (face_id,),
+                "UPDATE faces SET is_background=1, hidden_at=?, person_id=NULL, suggested_person_id=NULL, cluster_id=NULL, assignment_source='unassigned', confidence=0 WHERE id=?",
+                (now_iso(), face_id),
             )
         else:
-            conn.execute("UPDATE faces SET is_background=0 WHERE id=?", (face_id,))
+            conn.execute("UPDATE faces SET is_background=0, hidden_at='' WHERE id=?", (face_id,))
         bg_payload: dict[str, Any] = {"is_background": bool(new_bg)}
         if new_bg == 0:
             crop_row = conn.execute("SELECT crop_rel_path FROM faces WHERE id=?", (face_id,)).fetchone()
@@ -896,6 +939,16 @@ def undo_face(face_id: str, req: UndoRequest) -> dict[str, Any]:
     return {"face_id": face_id, "learning": learning}
 
 
+@router.post("/undo-batch")
+def undo_batch(req: UndoRequest) -> dict[str, Any]:
+    db = runtime.db
+    settings = config_manager.settings
+    with db.transaction() as conn:
+        res = review_actions.undo_batch_in(conn, db, req.undo_token, settings.device_id)
+    learning = trigger_learning(db, settings, retrain=True, async_retrain=req.async_retrain)
+    return {**res, "learning": learning}
+
+
 class NameClusterRequest(BaseModel):
     name: str
     role_tag: str = ""
@@ -903,6 +956,7 @@ class NameClusterRequest(BaseModel):
     async_retrain: bool = False
     exclude_face_ids: list[str] = Field(default_factory=list)
     reviewed_face_ids: list[str] = Field(default_factory=list)
+    apply_all: bool = False
 
 
 @router.post("/clusters/{cluster_id}/name")
@@ -931,11 +985,20 @@ def name_cluster(cluster_id: int, req: NameClusterRequest) -> dict[str, Any]:
                 (fid, cluster_id),
             ).fetchone():
                 raise HTTPException(409, "聚类已变化，请刷新后核对当前人脸")
+        target_ids = set(reviewed)
+        if req.apply_all:
+            all_rows = conn.execute(
+                f"SELECT f.id FROM faces f INDEXED BY idx_faces_unassigned_cluster_cover {_VISIBLE} "
+                f"WHERE {_UNASSIGNED} AND f.cluster_id=?",
+                (cluster_id,),
+            ).fetchall()
+            target_ids.update(str(r[0]) for r in all_rows)
+        before_map = {fid: review_actions.snapshot(conn, fid) for fid in target_ids}
         person = db.get_or_create_person_in(conn, clean_name, req.role_tag)
         assigned_count = 0
         excluded_count = 0
 
-        for fid in reviewed:
+        for fid in target_ids:
             if fid in excluded:
                 db.add_feedback_in(conn, fid, person["id"], "rejected")
                 conn.execute("UPDATE faces SET cluster_id=NULL WHERE id=?", (fid,))
@@ -953,15 +1016,17 @@ def name_cluster(cluster_id: int, req: NameClusterRequest) -> dict[str, Any]:
                 db.add_feedback_in(conn, fid, person["id"], "confirmed")
                 assigned_count += 1
         person["cover_face_id"] = db.refresh_person_cover_in(conn, person["id"])
-        _record(db, conn, "cluster.name", person["id"], {
+        op_id = _record(db, conn, "cluster.name", person["id"], {
             "person_id": person["id"], "name": person["name"], "role_tag": person["role_tag"],
-            "assigned_face_ids": sorted(reviewed - excluded), "excluded_face_ids": sorted(excluded),
+            "assigned_face_ids": sorted(target_ids - excluded), "excluded_face_ids": sorted(excluded),
         })
+        batch_undo_token = review_actions.save_batch_undo(conn, sorted(target_ids), before_map, op_id=op_id)
     learning = trigger_learning(db, config_manager.settings, retrain=req.retrain, async_retrain=req.async_retrain)
     return {
         "person": _build_person_out(person).model_dump(),
         "assigned": assigned_count,
         "excluded_as_hard_negatives": excluded_count,
+        "batch_undo_token": batch_undo_token,
         "learning": learning,
     }
 
@@ -1003,7 +1068,7 @@ class BatchFaceItem(ReviewExpectation):
 
 
 class BatchFaceActionRequest(BaseModel):
-    action: Literal["confirm", "reject", "background"]
+    action: Literal["confirm", "reject", "background", "restore_fg"]
     items: list[BatchFaceItem] = Field(default_factory=list, max_length=200)
     retrain: bool = True
     async_retrain: bool = True
@@ -1024,17 +1089,18 @@ def batch_face_action(req: BatchFaceActionRequest) -> dict[str, Any]:
     processed = 0
     items = []
     prepared: dict[str, deferred_faces.PreparedFace] = {}
-    if req.action == "confirm":
+    if req.action in ("confirm", "restore_fg"):
         # Validate all expectations and target persons BEFORE decoding any NAS originals.
-        def _precheck_confirm(conn) -> list[str]:
+        def _precheck_fg(conn) -> list[str]:
             bg_ids: list[str] = []
             target_pids: set[str] = set()
             for item in req.items:
                 row = _checked_face(conn, item.face_id, item)
-                target_pid = item.person_id or row["suggested_person_id"] or row["person_id"]
-                if not target_pid:
-                    raise HTTPException(400, "缺少确认人物")
-                target_pids.add(target_pid)
+                if req.action == "confirm":
+                    target_pid = item.person_id or row["suggested_person_id"] or row["person_id"]
+                    if not target_pid:
+                        raise HTTPException(400, "缺少确认人物")
+                    target_pids.add(target_pid)
                 if row["is_background"]:
                     bg_ids.append(item.face_id)
             if target_pids:
@@ -1046,14 +1112,19 @@ def batch_face_action(req: BatchFaceActionRequest) -> dict[str, Any]:
                     raise HTTPException(404, "人物不存在")
             return bg_ids
 
-        bg_face_ids = db.read_query(_precheck_confirm)
+        bg_face_ids = db.read_query(_precheck_fg)
         if bg_face_ids:
             prepared = deferred_faces.prepare_foreground_batch(db, bg_face_ids)
 
+    batch_undo_token = ""
+    ts_now = now_iso()
     with db.transaction() as conn:
         person_info_cache: dict[str, tuple[str, str]] = {}
+        before_map: dict[str, dict[str, Any]] = {}
+        touched_ids: list[str] = []
         for item in req.items:
             row = _checked_face(conn, item.face_id, item)
+            before_map[item.face_id] = review_actions.snapshot(conn, item.face_id, row)
             if pending := prepared.pop(item.face_id, None):
                 pending.apply_in(db, conn)
             old_pid = row["person_id"]
@@ -1073,7 +1144,7 @@ def batch_face_action(req: BatchFaceActionRequest) -> dict[str, Any]:
                     db.add_feedback_in(conn, item.face_id, prev, "rejected")
                 conn.execute(
                     """UPDATE faces SET person_id=?, suggested_person_id=NULL, cluster_id=NULL,
-                       assignment_source='manual', confidence=1.0, is_background=0 WHERE id=?""",
+                       assignment_source='manual', confidence=1.0, is_background=0, hidden_at='' WHERE id=?""",
                     (target_pid, item.face_id),
                 )
                 db.add_feedback_in(conn, item.face_id, target_pid, "confirmed")
@@ -1101,13 +1172,20 @@ def batch_face_action(req: BatchFaceActionRequest) -> dict[str, Any]:
                 processed += 1
             elif req.action == "background":
                 conn.execute(
-                    """UPDATE faces SET is_background=1, person_id=NULL, suggested_person_id=NULL,
+                    """UPDATE faces SET is_background=1, hidden_at=?, person_id=NULL, suggested_person_id=NULL,
                        cluster_id=NULL, assignment_source='unassigned', confidence=0.0 WHERE id=?""",
-                    (item.face_id,),
+                    (ts_now, item.face_id),
                 )
                 if old_pid:
                     affected_persons.add(old_pid)
                 processed += 1
+            elif req.action == "restore_fg":
+                conn.execute(
+                    "UPDATE faces SET is_background=0, hidden_at='' WHERE id=?",
+                    (item.face_id,),
+                )
+                processed += 1
+            touched_ids.append(item.face_id)
             review_actions.invalidate_undo_in(conn, item.face_id)
             final = conn.execute("SELECT person_id, is_background, crop_rel_path FROM faces WHERE id=?", (item.face_id,)).fetchone()
             entry: dict[str, Any] = {
@@ -1122,9 +1200,22 @@ def batch_face_action(req: BatchFaceActionRequest) -> dict[str, Any]:
                     entry["person_name"], entry["role_tag"] = pinfo
                 if final["crop_rel_path"]:
                     entry["crop_rel_path"] = final["crop_rel_path"]
+            elif req.action == "restore_fg" and final["crop_rel_path"]:
+                entry["crop_rel_path"] = final["crop_rel_path"]
             items.append(entry)
+        op_ids: list[str] = []
         if items:
-            _record(db, conn, "face.batch_action", items[0]["face_id"], {"action": req.action, "items": items})
+            if req.action == "restore_fg":
+                # Emit standard face.set_background ops (fully compatible with existing v3 merge replay)
+                for entry in items:
+                    payload = {"is_background": False}
+                    if entry.get("crop_rel_path"):
+                        payload["crop_rel_path"] = entry["crop_rel_path"]
+                    op_ids.append(_record(db, conn, "face.set_background", entry["face_id"], payload))
+            else:
+                op_ids.append(_record(db, conn, "face.batch_action", items[0]["face_id"], {"action": req.action, "items": items}))
+        if touched_ids:
+            batch_undo_token = review_actions.save_batch_undo(conn, touched_ids, before_map, op_ids=op_ids)
         for pid in affected_persons:
             db.refresh_person_cover_in(conn, pid)
     learning = (
@@ -1132,7 +1223,7 @@ def batch_face_action(req: BatchFaceActionRequest) -> dict[str, Any]:
         if processed > 0
         else {}
     )
-    return {"processed": processed, "learning": learning}
+    return {"processed": processed, "batch_undo_token": batch_undo_token, "learning": learning}
 
 
 @router.post("/retrain")

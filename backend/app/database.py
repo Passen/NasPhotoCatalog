@@ -23,6 +23,7 @@ PRAGMA recursive_triggers=ON;  -- REPLACE must fire the displaced row's FTS dele
 PRAGMA busy_timeout=15000;
 PRAGMA temp_store=MEMORY;
 PRAGMA cache_size=-32768;
+PRAGMA mmap_size=536870912;
 PRAGMA journal_size_limit=67108864;
 
 CREATE TABLE IF NOT EXISTS photos (
@@ -45,9 +46,6 @@ CREATE TABLE IF NOT EXISTS photos (
     archived INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_photos_captured ON photos(captured_at);
-CREATE INDEX IF NOT EXISTS idx_photos_batch ON photos(batch_name);
 
 CREATE TABLE IF NOT EXISTS nas_variants (
     digest TEXT NOT NULL,
@@ -94,7 +92,6 @@ CREATE TABLE IF NOT EXISTS faces (
 );
 
 CREATE INDEX IF NOT EXISTS idx_faces_suggested ON faces(suggested_person_id);
-CREATE INDEX IF NOT EXISTS idx_faces_cluster ON faces(cluster_id);
 CREATE INDEX IF NOT EXISTS idx_faces_bg ON faces(is_background);
 
 CREATE TABLE IF NOT EXISTS face_feedback (
@@ -260,6 +257,12 @@ CREATE TABLE IF NOT EXISTS sync_pushed_media (
     key TEXT PRIMARY KEY,
     sha256 TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS photo_epoch (
+    k INTEGER PRIMARY KEY CHECK(k = 1),
+    v INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO photo_epoch(k, v) VALUES (1, 0);
 """
 
 
@@ -402,6 +405,9 @@ class Database:
         person_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(persons)").fetchall()}
         if "manual_cover_face_id" not in person_cols:
             self._conn.execute("ALTER TABLE persons ADD COLUMN manual_cover_face_id TEXT")
+        face_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(faces)").fetchall()}
+        if "hidden_at" not in face_cols:
+            self._conn.execute("ALTER TABLE faces ADD COLUMN hidden_at TEXT DEFAULT ''")
         media_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(catalog_media)").fetchall()}
         if "byte_size" not in media_cols:
             self._conn.execute("ALTER TABLE catalog_media ADD COLUMN byte_size INTEGER")
@@ -446,9 +452,13 @@ class Database:
             )""")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_photo_paths ON photos(jpg_rel_path,raw_rel_path)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_photo_raw_paths ON photos(raw_rel_path)")
-        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_faces_person_bg_photo ON faces(person_id, is_background, photo_id)")
+        self._conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_faces_person_bg_photo
+               ON faces(person_id, is_background, photo_id, assignment_source)
+               WHERE person_id IS NOT NULL AND is_background=0"""
+        )
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_face_stats ON faces(photo_id, is_background, person_id, assignment_source, cluster_id)")
-        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_visible_ids ON photos(id) WHERE archived=0")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_visible_ids ON photos(id, captured_at, file_name) WHERE archived=0")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_faces_bg_source_cluster ON faces(is_background, assignment_source, cluster_id)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_archived_captured ON photos(archived, captured_at, file_name, id)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_archived_batch ON photos(archived, batch_name, captured_at)")
@@ -464,21 +474,82 @@ class Database:
                WHERE is_background=1"""
         )
         self._conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_faces_background_recent
+               ON faces(is_background, hidden_at DESC, salience_score DESC, id, photo_id)
+               WHERE is_background=1"""
+        )
+        self._conn.execute(
             """CREATE INDEX IF NOT EXISTS idx_faces_suggested_conf
                ON faces(assignment_source, confidence DESC, id)
                WHERE is_background=0 AND assignment_source='suggested'"""
         )
         self._conn.execute(
             """CREATE INDEX IF NOT EXISTS idx_faces_person_source_conf
-               ON faces(person_id, is_background, assignment_source, confidence ASC, id)
+               ON faces(person_id, is_background, assignment_source, confidence ASC, id, photo_id)
                WHERE person_id IS NOT NULL AND is_background=0"""
+        )
+        self._conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_faces_person_cover_pick
+               ON faces(person_id, assignment_source, salience_score DESC, id, photo_id)
+               WHERE person_id IS NOT NULL AND is_background=0 AND crop_rel_path != ''"""
+        )
+        self._conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_faces_fg_missing_emb
+               ON faces(id, photo_id)
+               WHERE is_background=0 AND (embedding IS NULL OR embedding_dim <= 0)"""
         )
         # Drop obsolete review indexes and strict prefixes only after replacements
         # exist. idx_faces_bg is intentional: learning streams in rowid order.
         for obsolete in ("idx_faces_bg_salience", "idx_faces_background_review",
                          "idx_faces_photo", "idx_faces_photo_bg_person", "idx_faces_person",
-                         "idx_feedback_face"):
+                         "idx_feedback_face", "idx_photos_captured", "idx_photos_batch",
+                         "idx_faces_cluster"):
             self._conn.execute(f"DROP INDEX IF EXISTS {obsolete}")
+        mig_v3_row = self._conn.execute("SELECT value FROM nas_state WHERE key='schema_mig_v3'").fetchone()
+        if not (mig_v3_row and mig_v3_row[0] == "1"):
+            # Upgrade pre-v3 non-covering indexes in place on existing production libraries
+            self._conn.execute("DROP INDEX IF EXISTS idx_faces_person_bg_photo")
+            self._conn.execute(
+                """CREATE INDEX idx_faces_person_bg_photo
+                   ON faces(person_id, is_background, photo_id, assignment_source)
+                   WHERE person_id IS NOT NULL AND is_background=0"""
+            )
+            self._conn.execute("DROP INDEX IF EXISTS idx_faces_person_source_conf")
+            self._conn.execute(
+                """CREATE INDEX idx_faces_person_source_conf
+                   ON faces(person_id, is_background, assignment_source, confidence ASC, id, photo_id)
+                   WHERE person_id IS NOT NULL AND is_background=0"""
+            )
+            self._conn.execute("DROP INDEX IF EXISTS idx_visible_ids")
+            self._conn.execute(
+                "CREATE INDEX idx_visible_ids ON photos(id, captured_at, file_name) WHERE archived=0"
+            )
+            self._conn.execute("INSERT OR REPLACE INTO nas_state(key, value) VALUES ('schema_mig_v3', '1')")
+        self._conn.executescript(
+            """
+            CREATE TRIGGER IF NOT EXISTS photos_epoch_ai AFTER INSERT ON photos BEGIN
+                UPDATE photo_epoch SET v = v + 1 WHERE k = 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS photos_epoch_ad AFTER DELETE ON photos BEGIN
+                UPDATE photo_epoch SET v = v + 1 WHERE k = 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS photos_epoch_au AFTER UPDATE OF archived, thumb_rel_path, rel_dir ON photos BEGIN
+                UPDATE photo_epoch SET v = v + 1 WHERE k = 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS media_epoch_ai AFTER INSERT ON catalog_media
+            WHEN NEW.key LIKE 'thumb-%' BEGIN
+                UPDATE photo_epoch SET v = v + 1 WHERE k = 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS media_epoch_au AFTER UPDATE OF data ON catalog_media
+            WHEN NEW.key LIKE 'thumb-%' BEGIN
+                UPDATE photo_epoch SET v = v + 1 WHERE k = 1;
+            END;
+            CREATE TRIGGER IF NOT EXISTS media_epoch_ad AFTER DELETE ON catalog_media
+            WHEN OLD.key LIKE 'thumb-%' BEGIN
+                UPDATE photo_epoch SET v = v + 1 WHERE k = 1;
+            END;
+            """
+        )
         mig_row = self._conn.execute("SELECT value FROM nas_state WHERE key='schema_mig_v2'").fetchone()
         mig_v2_done = bool(mig_row and mig_row[0] == "1")
         fts_exists = self._conn.execute(
@@ -602,6 +673,7 @@ class Database:
         conn.execute("PRAGMA query_only=ON")
         conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA cache_size=-16384")
+        conn.execute("PRAGMA mmap_size=536870912")
         with self._read_conns_lock:
             if self._closed:
                 conn.close()
@@ -619,6 +691,12 @@ class Database:
     def data_token(self, conn: sqlite3.Connection | None = None) -> tuple[int, int]:
         with self._query_cache_lock:
             return (self.write_seq, 0)
+
+    @_reading
+    def photo_data_token(self) -> int:
+        conn = self._conn if self._in_tx() else self._read_conn()
+        row = conn.execute("SELECT v FROM photo_epoch WHERE k=1").fetchone()
+        return int(row[0]) if row else 0
 
     @_reading
     def read_query(self, fn):
@@ -706,6 +784,11 @@ class Database:
             except Exception:
                 pass
             self.visual_cache.clear()
+            try:
+                from .services.media_store import close_pack_index
+                close_pack_index(self.library_dir)
+            except Exception:
+                pass
             if self.write_seq:
                 self._optimize()
             self._conn.close()
@@ -896,16 +979,39 @@ class Database:
                 )
                 return str(manual_fid)
             conn.execute("UPDATE persons SET manual_cover_face_id=NULL WHERE id=?", (person_id,))
+        # Fast O(log N) covering lookup on idx_faces_person_cover_pick (manual first, then auto/other)
         row = conn.execute(
             """
-            SELECT f.id FROM faces f
-            JOIN photos p ON p.id=f.photo_id AND p.archived=0
-            WHERE f.person_id=? AND f.is_background=0 AND f.crop_rel_path!=''
-            ORDER BY CASE WHEN f.assignment_source='manual' THEN 0 ELSE 1 END, f.salience_score DESC
+            SELECT f.id FROM faces f INDEXED BY idx_faces_person_cover_pick
+            CROSS JOIN photos p INDEXED BY idx_visible_ids ON p.id=f.photo_id AND p.archived=0
+            WHERE f.person_id=? AND f.is_background=0 AND f.crop_rel_path!='' AND f.assignment_source='manual'
+            ORDER BY f.salience_score DESC, f.id ASC
             LIMIT 1
             """,
             (person_id,),
         ).fetchone()
+        if row is None:
+            row = conn.execute(
+                """
+                SELECT f.id FROM faces f INDEXED BY idx_faces_person_cover_pick
+                CROSS JOIN photos p INDEXED BY idx_visible_ids ON p.id=f.photo_id AND p.archived=0
+                WHERE f.person_id=? AND f.is_background=0 AND f.crop_rel_path!='' AND f.assignment_source='auto'
+                ORDER BY f.salience_score DESC, f.id ASC
+                LIMIT 1
+                """,
+                (person_id,),
+            ).fetchone()
+        if row is None:
+            row = conn.execute(
+                """
+                SELECT f.id FROM faces f INDEXED BY idx_faces_person_cover_pick
+                CROSS JOIN photos p INDEXED BY idx_visible_ids ON p.id=f.photo_id AND p.archived=0
+                WHERE f.person_id=? AND f.is_background=0 AND f.crop_rel_path!=''
+                ORDER BY f.salience_score DESC, f.id ASC
+                LIMIT 1
+                """,
+                (person_id,),
+            ).fetchone()
         cover_id = row[0] if row else None
         conn.execute("UPDATE persons SET cover_face_id=? WHERE id=? AND cover_face_id IS NOT ?", (cover_id, person_id, cover_id))
         return cover_id
@@ -1135,6 +1241,56 @@ class Database:
             """
         )
 
+    def get_face_summaries_for_photos(
+        self,
+        photo_ids: list[str],
+    ) -> dict[str, tuple[int, list[str]]]:
+        """Covering-index-only summary returning {photo_id: (fg_face_count, sorted_person_names)} with ZERO faces heap seeks."""
+        if not photo_ids:
+            return {}
+        if len(photo_ids) > 900:
+            merged: dict[str, tuple[int, list[str]]] = {}
+            for start in range(0, len(photo_ids), 900):
+                merged.update(self.get_face_summaries_for_photos(photo_ids[start:start + 900]))
+            return merged
+        placeholders = ",".join("?" for _ in photo_ids)
+        def _query(conn: sqlite3.Connection) -> dict[str, tuple[int, list[str]]]:
+            cur = conn.cursor()
+            cur.row_factory = None
+            raw = cur.execute(
+                f"""
+                SELECT f.photo_id, f.person_id, COUNT(*)
+                FROM faces f INDEXED BY idx_face_stats
+                WHERE f.photo_id IN ({placeholders}) AND f.is_background=0
+                GROUP BY f.photo_id, f.person_id
+                """,
+                tuple(photo_ids),
+            ).fetchall()
+            counts: dict[str, int] = {pid: 0 for pid in photo_ids}
+            pids_by_photo: dict[str, set[str]] = {}
+            distinct_person_ids: set[str] = set()
+            for photo_id, person_id, cnt in raw:
+                counts[photo_id] = counts.get(photo_id, 0) + int(cnt or 0)
+                if person_id:
+                    distinct_person_ids.add(person_id)
+                    pids_by_photo.setdefault(photo_id, set()).add(person_id)
+            name_map: dict[str, str] = {}
+            if distinct_person_ids:
+                p_list = list(distinct_person_ids)
+                for s in range(0, len(p_list), 900):
+                    chunk = p_list[s:s + 900]
+                    pph = ",".join("?" for _ in chunk)
+                    for pid, pname in cur.execute(f"SELECT id, name FROM persons WHERE id IN ({pph})", tuple(chunk)):
+                        if pname:
+                            name_map[pid] = pname
+            out: dict[str, tuple[int, list[str]]] = {}
+            for photo_id in photo_ids:
+                names = sorted({name_map[p] for p in pids_by_photo.get(photo_id, ()) if p in name_map})
+                out[photo_id] = (counts.get(photo_id, 0), names)
+            return out
+
+        return self.read_query(_query)
+
     def get_faces_for_photos(
         self,
         photo_ids: list[str],
@@ -1170,4 +1326,33 @@ class Database:
         out: dict[str, list[dict[str, Any]]] = {pid: [] for pid in photo_ids}
         for r in rows:
             out[r["photo_id"]].append(r)
+        # For group photos (>=3 faces), sort spatially row-by-row (top->bottom, left->right within each row)
+        for pid, flist in out.items():
+            if len(flist) >= 3:
+                out[pid] = sort_faces_by_rows(flist)
         return out
+
+
+def sort_faces_by_rows(faces: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Adaptive row-by-row spatial ordering (top->bottom rows, left->right within each row) for group photos."""
+    if len(faces) < 3:
+        return sorted(faces, key=lambda f: (float(f.get("x", 0.0)), float(f.get("y", 0.0))))
+    heights = sorted(max(0.01, float(f.get("h", 0.05))) for f in faces)
+    med_h = heights[len(heights) // 2]
+    row_tol = max(0.035, med_h * 0.65)
+    by_y = sorted(faces, key=lambda f: (float(f.get("y", 0.0)) + float(f.get("h", 0.0)) * 0.5, float(f.get("x", 0.0))))
+    rows: list[tuple[float, list[dict[str, Any]]]] = []
+    for f in by_y:
+        cy = float(f.get("y", 0.0)) + float(f.get("h", 0.0)) * 0.5
+        if rows and abs(cy - rows[-1][0]) <= row_tol:
+            grp = rows[-1][1]
+            grp.append(f)
+            avg_y = sum(float(x.get("y", 0.0)) + float(x.get("h", 0.0)) * 0.5 for x in grp) / len(grp)
+            rows[-1] = (avg_y, grp)
+        else:
+            rows.append((cy, [f]))
+    ordered: list[dict[str, Any]] = []
+    for _, grp in rows:
+        grp.sort(key=lambda f: (float(f.get("x", 0.0)), float(f.get("y", 0.0))))
+        ordered.extend(grp)
+    return ordered

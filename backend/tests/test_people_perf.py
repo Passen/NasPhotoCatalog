@@ -50,7 +50,7 @@ def test_cluster_page_plan_and_samples(client):
     db.update_photo_fields("hidden", {"archived": 1})
     assert people.list_clusters(limit=1, sample_limit=2) == page
     assert people.list_people()["stats"]["fg_faces"] == 4
-    assert client.get("/api/people/clusters?sample_limit=97").status_code == 422
+    assert client.get("/api/people/clusters?sample_limit=501").status_code == 422
 
 
 def test_name_atomic_cover_and_stable_groups(client):

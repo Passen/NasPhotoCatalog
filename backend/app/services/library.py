@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
 
@@ -120,9 +121,42 @@ def decode_reduced_bgr(
 
 
 def decode_fast_thumb_from_bytes(buf: bytes, name: str, max_side: int = 420) -> tuple[np.ndarray, int, int]:
-    """Decode JPEG thumbnail + original dimensions from an already-read in-memory buffer (single SMB read)."""
+    """Decode JPEG/RAW thumbnail + original dimensions from an already-read in-memory buffer (single SMB read)."""
     if not buf:
         raise ValueError(f"图像文件为空: {name}")
+    ext = Path(name).suffix.lower()
+    if ext in RAW_EXTS:
+        w = h = 0
+        try:
+            with rawpy.imread(io.BytesIO(buf)) as raw:
+                w = int(raw.sizes.width)
+                h = int(raw.sizes.height)
+                if raw.sizes.flip in (5, 6):
+                    w, h = h, w
+                try:
+                    thumb = raw.extract_thumb()
+                    if thumb.format == rawpy.ThumbFormat.JPEG and thumb.data:
+                        arr = np.frombuffer(thumb.data, dtype=np.uint8)
+                        im = cv2.imdecode(arr, cv2.IMREAD_REDUCED_COLOR_2 | cv2.IMREAD_IGNORE_ORIENTATION)
+                        if im is None or im.size == 0:
+                            im = cv2.imdecode(arr, cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
+                        if im is not None and im.size > 0 and max(im.shape[:2]) >= 160:
+                            if raw.sizes.flip == 3:
+                                im = cv2.rotate(im, cv2.ROTATE_180)
+                            elif raw.sizes.flip in (5, 6) and (im.shape[1] > im.shape[0]) != (w > h):
+                                im = cv2.rotate(
+                                    im,
+                                    cv2.ROTATE_90_CLOCKWISE if raw.sizes.flip == 6 else cv2.ROTATE_90_COUNTERCLOCKWISE,
+                                )
+                            return resize_limit(im, max_side), w, h
+                except Exception:
+                    pass
+                rgb = raw.postprocess(use_camera_wb=True, half_size=True, no_auto_bright=True, output_bps=8)
+                full = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                fh, fw = full.shape[:2]
+                return resize_limit(full, max_side), w or fw, h or fh
+        except Exception as exc:
+            raise ValueError(f"无法解码 RAW 图像: {name}") from exc
     orig_w = orig_h = 0
     try:
         from PIL import Image
@@ -283,21 +317,24 @@ def scan_folder_pairs(
     ignored: set[Path] | None = None,
     stamps: dict[Path, tuple[int, int]] | None = None,
 ) -> list[tuple[Path | None, Path | None]]:
-    """Scan folder and pair JPG + RAW files with the same stem in the same directory."""
+    """Scan folder (with bounded 8-thread concurrency over SMB subtrees) and pair JPG + RAW files with the same stem."""
     by_dir_stem: dict[tuple[Path, str], dict[str, Path]] = {}
     skip_dirs = {"_NasPhotoCatalog", "_AutoSelectZP", "library_data", "cache", ".git", "__pycache__"}
 
-    def walk(cur: Path) -> None:
+    def scan_one_dir(cur: Path) -> tuple[list[Path], list[tuple[tuple[Path, str], str, Path]], dict[Path, tuple[int, int]]]:
+        subdirs: list[Path] = []
+        found: list[tuple[tuple[Path, str], str, Path]] = []
+        local_stamps: dict[Path, tuple[int, int]] = {}
         try:
             with os.scandir(cur) as directory:
                 entries = sorted(directory, key=lambda p: p.name.lower())
         except OSError:
             if excluded is not None:
                 raise
-            return
+            return subdirs, found, local_stamps
         for item in entries:
             if cancel is not None and cancel.is_set():
-                return
+                return [], found, local_stamps
             entry = Path(item.path)
             if entry == excluded or (ignored and entry in ignored):
                 continue
@@ -315,19 +352,58 @@ def scan_folder_pairs(
                     and entry.name not in skip_dirs
                     and not entry.name.startswith(("NasPhotoCatalog_导出", "AutoSelectZP_导出"))
                 ):
-                    walk(entry)
+                    subdirs.append(entry)
             elif stat.S_ISREG(info.st_mode):
                 ext = entry.suffix.lower()
                 if stamps is not None and (ext in JPG_EXTS or ext in RAW_EXTS):
-                    stamps[entry] = (info.st_size, info.st_mtime_ns)
+                    local_stamps[entry] = (info.st_size, info.st_mtime_ns)
                 if ext in JPG_EXTS:
-                    key = (entry.parent, entry.stem.lower())
-                    by_dir_stem.setdefault(key, {})["jpg"] = entry
+                    found.append(((entry.parent, entry.stem.lower()), "jpg", entry))
                 elif ext in RAW_EXTS:
-                    key = (entry.parent, entry.stem.lower())
-                    by_dir_stem.setdefault(key, {})["raw"] = entry
+                    found.append(((entry.parent, entry.stem.lower()), "raw", entry))
+        return subdirs, found, local_stamps
 
-    walk(folder)
+    def merge_result(found: list[tuple[tuple[Path, str], str, Path]], local_stamps: dict[Path, tuple[int, int]]) -> None:
+        if stamps is not None and local_stamps:
+            stamps.update(local_stamps)
+        for key, kind, entry in found:
+            by_dir_stem.setdefault(key, {})[kind] = entry
+
+    first_subdirs, first_found, first_stamps = scan_one_dir(folder)
+    merge_result(first_found, first_stamps)
+
+    if recursive and first_subdirs and (cancel is None or not cancel.is_set()):
+        if len(first_subdirs) == 1:
+            # Small subtree fast path: avoid threadpool spinup until branching grows
+            queue = list(first_subdirs)
+            while queue and (cancel is None or not cancel.is_set()):
+                if len(queue) >= 3:
+                    break
+                sd, fd, ls = scan_one_dir(queue.pop(0))
+                merge_result(fd, ls)
+                queue.extend(sd)
+            first_subdirs = queue
+        if first_subdirs and (cancel is None or not cancel.is_set()):
+            with ThreadPoolExecutor(max_workers=8, thread_name_prefix="scan") as pool:
+                pending_futures = {pool.submit(scan_one_dir, d) for d in first_subdirs}
+                try:
+                    while pending_futures:
+                        done, pending_futures = wait(pending_futures, return_when=FIRST_COMPLETED)
+                        for fut in done:
+                            sd, fd, ls = fut.result()
+                            merge_result(fd, ls)
+                            if cancel is None or not cancel.is_set():
+                                for child in sd:
+                                    pending_futures.add(pool.submit(scan_one_dir, child))
+                        if cancel is not None and cancel.is_set():
+                            for fut in pending_futures:
+                                fut.cancel()
+                            break
+                except BaseException:
+                    for fut in pending_futures:
+                        fut.cancel()
+                    raise
+
     pairs: list[tuple[Path | None, Path | None]] = []
     for _, grp in sorted(by_dir_stem.items(), key=lambda kv: (str(kv[0][0]).lower(), kv[0][1])):
         pairs.append((grp.get("jpg"), grp.get("raw")))

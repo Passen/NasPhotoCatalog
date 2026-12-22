@@ -75,6 +75,8 @@ export interface PeopleStats {
 export interface ClusterOut {
   photo_count: number
   date_span: string
+  top_batches?: string[]
+  top_folders?: string[]
   cluster_id: number
   face_count: number
   sample_faces: FaceBox[]
@@ -159,6 +161,17 @@ export interface SystemInfo {
     empty_removal?: boolean
     excluded_folders?: string[]
   }
+}
+
+export interface SyncProbeStatus {
+  exists: boolean
+  protocol: number
+  revision?: number
+  photos?: number
+  persons?: number
+  device_name?: string
+  published_at?: string
+  error: string
 }
 
 export interface SyncCheckStatus {

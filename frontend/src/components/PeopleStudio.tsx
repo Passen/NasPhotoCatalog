@@ -1,4 +1,7 @@
 import { Sheet } from './Modals'
+import { AvatarImg } from './AvatarImg'
+import { PersonCombobox } from './PersonCombobox'
+import { matchPersonText } from '../utils/pinyin'
 import React, { useEffect, useMemo, useState } from 'react'
 import {
   Check,
@@ -6,11 +9,12 @@ import {
   GitMerge,
   RefreshCw,
   Search,
+  Share,
   SlidersHorizontal,
   Trash2,
   UserX,
 } from 'lucide-react'
-import { api, reviewFailure, undoFaceAction } from '../api'
+import { api, reviewFailure, undoBatchAction, undoFaceAction } from '../api'
 import type { MergeCandidate, ClusterOut, FaceBox, LearningStatus, PendingItem, PeopleStats, PersonOut, ToastAction } from '../types'
 
 // One face can be proposed for a different person after learning.
@@ -18,6 +22,7 @@ const pendingId = (item: PendingItem) => JSON.stringify([item.face.id, item.sugg
 const category = (value: string) => value.trim() === '未分类' ? '' : value.trim()
 
 interface PeopleStudioProps {
+  active?: boolean
   readerOnly?: boolean
   blockReview?: boolean
   blockStructural?: boolean
@@ -27,6 +32,8 @@ interface PeopleStudioProps {
   learningStatus?: LearningStatus
   onLearningStatusChange?: (status: LearningStatus) => void
   onActivePersonChange?: (personId: string) => void
+  onExportPerson?: (personId: string) => void
+  onJumpFolder?: (folder: string) => void
   onPeopleUpdated: () => Promise<void>
   onRefresh: () => void | Promise<void>
   onPreviewPhotoId: (photoId: string) => void
@@ -36,6 +43,7 @@ interface PeopleStudioProps {
 }
 
 export const PeopleStudio: React.FC<PeopleStudioProps> = ({
+  active = true,
   readerOnly = false,
   blockReview = false,
   blockStructural = false,
@@ -45,6 +53,8 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
   learningStatus,
   onLearningStatusChange,
   onActivePersonChange,
+  onExportPerson,
+  onJumpFolder,
   onPeopleUpdated,
   onRefresh,
   onPreviewPhotoId,
@@ -74,6 +84,12 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
   const [bgTotal, setBgTotal] = useState(0)
   const [bgQuery, setBgQuery] = useState('')
   const [debouncedBgQuery, setDebouncedBgQuery] = useState('')
+  const [bgSort, setBgSort] = useState<'recent' | 'salience'>('recent')
+  const [checkedBg, setCheckedBg] = useState<string[]>([])
+  const [pendingView, setPendingView] = useState<'grouped' | 'flat'>('grouped')
+  const [multiMergeName, setMultiMergeName] = useState('')
+  const [pairMergeNames, setPairMergeNames] = useState<Record<string, string>>({})
+  const [applyAllByCluster, setApplyAllByCluster] = useState<Record<number, boolean>>({})
   const [personId, setPersonId] = useState('')
   const [knownSource, setKnownSource] = useState<'' | 'auto' | 'manual'>('')
   const [checkedKnown, setCheckedKnown] = useState<string[]>([])
@@ -135,7 +151,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     offset,
     tier,
     subTab === 'known' ? knownSource : '',
-    subTab === 'background' ? debouncedBgQuery : '',
+    subTab === 'background' ? `${debouncedBgQuery}:${bgSort}` : '',
   ].join(':')
   const requestKey = [viewKey, reloadTick, silentTick, reviewRevision].join(':')
   const visibleKey = subTab === 'pending' ? [viewKey, reloadTick, reviewRevision].join(':') : viewKey
@@ -161,16 +177,16 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
   }, [search])
   const matches = useMemo(
     () => (debouncedSearch
-      ? persons.filter(p => (p.name + ' ' + p.role_tag).toLowerCase().includes(debouncedSearch))
+      ? persons.filter(p => matchPersonText(p.name, p.role_tag, debouncedSearch) > 0)
       : persons),
     [persons, debouncedSearch],
   )
-  const searchBox = <input className="person-search" type="search" aria-label="搜索人物" placeholder="搜索姓名或分类"
+  const searchBox = <input className="person-search" type="search" aria-label="搜索人物" placeholder="搜索姓名、拼音首字母或分类"
     value={search} onChange={e => setSearch(e.target.value)} />
 
   // Lightweight polling via /api/system/status every 2.5s during background face learning;
   // only trigger heavy onPeopleUpdated every ~10s or immediately upon completion.
-  const learning = !readerOnly && !!(learningStatus?.running || learningStatus?.queued)
+  const learning = active && !readerOnly && !!(learningStatus?.running || learningStatus?.queued)
   const wasLearning = React.useRef(false)
   useEffect(() => {
     if (wasLearning.current && !learning) silentReload()
@@ -241,7 +257,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
             return { view: viewKey, items: rows, active, drained: false }
           })
         } else if (subTab === 'background') {
-          const res = await api.listBackgroundFaces(pageSize, offset, debouncedBgQuery, signal)
+          const res = await api.listBackgroundFaces(pageSize, offset, debouncedBgQuery, bgSort, signal)
           if (!signal.aborted) { setBgFaces(res.items); setBgTotal(res.total) }
         } else if (personId) {
           const rows = await api.getPersonFaces(personId, pageSize, offset, knownSource, signal)
@@ -258,7 +274,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     }
     void loadData()
     return () => current.abort()
-  }, [readerOnly, subTab, personId, offset, pageSize, tier, knownSource, debouncedBgQuery, viewKey, requestKey, visibleKey])
+  }, [readerOnly, subTab, personId, offset, pageSize, tier, knownSource, debouncedBgQuery, bgSort, viewKey, requestKey, visibleKey])
 
   const notice = loadingTab ? <div className="people-notice" role="status"><RefreshCw size={15} className="animate-spin" />加载中…</div>
     : error ? <div className="people-notice" role="alert">{error}<button className="control" onClick={reload}>重试</button></div> : null
@@ -294,19 +310,22 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     await onPeopleUpdated()
     reload()
   })
-  const handleRetrain = async () => {
+  const handleRetrain = async (recluster = false) => {
     if (structuralDisabled || retraining || learning) return
+    if (recluster && !window.confirm('按当前聚类宽松度重新聚类全部未命名人脸？已命名人物与人工确认结果不受影响。')) return
     setRetraining(true)
     try {
-      await api.retrainFaces({ background: true })
+      await api.retrainFaces({ background: true, recluster })
       await onPeopleUpdated()
+      if (recluster) onToast('已启动全量未命名组重新聚类，完成后自动刷新')
     } catch (e: any) { onToast(e.message) }
     finally { setRetraining(false) }
   }
 
   const expand = (cl: ClusterOut) => run('cluster:' + cl.cluster_id, async () => {
     const signal = controller.current?.signal
-    const [full] = await api.listClusters(1, 1, 0, 48, signal, cl.cluster_id)
+    const nextLimit = cl.sample_faces.length < 48 ? 48 : cl.sample_faces.length < 200 ? 200 : 500
+    const [full] = await api.listClusters(1, 1, 0, Math.min(cl.face_count, nextLimit), signal, cl.cluster_id)
     if (signal?.aborted) return
     if (!full || full.cluster_id !== cl.cluster_id || !cl.sample_faces.every((f, i) => full.sample_faces[i]?.id === f.id)) {
       reload()
@@ -324,9 +343,9 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     })
   }
 
-  const submitClusterName = async (clusterId: number) => {
+  const submitClusterName = async (clusterId: number, explicitName?: string) => {
     if (reviewDisabled) return
-    const name = (clusterNames[clusterId] || '').trim()
+    const name = (explicitName ?? clusterNames[clusterId] ?? '').trim()
     if (!name) return onToast('请先输入人物姓名')
     const role = existingRoles.get(name) || category(clusterRoles[clusterId] || '')
     const group = clusters.find(c => c.cluster_id === clusterId)
@@ -335,8 +354,9 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     const visible = group.sample_faces.map(f => f.id)
     const excluded = visible.filter(id => excludedByCluster[clusterId]?.has(id))
     if (visible.length - excluded.length <= 0) return onToast('请至少保留一张人脸')
+    const applyAll = Boolean(applyAllByCluster[clusterId] && group.face_count > visible.length)
     setSelected([])
-    const res = await api.nameCluster(clusterId, name, role, excluded, visible, true)
+    const res = await api.nameCluster(clusterId, name, role, excluded, visible, true, applyAll)
     pass.add(clusterId)
     setClusters(rows => rows.filter(c => c.cluster_id !== clusterId))
     const clear = <T,>(prev: Record<number, T>) => {
@@ -347,9 +367,14 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     setClusterNames(clear)
     setClusterRoles(clear)
     setExcludedByCluster(clear)
+    setApplyAllByCluster(clear)
     await onPeopleUpdated()
     onToast(
-      `已归类到「${name}」的照片有 ${res.assigned} 张，已排除 ${res.excluded_as_hard_negatives || 0} 张`
+      `已归类到「${name}」 ${res.assigned} 张人脸，排除 ${res.excluded_as_hard_negatives || 0} 张`,
+      undoBatchAction(res, async () => {
+        pass.delete(clusterId)
+        await refreshReview()
+      }),
     )
   }
 
@@ -364,6 +389,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     })
   }, [pending])
   useEffect(() => setCheckedKnown([]), [viewKey])
+  useEffect(() => setCheckedBg([]), [viewKey])
   useEffect(() => {
     const valid = new Set(personFaces.map(f => f.id))
     setCheckedKnown(prev => {
@@ -371,6 +397,13 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
       return next.length === prev.length ? prev : next
     })
   }, [personFaces])
+  useEffect(() => {
+    const valid = new Set(bgFaces.map(f => f.id))
+    setCheckedBg(prev => {
+      const next = prev.filter(id => valid.has(id))
+      return next.length === prev.length ? prev : next
+    })
+  }, [bgFaces])
   const removePending = React.useCallback((item: PendingItem) => {
     pendingMutation.current++
     const key = pendingId(item)
@@ -396,14 +429,19 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     if (!loadingTab) activeCard.current?.scrollIntoView({ block: 'nearest' })
   }, [pending, activePending, loadingTab])
 
-  const batch = (action: 'confirm' | 'reject') => run('batch', async () => {
+  const batch = (action: 'confirm' | 'reject', explicitItems?: PendingItem[]) => run('batch', async () => {
     if (reviewDisabled) return
-    const items = pending.filter(i => checked.includes(pendingId(i))).map(i => ({ face: i.face, person_id: i.suggested_person.id }))
+    const src = explicitItems ?? pending.filter(i => checked.includes(pendingId(i)))
+    const items = src.map(i => ({ face: i.face, person_id: i.suggested_person.id }))
     if (!items.length) return
-    await api.batchFaceAction(action, items)
+    const res = await api.batchFaceAction(action, items)
     setChecked([])
     await onPeopleUpdated()
     reload()
+    onToast(
+      action === 'confirm' ? `已批量确认 ${res.processed} 张人脸` : `已批量剔除 ${res.processed} 条建议`,
+      undoBatchAction(res, refreshReview),
+    )
   })
 
   const batchKnown = (action: 'reject' | 'background') => {
@@ -411,14 +449,58 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     return run('batch-known', async () => {
       const items = personFaces.filter(f => checkedKnown.includes(f.id)).map(face => ({ face, person_id: action === 'reject' ? selectedPerson.id : undefined }))
       if (!items.length) return
-      await api.batchFaceAction(action, items)
-      const count = items.length
+      const res = await api.batchFaceAction(action, items)
       setCheckedKnown([])
       await onPeopleUpdated()
       reload()
-      onToast(action === 'reject' ? `已批量剔除 ${count} 张误判人脸` : `已批量将 ${count} 张人脸标为路人`)
+      onToast(
+        action === 'reject' ? `已批量剔除 ${res.processed} 张误判人脸` : `已批量将 ${res.processed} 张人脸标为路人`,
+        undoBatchAction(res, refreshReview),
+      )
     })
   }
+
+  const batchBgRestore = () => {
+    if (reviewDisabled || !checkedBg.length) return
+    return run('batch-bg', async () => {
+      const items = bgFaces.filter(f => checkedBg.includes(f.id)).map(face => ({ face }))
+      if (!items.length) return
+      const res = await api.batchFaceAction('restore_fg', items)
+      setCheckedBg([])
+      await onPeopleUpdated()
+      reload()
+      onToast(
+        `已批量恢复 ${res.processed} 张路人为前景人脸`,
+        undoBatchAction(res, refreshReview),
+      )
+    })
+  }
+
+  const mergeSelectedFrequent = (personName = '') => {
+    if (structuralDisabled || selected.length < 2) return
+    const [targetCid, ...sourceCids] = selected
+    return review(async () => {
+      const res = await api.mergeClusters(targetCid, undefined, personName.trim(), sourceCids)
+      setMultiMergeName('')
+      onToast(
+        res.mode === 'named'
+          ? `已合并 ${selected.length} 组并归入「${personName.trim()}」（共 ${res.assigned ?? 0} 张人脸）`
+          : `已将 ${selected.length} 组合并为第 ${targetCid} 组（共 ${res.total_faces ?? 0} 张人脸）`,
+        undoBatchAction(res, refreshReview),
+      )
+    })
+  }
+
+  const pendingGroups = useMemo(() => {
+    const map = new Map<string, { person: PersonOut; items: PendingItem[] }>()
+    for (const item of pending) {
+      const pid = item.suggested_person.id
+      const g = map.get(pid)
+      if (g) g.items.push(item)
+      else map.set(pid, { person: item.suggested_person, items: [item] })
+    }
+    return Array.from(map.values()).sort((a, b) => b.items.length - a.items.length || a.person.name.localeCompare(b.person.name, 'zh-CN'))
+  }, [pending])
 
   const markPasserby = React.useCallback((face: FaceBox, pendingItem?: PendingItem, fromKnown = false) => run(face.id, async () => {
     if (reviewDisabled) return
@@ -565,15 +647,25 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
             </div>
           </div>
           {!readerOnly && (
-            <button
-              disabled={retraining || learning || structuralDisabled}
-              title={structuralTip}
-              className="control subtle"
-              onClick={handleRetrain}
-            >
-              <RefreshCw size={15} className={retraining ? 'animate-spin' : ''} />
-              {retraining ? '正在重新归类…' : '重新训练并归类'}
-            </button>
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                disabled={retraining || learning || structuralDisabled}
+                title={structuralTip}
+                className="control subtle"
+                onClick={() => void handleRetrain(false)}
+              >
+                <RefreshCw size={15} className={retraining ? 'animate-spin' : ''} />
+                {retraining ? '正在重新归类…' : '重新训练并归类'}
+              </button>
+              <button
+                disabled={retraining || learning || structuralDisabled}
+                title={structuralTip || '按当前设置的聚类宽松度重新聚合所有未命名人脸'}
+                className="control secondary"
+                onClick={() => void handleRetrain(true)}
+              >
+                重聚未命名组
+              </button>
+            </div>
           )}
         </div>
         {!readerOnly && (blockReview || blockStructural) && (
@@ -597,7 +689,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
           <button aria-pressed={tier === 'merge'} onClick={() => chooseTier('merge')}>疑似同人合并</button>
           <button aria-pressed={tier === 'singletons'} onClick={() => chooseTier('singletons')}>单脸收件箱 <b>{stats.singleton_cluster_count}</b></button>
         </div>}
-        {!readerOnly && lastPage > 0 && <div className="flex items-center justify-end py-2 gap-3 text-sm">
+        {!readerOnly && lastPage > 0 && <div className="people-pager flex items-center justify-end py-2 gap-3 text-sm">
           <button className="control" disabled={!page} onClick={() => setPages({ ...pages, [subTab]: page - 1 })}>上一页</button>
           <span>{page + 1} / {lastPage + 1}</span>
           <button className="control" disabled={page >= lastPage} onClick={() => setPages({ ...pages, [subTab]: page + 1 })}>下一页</button>
@@ -627,17 +719,27 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                     title={`查看「${p.name}」的全部 ${p.photo_count} 张照片`}
                   >
                     <div className="person-avatar">
-                      {p.cover_url ? (
-                        <img src={p.cover_url} alt={p.name} loading="lazy" decoding="async" />
-                      ) : (
-                        <span>{p.name[0]}</span>
-                      )}
+                      <AvatarImg src={p.cover_url} name={p.name} alt={p.name} loading="lazy" decoding="async" />
                     </div>
                     <strong className="truncate">{p.name}</strong>
                     <small className="truncate">
                       {p.role_tag ? `${p.role_tag} · ` : ''}{p.photo_count} 张照片
                     </small>
                   </button>
+                  {onExportPerson && p.photo_count > 0 && (
+                    <button
+                      type="button"
+                      className="person-wall-audit !right-auto !left-[10px]"
+                      title={`导出「${p.name}」的全部原片`}
+                      aria-label={`导出 ${p.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onExportPerson(p.id)
+                      }}
+                    >
+                      <Share size={13} />
+                    </button>
+                  )}
                   {!readerOnly && (
                     <button
                       type="button"
@@ -671,27 +773,47 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                     <p className="text-sm mb-2">第 {c.cluster_id} 组 · {c.face_count} 张人脸 · {c.photo_count} 张照片 · {c.date_span}</p>
                     <div className="flex flex-wrap gap-1">{c.sample_faces.map(f =>
                       <button key={f.id} type="button" aria-label="预览原片" onClick={() => onPreviewPhotoId(f.photo_id)}>
-                        <img className="w-16 h-16 object-cover rounded-lg" src={f.crop_url} alt="" loading="lazy" decoding="async" />
+                        <AvatarImg className="w-16 h-16 object-cover rounded-lg" fallbackClassName="w-16 h-16 rounded-lg text-sm" src={f.crop_url} alt="" loading="lazy" decoding="async" />
                       </button>)}</div>
                   </div>)}
                 </div>
                 <form className="cluster-form" onSubmit={e => {
                   e.preventDefault()
                   if (structuralDisabled || !!busyFaceIds.size) return
-                  const name = String(new FormData(e.currentTarget).get('person')).trim()
-                  if (name) review(() => api.mergeClusters(a.cluster_id, b.cluster_id, name))
+                  const pkey = a.rep_face_id + ':' + b.rep_face_id
+                  const name = (pairMergeNames[pkey] || '').trim()
+                  if (name) {
+                    void review(async () => {
+                      const res = await api.mergeClusters(a.cluster_id, b.cluster_id, name)
+                      setPairMergeNames(prev => { const next = { ...prev }; delete next[pkey]; return next })
+                      onToast(`已合并并归类到「${name}」（${res.assigned ?? 0} 张人脸）`, undoBatchAction(res, refreshReview))
+                    })
+                  }
                 }}>
                   <button
                     type="button"
                     className="control"
                     disabled={structuralDisabled || !!busyFaceIds.size}
                     title={structuralTip}
-                    onClick={() => review(() => api.mergeClusters(a.cluster_id, b.cluster_id))}
+                    onClick={() => review(async () => {
+                      const res = await api.mergeClusters(a.cluster_id, b.cluster_id)
+                      onToast(`已合并为第 ${a.cluster_id} 组（共 ${res.total_faces ?? 0} 张人脸）`, undoBatchAction(res, refreshReview))
+                    })}
                   >
                     合并为一组
                   </button>
-                  <input name="person" required disabled={structuralDisabled || !!busyFaceIds.size} list="known-persons-list" placeholder="输入姓名" />
-                  <button className="control primary" disabled={structuralDisabled || !!busyFaceIds.size} title={structuralTip}>合并并命名</button>
+                  <div className="w-44">
+                    <PersonCombobox
+                      persons={persons}
+                      disabled={structuralDisabled || !!busyFaceIds.size}
+                      value={pairMergeNames[a.rep_face_id + ':' + b.rep_face_id] || ''}
+                      onChange={(val) => setPairMergeNames(prev => ({ ...prev, [a.rep_face_id + ':' + b.rep_face_id]: val }))}
+                      placeholder="输入或选择姓名"
+                      ariaLabel="合并并命名"
+                      className="bg-white border border-gray-200 rounded-lg px-2.5 py-1 text-xs text-gray-900"
+                    />
+                  </div>
+                  <button className="control primary" disabled={structuralDisabled || !!busyFaceIds.size || !(pairMergeNames[a.rep_face_id + ':' + b.rep_face_id] || '').trim()} title={structuralTip}>合并并命名</button>
                   <button
                     type="button"
                     className="control"
@@ -704,17 +826,71 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                 </form>
               </div>)))}
           {tier !== 'merge' && <>
-          {tier === 'singletons' && !!clusters.length && !notice && <div className="flex gap-4 items-center my-3">
-            <label><input type="checkbox" checked={selected.length === clusters.length} onChange={e => setSelected(e.target.checked ? clusters.map(c => c.cluster_id) : [])} /> 全选当前页</label>
-            <button
-              className="control"
-              disabled={structuralDisabled || !selected.length || !!busyFaceIds.size}
-              title={structuralTip}
-              onClick={() => review(() => api.dismissClusters(selected))}
-            >
-              批量标为路人 ({selected.length})
-            </button>
-          </div>}
+          {!!clusters.length && !notice && (
+            <div className="flex gap-3 items-center flex-wrap my-3">
+              <label className="inline-flex items-center gap-1.5 text-sm">
+                <input
+                  type="checkbox"
+                  checked={selected.length === clusters.length}
+                  onChange={e => setSelected(e.target.checked ? clusters.map(c => c.cluster_id) : [])}
+                />
+                全选当前页
+              </label>
+              {tier === 'frequent' && selected.length >= 2 && (
+                <>
+                  <button
+                    type="button"
+                    className="control secondary"
+                    disabled={structuralDisabled || !!busyFaceIds.size}
+                    title={structuralTip}
+                    onClick={() => void mergeSelectedFrequent()}
+                  >
+                    <GitMerge size={14} /> 合并已选 {selected.length} 组
+                  </button>
+                  <div className="w-44">
+                    <PersonCombobox
+                      persons={persons}
+                      disabled={structuralDisabled || !!busyFaceIds.size}
+                      value={multiMergeName}
+                      onChange={setMultiMergeName}
+                      onSubmitEnter={(name) => void mergeSelectedFrequent(name)}
+                      placeholder="合并并归入姓名…"
+                      ariaLabel="多组合并命名"
+                      className="bg-white border border-gray-200 rounded-lg px-2.5 py-1 text-xs text-gray-900"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="control primary"
+                    disabled={structuralDisabled || !multiMergeName.trim() || !!busyFaceIds.size}
+                    title={structuralTip}
+                    onClick={() => void mergeSelectedFrequent(multiMergeName)}
+                  >
+                    合并并命名 ({selected.length} 组)
+                  </button>
+                </>
+              )}
+              {(tier === 'singletons' || selected.length > 0) && (
+                <button
+                  className="control"
+                  disabled={structuralDisabled || !selected.length || !!busyFaceIds.size}
+                  title={structuralTip}
+                  onClick={() => {
+                    if (tier === 'frequent' && !window.confirm(`确认将已选的 ${selected.length} 组高频未知人物全部标为路人？之后可撤销或恢复。`)) return
+                    void review(async () => {
+                      const res = await api.dismissClusters(selected)
+                      onToast(
+                        `已将 ${res.dismissed_clusters} 组（${res.dismissed_faces} 张人脸）标为路人`,
+                        undoBatchAction(res, refreshReview),
+                      )
+                    })
+                  }}
+                >
+                  批量标为路人 ({selected.length})
+                </button>
+              )}
+            </div>
+          )}
           {!!clusters.length && <p className="face-hint">点选分错的人脸将其排除，再输入姓名。选择已有姓名可以归到同一人。</p>}
           {!notice && !!namedGroups.current.size && total > 0 && (
             <button className="control subtle" disabled={!!busyFaceIds.size} onClick={() => {
@@ -744,37 +920,62 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                   <fieldset disabled={busy || busyFaceIds.has('review')} key={cl.cluster_id} className="cluster">
                     <div className="cluster-head">
                       <div className="flex items-center gap-2 flex-wrap">
-                        {tier === 'singletons' && <>
-                          <input type="checkbox" aria-label="选择分组" checked={selected.includes(cl.cluster_id)}
-                            onChange={e => setSelected(e.target.checked ? [...selected, cl.cluster_id] : selected.filter(id => id !== cl.cluster_id))} />
+                        <input
+                          type="checkbox"
+                          aria-label="选择分组"
+                          checked={selected.includes(cl.cluster_id)}
+                          onChange={e => setSelected(e.target.checked ? [...selected, cl.cluster_id] : selected.filter(id => id !== cl.cluster_id))}
+                        />
+                        {tier === 'singletons' && (
                           <button
                             type="button"
                             className="control"
                             disabled={dismissDisabled}
                             title={structuralTip}
-                            onClick={() => review(() => api.dismissClusters([cl.cluster_id]))}
+                            onClick={() => review(async () => {
+                              const res = await api.dismissClusters([cl.cluster_id])
+                              onToast(`已将第 ${cl.cluster_id} 组标为路人`, undoBatchAction(res, refreshReview))
+                            })}
                           >
                             标为路人
                           </button>
-                        </>}
+                        )}
                         <span className="font-semibold text-base">第 {cl.cluster_id} 组</span>
                         <span className="text-xs text-gray-500">
                           共 {cl.face_count} 张人脸 · {cl.photo_count} 张照片 · {cl.date_span || '日期未知'} {exSet.size > 0 && <b className="text-red-700">· 已排除 {exSet.size} 张</b>}
                         </span>
+                        {cl.top_batches && cl.top_batches.length > 0 && cl.top_batches.map((bname, bi) => {
+                          const targetFolder = cl.top_folders?.[bi] ?? ''
+                          return (
+                            <button
+                              key={bname}
+                              type="button"
+                              className="cluster-folder-chip"
+                              title={targetFolder ? `点击查看活动目录：${targetFolder}` : bname}
+                              onClick={() => { if (targetFolder && onJumpFolder) onJumpFolder(targetFolder) }}
+                            >
+                              <FolderOpen size={11} className="shrink-0" />
+                              <span className="truncate">{bname}</span>
+                            </button>
+                          )
+                        })}
                         {tier === 'frequent' && (
                           <button
                             type="button"
                             className="passer ml-1"
                             disabled={dismissDisabled}
-                            title={structuralTip || '将该组全部人脸标为路人，可在「已隐藏路人」中恢复'}
+                            title={structuralTip || '将该组全部人脸标为路人，可在「已隐藏路人」中恢复或撤销'}
                             onClick={() => {
-                              if (cl.face_count >= 6 && !window.confirm(`确认将第 ${cl.cluster_id} 组的 ${cl.face_count} 张人脸整组标为路人？之后可在「已隐藏路人」中恢复。`)) return
+                              if (cl.face_count >= 6 && !window.confirm(`确认将第 ${cl.cluster_id} 组的 ${cl.face_count} 张人脸整组标为路人？之后可撤销或在「已隐藏路人」中恢复。`)) return
                               void review(async () => {
-                                await api.dismissClusters([cl.cluster_id])
-                                onToast(`已将第 ${cl.cluster_id} 组（${cl.face_count} 张人脸）标为路人`, {
-                                  label: '前往已隐藏路人',
-                                  onClick: () => setSubTab('background'),
-                                })
+                                const res = await api.dismissClusters([cl.cluster_id])
+                                onToast(
+                                  `已将第 ${cl.cluster_id} 组（${cl.face_count} 张人脸）标为路人`,
+                                  undoBatchAction(res, refreshReview) ?? {
+                                    label: '前往已隐藏路人',
+                                    onClick: () => setSubTab('background'),
+                                  },
+                                )
                               })
                             }}
                           >
@@ -783,20 +984,19 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                         )}
                       </div>
 
-                      <div className="cluster-form" onKeyDown={e => {
-                        if (e.target instanceof HTMLInputElement && e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                          e.preventDefault()
-                          if (!e.repeat && !confirmDisabled) void submit()
-                        }
-                      }}>
-                        <input
-                          list="known-persons-list"
-                          disabled={reviewDisabled}
-                          value={clusterNames[cl.cluster_id] || ''}
-                          onChange={(e) => setClusterNames((p) => ({ ...p, [cl.cluster_id]: e.target.value }))}
-                          placeholder="输入或选择姓名" aria-label="人物姓名"
-                          className="bg-white border border-gray-200 rounded-lg px-2.5 py-1 text-xs text-gray-900 w-44"
-                        />
+                      <div className="cluster-form">
+                        <div className="w-44">
+                          <PersonCombobox
+                            persons={persons}
+                            disabled={reviewDisabled}
+                            value={clusterNames[cl.cluster_id] || ''}
+                            onChange={(val) => setClusterNames((p) => ({ ...p, [cl.cluster_id]: val }))}
+                            onSubmitEnter={(name) => { if (!confirmDisabled) void run(key, () => submitClusterName(cl.cluster_id, name)) }}
+                            placeholder="输入或选择姓名（支持拼音）"
+                            ariaLabel="人物姓名"
+                            className="bg-white border border-gray-200 rounded-lg px-2.5 py-1 text-xs text-gray-900"
+                          />
+                        </div>
                         <input
                           list="person-category-list"
                           disabled={reviewDisabled}
@@ -804,6 +1004,12 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                           readOnly={!!knownCategory}
                           title={knownCategory ? '已有分类，请在人物列表中移动' : '输入或选择分类，留空即未分类'}
                           onChange={(e) => setClusterRoles((p) => ({ ...p, [cl.cluster_id]: e.target.value }))}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !e.nativeEvent.isComposing && !confirmDisabled) {
+                              e.preventDefault()
+                              void submit()
+                            }
+                          }}
                           placeholder="未分类" aria-label="人物分类"
                           className="bg-white border border-gray-200 rounded-lg px-2.5 py-1 text-xs text-gray-900 w-32"
                         />
@@ -812,26 +1018,37 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                           title={reviewTip || (keepCount <= 0 ? '请至少保留一张人脸' : undefined)}
                           aria-busy={busy}
                           onClick={submit}
-                          className="px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs whitespace-nowrap"
+                          className="control primary !h-[33px] !px-3 !text-xs font-semibold whitespace-nowrap"
                         >
-                          {busy ? '保存中…' : `确认 ${keepCount} 张`}
+                          {busy ? '保存中…' : (applyAllByCluster[cl.cluster_id] && remainingCount > 0 ? `整组归入 ${cl.face_count - exSet.size} 张` : `确认 ${keepCount} 张`)}
                         </button>
                       </div>
                     </div>
 
                     {remainingCount > 0 && (
-                      <p className="text-xs text-blue-700 bg-blue-50/70 rounded-lg px-3 py-1.5 mt-2">
-                        仅确认已查看的样本。其余 {remainingCount} 张将由系统继续匹配，可刷新列表核对。
-                      </p>
+                      <div className="flex items-center justify-between gap-2 flex-wrap text-xs text-blue-700 bg-blue-50/70 rounded-lg px-3 py-1.5 mt-2">
+                        <span>
+                          当前已展示 {cl.sample_faces.length} / 共 {cl.face_count} 张人脸（其余 {remainingCount} 张未展开）。
+                        </span>
+                        <label className="inline-flex items-center gap-1.5 font-medium cursor-pointer text-blue-900">
+                          <input
+                            type="checkbox"
+                            checked={Boolean(applyAllByCluster[cl.cluster_id])}
+                            onChange={(e) => setApplyAllByCluster((prev) => ({ ...prev, [cl.cluster_id]: e.target.checked }))}
+                          />
+                          整组全部 {cl.face_count - exSet.size} 张一并归入（可 5 分钟内撤销）
+                        </label>
+                      </div>
                     )}
 
                     <div className="cluster-samples">
                       {cl.sample_faces.map((f) => {
                         const excluded = exSet.has(f.id)
                         return (
-                          <div key={f.id}>
+                          <div key={f.id} data-excluded={excluded ? 'true' : undefined}>
                             <button type="button" onClick={() => onPreviewPhotoId(f.photo_id)} aria-label="预览原片">
-                              <img src={f.crop_url} alt="" loading="lazy" decoding="async" />
+                              <AvatarImg src={f.crop_url} alt="" className="w-full h-full rounded-[10px] object-cover" fallbackClassName="w-full h-full rounded-[10px] text-xs" loading="lazy" decoding="async" />
+                              {excluded && <span className="cluster-excluded-badge" aria-hidden>×</span>}
                             </button>
                             {passer(f)}
                             <button type="button" className="passer"
@@ -844,8 +1061,11 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                         )
                       })}
                     </div>
-                    {cl.face_count > cl.sample_faces.length && cl.sample_faces.length < 48 &&
-                      <button className="control subtle mt-2" onClick={() => expand(cl)}>展开更多 (最多 48 张)</button>}
+                    {cl.face_count > cl.sample_faces.length && cl.sample_faces.length < 500 && (
+                      <button className="control subtle mt-2" onClick={() => expand(cl)}>
+                        展开更多 ({cl.sample_faces.length} / {Math.min(cl.face_count, 500)} 张)
+                      </button>
+                    )}
                   </fieldset>
                 )
               })}
@@ -863,117 +1083,169 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
               没有待确认的人脸。
             </div>
           ) : (
-            <div className="pending-grid" aria-busy={!!busyFaceIds.size}>
-              <div className="c-tools col-span-full justify-between">
+            <div className="space-y-5" aria-busy={!!busyFaceIds.size}>
+              <div className="c-tools justify-between">
                 <div className="flex items-center gap-2 flex-wrap">
                   <button onClick={() => setChecked(checked.length === pending.length ? [] : pending.map(pendingId))}>全选本页</button>
                   <button disabled={reviewDisabled || !checked.length || !!busyFaceIds.size} title={reviewTip} onClick={() => batch('confirm')}>批量确认 ({checked.length})</button>
                   <button disabled={reviewDisabled || !checked.length || !!busyFaceIds.size} title={reviewTip} onClick={() => batch('reject')}>批量剔除 ({checked.length})</button>
+                  <div className="mode-segment" role="group" aria-label="待确认视图方式">
+                    <button type="button" aria-pressed={pendingView === 'grouped'} onClick={() => setPendingView('grouped')}>按建议人物分组</button>
+                    <button type="button" aria-pressed={pendingView === 'flat'} onClick={() => setPendingView('flat')}>按置信度平铺</button>
+                  </div>
                 </div>
                 <span className="text-xs text-gray-500 bg-gray-100 px-2.5 py-1 rounded-lg">
                   {activePending ? '快捷键：Y 确认 · N 剔除 · B 路人 · ←/→ 切换' : '建议已更新，请点选人脸或按 ←/→ 继续核对'}
                 </span>
               </div>
-              {pending.map(item => (
-                <div
-                  key={pendingId(item)}
-                  ref={pendingId(item) === activePending ? activeCard : undefined}
-                  onClick={() => setQueue(q => ({ ...q, active: pendingId(item) }))}
-                  className={`bg-white border rounded-xl p-4 space-y-3 transition ${
-                    pendingId(item) === activePending ? 'pending-card-active border-blue-400 ring-2 ring-blue-100' : 'border-gray-200'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <input aria-label={'选择 ' + item.photo_file_name} type="checkbox" checked={checked.includes(pendingId(item))}
-                      onChange={e => setChecked(e.target.checked ? [...checked, pendingId(item)] : checked.filter(id => id !== pendingId(item)))} />
-                    {passer(item.face, item)}
-                    <span className="text-gray-500 truncate">{item.photo_batch} · {item.photo_file_name}</span>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {onRevealPhoto && (
-                        <button
-                          type="button"
-                          onClick={() => onRevealPhoto(item.face.photo_id, item.photo_file_name)}
-                          title="在文件夹中定位原图"
-                          className="p-1 rounded hover:bg-gray-100 text-gray-500 hover:text-blue-700"
-                        >
-                          <FolderOpen size={13} />
+              {(() => {
+                const renderPendingCard = (item: PendingItem) => (
+                  <div
+                    key={pendingId(item)}
+                    ref={pendingId(item) === activePending ? activeCard : undefined}
+                    onClick={() => setQueue(q => ({ ...q, active: pendingId(item) }))}
+                    className={`bg-white border rounded-xl p-4 space-y-3 transition ${
+                      pendingId(item) === activePending ? 'pending-card-active border-blue-400 ring-2 ring-blue-100' : 'border-gray-200'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <input aria-label={'选择 ' + item.photo_file_name} type="checkbox" checked={checked.includes(pendingId(item))}
+                        onChange={e => setChecked(e.target.checked ? [...checked, pendingId(item)] : checked.filter(id => id !== pendingId(item)))} />
+                      {passer(item.face, item)}
+                      <span className="text-gray-500 truncate">{item.photo_batch} · {item.photo_file_name}</span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {onRevealPhoto && (
+                          <button
+                            type="button"
+                            onClick={() => onRevealPhoto(item.face.photo_id, item.photo_file_name)}
+                            title="在文件夹中定位原图"
+                            className="p-1 rounded hover:bg-gray-100 text-gray-500 hover:text-blue-700"
+                          >
+                            <FolderOpen size={13} />
+                          </button>
+                        )}
+                        <span className="text-gray-500">
+                          置信度 {Math.round(item.face.confidence * 100)}%
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-center gap-4 py-1">
+                      <div className="text-center">
+                        <button aria-label="预览原片" onClick={() => onPreviewPhotoId(item.face.photo_id)}>
+                          <AvatarImg src={item.face.crop_url} alt="" loading="lazy" decoding="async" className="w-20 h-20 rounded-xl object-cover border-2 border-amber-200" fallbackClassName="w-20 h-20 rounded-xl border-2 border-amber-200 text-lg" />
                         </button>
-                      )}
-                      <span className="text-gray-500">
-                        置信度 {Math.round(item.face.confidence * 100)}%
-                      </span>
+                        <div className="text-xs text-gray-500 mt-1">待确认</div>
+                      </div>
+                      <div className="text-gray-500 text-lg">≈</div>
+                      <div className="text-center">
+                        <AvatarImg
+                          src={item.suggested_person.cover_url}
+                          name={item.suggested_person.name}
+                          alt=""
+                          loading="lazy"
+                          decoding="async"
+                          className="w-20 h-20 rounded-xl object-cover border-2 border-blue-200"
+                          fallbackClassName="w-20 h-20 rounded-xl border-2 border-blue-200 text-xl"
+                        />
+                        <div className="text-xs font-semibold text-blue-700 mt-1">{item.suggested_person.name}</div>
+                      </div>
                     </div>
-                  </div>
 
-                  <div className="flex items-center justify-center gap-4 py-1">
-                    <div className="text-center">
-                      <button aria-label="预览原片" onClick={() => onPreviewPhotoId(item.face.photo_id)}>
-                        <img src={item.face.crop_url} alt="" loading="lazy" decoding="async" className="w-20 h-20 rounded-xl object-cover border-2 border-amber-200" />
+                    <div className="grid grid-cols-2 gap-2 pt-1">
+                      <button
+                        disabled={reviewDisabled || busyFaceIds.has(item.face.id) || busyFaceIds.has('batch')}
+                        title={reviewTip}
+                        aria-busy={busyFaceIds.has(item.face.id)}
+                        onClick={() => run(item.face.id, () => confirmPending(item))}
+                        className="py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center justify-center gap-1"
+                      >
+                        <Check size={14} /> 是此人
                       </button>
-                      <div className="text-xs text-gray-500 mt-1">待确认</div>
+                      <button
+                        disabled={reviewDisabled || busyFaceIds.has(item.face.id) || busyFaceIds.has('batch')}
+                        title={reviewTip}
+                        aria-busy={busyFaceIds.has(item.face.id)}
+                        onClick={() => run(item.face.id, () => rejectPending(item))}
+                        className="py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 font-medium text-xs flex items-center justify-center gap-1"
+                      >
+                        <UserX size={14} /> 不是此人
+                      </button>
                     </div>
-                    <div className="text-gray-500 text-lg">≈</div>
-                    <div className="text-center">
-                      {item.suggested_person.cover_url ? (
-                        <img src={item.suggested_person.cover_url} alt="" loading="lazy" decoding="async" className="w-20 h-20 rounded-xl object-cover border-2 border-blue-200" />
-                      ) : (
-                        <div className="w-20 h-20 rounded-xl bg-gray-100 flex items-center justify-center text-xl">{item.suggested_person.name[0]}</div>
-                      )}
-                      <div className="text-xs font-semibold text-blue-700 mt-1">{item.suggested_person.name}</div>
-                    </div>
-                  </div>
 
-                  <div className="grid grid-cols-2 gap-2 pt-1">
-                    <button
-                      disabled={reviewDisabled || busyFaceIds.has(item.face.id) || busyFaceIds.has('batch')}
-                      title={reviewTip}
-                      aria-busy={busyFaceIds.has(item.face.id)}
-                      onClick={() => run(item.face.id, () => confirmPending(item))}
-                      className="py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-semibold text-xs flex items-center justify-center gap-1"
-                    >
-                      <Check size={14} /> 是此人
-                    </button>
-                    <button
-                      disabled={reviewDisabled || busyFaceIds.has(item.face.id) || busyFaceIds.has('batch')}
-                      title={reviewTip}
-                      aria-busy={busyFaceIds.has(item.face.id)}
-                      onClick={() => run(item.face.id, () => rejectPending(item))}
-                      className="py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 font-medium text-xs flex items-center justify-center gap-1"
-                    >
-                      <UserX size={14} /> 不是此人
-                    </button>
-                  </div>
-
-                  <div className="flex gap-1.5 pt-2 border-t border-gray-100">
-                    <input
-                      list="known-persons-list"
-                      disabled={reviewDisabled}
-                      value={reassignInputs[pendingId(item)] || ''}
-                      onChange={(e) => setReassignInputs((prev) => ({ ...prev, [pendingId(item)]: e.target.value }))}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                          e.preventDefault()
-                          if (!e.repeat && !reviewDisabled && !locks.current.has('batch') && (reassignInputs[pendingId(item)] || '').trim()) {
+                    <div className="flex gap-1.5 pt-2 border-t border-gray-100">
+                      <PersonCombobox
+                        persons={persons}
+                        disabled={reviewDisabled}
+                        value={reassignInputs[pendingId(item)] || ''}
+                        onChange={(val) => setReassignInputs((prev) => ({ ...prev, [pendingId(item)]: val }))}
+                        onSubmitEnter={(val) => {
+                          if (!reviewDisabled && !locks.current.has('batch') && val.trim()) {
+                            setReassignInputs((prev) => ({ ...prev, [pendingId(item)]: val }))
                             void run(item.face.id, () => reassignPending(item))
                           }
-                        }
-                      }}
-                      placeholder="改归他人：输入或选择姓名…"
-                      aria-label={'改归他人 ' + item.photo_file_name}
-                      className="flex-1 min-w-0 px-2.5 py-1 text-xs border border-gray-200 rounded-lg bg-gray-50 focus:bg-white"
-                    />
-                    <button
-                      type="button"
-                      disabled={reviewDisabled || busyFaceIds.has(item.face.id) || busyFaceIds.has('batch') || !(reassignInputs[pendingId(item)] || '').trim()}
-                      title={reviewTip}
-                      onClick={() => void run(item.face.id, () => reassignPending(item))}
-                      className="px-2.5 py-1 rounded-lg bg-gray-100 hover:bg-blue-50 hover:text-blue-700 text-gray-700 text-xs font-medium shrink-0"
-                    >
-                      改归他人
-                    </button>
+                        }}
+                        placeholder="改归他人：输入或选择姓名…"
+                        ariaLabel={'改归他人 ' + item.photo_file_name}
+                        className="px-2.5 py-1 text-xs border border-gray-200 rounded-lg bg-gray-50 focus:bg-white"
+                      />
+                      <button
+                        type="button"
+                        disabled={reviewDisabled || busyFaceIds.has(item.face.id) || busyFaceIds.has('batch') || !(reassignInputs[pendingId(item)] || '').trim()}
+                        title={reviewTip}
+                        onClick={() => void run(item.face.id, () => reassignPending(item))}
+                        className="px-2.5 py-1 rounded-lg bg-gray-100 hover:bg-blue-50 hover:text-blue-700 text-gray-700 text-xs font-medium shrink-0"
+                      >
+                        改归他人
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ))}
+                )
+                if (pendingView === 'flat') {
+                  return <div className="pending-grid">{pending.map(renderPendingCard)}</div>
+                }
+                return pendingGroups.map((grp) => (
+                  <section key={grp.person.id} className="space-y-3 border border-gray-200 rounded-2xl p-4 bg-gray-50/40">
+                    <div className="flex items-center justify-between gap-3 flex-wrap">
+                      <div className="flex items-center gap-2.5">
+                        <AvatarImg
+                          src={grp.person.cover_url}
+                          name={grp.person.name}
+                          className="w-9 h-9 rounded-full object-cover border border-blue-200"
+                          fallbackClassName="w-9 h-9 rounded-full border border-blue-200 text-sm"
+                        />
+                        <div>
+                          <strong className="text-sm text-gray-900">{grp.person.name}</strong>
+                          <span className="ml-2 text-xs text-gray-500">本页 {grp.items.length} 张待确认</span>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          className="control secondary !h-8 !px-3 !text-xs"
+                          onClick={() => {
+                            const gKeys = grp.items.map(pendingId)
+                            const allIn = gKeys.every((k) => checked.includes(k))
+                            setChecked((prev) => allIn ? prev.filter((k) => !gKeys.includes(k)) : Array.from(new Set([...prev, ...gKeys])))
+                          }}
+                        >
+                          全选本组
+                        </button>
+                        <button
+                          type="button"
+                          className="control primary !h-8 !px-3 !text-xs"
+                          disabled={reviewDisabled || !!busyFaceIds.size}
+                          title={reviewTip}
+                          onClick={() => void batch('confirm', grp.items)}
+                        >
+                          <Check size={13} /> 确认本组全部 ({grp.items.length})
+                        </button>
+                      </div>
+                    </div>
+                    <div className="pending-grid">{grp.items.map(renderPendingCard)}</div>
+                  </section>
+                ))
+              })()}
             </div>
           ))}
         </div>
@@ -998,11 +1270,15 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                       : 'bg-white border-transparent hover:bg-gray-100'
                   }`}
                 >
-                  {p.cover_url ? (
-                    <img src={p.cover_url} alt={p.name} loading="lazy" decoding="async" className="w-11 h-11 rounded-full object-cover shrink-0" />
-                  ) : (
-                    <div className="w-11 h-11 rounded-full bg-gray-100 flex items-center justify-center font-semibold">{p.name[0]}</div>
-                  )}
+                  <AvatarImg
+                    src={p.cover_url}
+                    name={p.name}
+                    alt={p.name}
+                    loading="lazy"
+                    decoding="async"
+                    className="w-11 h-11 rounded-full object-cover shrink-0"
+                    fallbackClassName="w-11 h-11 rounded-full shrink-0 font-semibold"
+                  />
                   <div className="min-w-0 flex-1">
                     <div className="font-semibold text-sm text-gray-900 truncate">{p.name}</div>
                     <div className="text-xs text-gray-500">
@@ -1024,9 +1300,15 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
               <div className="space-y-4">
                 <div className="flex items-center justify-between flex-wrap gap-3 pb-4 border-b border-gray-200">
                   <div className="flex items-center gap-3">
-                    {selectedPerson.cover_url && (
-                      <img src={selectedPerson.cover_url} alt="" loading="lazy" decoding="async" className="w-14 h-14 rounded-full object-cover border-2 border-blue-200" />
-                    )}
+                    <AvatarImg
+                      src={selectedPerson.cover_url}
+                      name={selectedPerson.name}
+                      alt=""
+                      loading="lazy"
+                      decoding="async"
+                      className="w-14 h-14 rounded-full object-cover border-2 border-blue-200 shrink-0"
+                      fallbackClassName="w-14 h-14 rounded-full border-2 border-blue-200 text-xl shrink-0"
+                    />
                     <div>
                       <h2 className="text-lg font-semibold text-gray-900 flex items-center gap-2">
                         {selectedPerson.name}
@@ -1051,20 +1333,19 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                     </button>
                     {persons.length > 1 && (
                       <div className="flex items-center gap-1">
-                        <input
-                          list="merge-targets-list"
-                          disabled={structuralDisabled}
-                          value={mergeTargetName}
-                          onChange={(e) => setMergeTargetName(e.target.value)}
-                          placeholder="合并到他人（输入姓名）..."
-                          aria-label="合并到他人"
-                          className="bg-white border border-gray-200 rounded-lg px-2.5 py-1.5 text-xs w-44"
-                        />
-                        <datalist id="merge-targets-list">
-                          {persons.filter((x) => x.id !== selectedPerson.id).map((x) => (
-                            <option key={x.id} value={x.name} />
-                          ))}
-                        </datalist>
+                        <div className="w-44">
+                          <PersonCombobox
+                            persons={persons}
+                            excludePersonId={selectedPerson.id}
+                            allowCreateDistinct={false}
+                            disabled={structuralDisabled}
+                            value={mergeTargetName}
+                            onChange={setMergeTargetName}
+                            placeholder="合并到他人（输入姓名）..."
+                            ariaLabel="合并到他人"
+                            className="bg-white border border-gray-200 rounded-lg px-2.5 py-1.5 text-xs"
+                          />
+                        </div>
                         {mergeTarget && (
                           <button
                             type="button"
@@ -1119,16 +1400,17 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                 {confirmingMerge && mergeTarget && (
                   <Sheet onClose={() => { if (!busyPerson) { setConfirmingMerge(false); setModalError('') } }}>
                     <div className="confirmation">
-                      <h3 id="sheet-title">确认合并人物</h3>
-                      <div>
+                      <h3 id="sheet-title" className="sheet-head">确认合并人物</h3>
+                      <div className="sheet-body">
                         <p>确认将「{selectedPerson.name}」合并到「{mergeTarget.name}」？此操作不可撤销。</p>
                         <p>「{selectedPerson.name}」名下的全部照片与样本将归并至「{mergeTarget.name}」。</p>
                         {modalError && <p role="alert" className="text-red-700 text-sm mt-2">{modalError}</p>}
                       </div>
-                      <footer className="flex justify-end gap-2">
-                        <button type="button" disabled={busyPerson} onClick={() => { setConfirmingMerge(false); setModalError('') }}>取消</button>
+                      <footer className="sheet-foot flex justify-end gap-2">
+                        <button type="button" className="control secondary" disabled={busyPerson} onClick={() => { setConfirmingMerge(false); setModalError('') }}>取消</button>
                         <button
                           type="button"
+                          className="control primary"
                           disabled={busyPerson || structuralDisabled}
                           onClick={() => run('person', async () => {
                             setModalError('')
@@ -1154,16 +1436,16 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                 {deleting && (
                   <Sheet onClose={() => { if (!busyPerson) { setDeleting(false); setModalError('') } }}>
                     <div className="confirmation">
-                      <h3 id="sheet-title">删除人物「{selectedPerson.name}」？</h3>
-                      <div>
+                      <h3 id="sheet-title" className="sheet-head">删除人物「{selectedPerson.name}」？</h3>
+                      <div className="sheet-body">
                         <p>其名下人脸将回到未分类聚类池。原片不受影响。</p>
                         {modalError && <p role="alert" className="text-red-700 text-sm mt-2">{modalError}</p>}
                       </div>
-                      <footer className="flex justify-end gap-2">
-                        <button type="button" disabled={busyPerson} onClick={() => { setDeleting(false); setModalError('') }}>取消</button>
+                      <footer className="sheet-foot flex justify-end gap-2">
+                        <button type="button" className="control secondary" disabled={busyPerson} onClick={() => { setDeleting(false); setModalError('') }}>取消</button>
                         <button
                           type="button"
-                          className="!bg-red-600 hover:!bg-red-700 !text-white"
+                          className="control !bg-red-600 hover:!bg-red-700 !text-white"
                           disabled={busyPerson || structuralDisabled}
                           onClick={() => run('person', async () => {
                             setModalError('')
@@ -1260,7 +1542,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                           </div>
                           <div className="relative aspect-square bg-gray-100">
                             <button aria-label="预览原片" className="w-full h-full" onClick={() => onPreviewPhotoId(f.photo_id)}>
-                              <img src={f.crop_url} loading="lazy" decoding="async" alt="" className="w-full h-full object-cover" />
+                              <AvatarImg src={f.crop_url} name={selectedPerson.name} loading="lazy" decoding="async" alt="" className="w-full h-full object-cover" fallbackClassName="w-full h-full text-xl" />
                             </button>
                             <span
                               className={`absolute top-1 left-1 px-1.5 py-0.5 rounded text-xs font-medium ${
@@ -1311,17 +1593,43 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
       {!readerOnly && subTab === 'background' && (
         <div className="people-scroll pt-5">
           <div className="flex items-center justify-between gap-3 mb-4 flex-wrap">
-            <input
-              type="search"
-              className="person-search !mb-0"
-              aria-label="搜索已隐藏路人"
-              placeholder="按文件名、目录或日期搜索路人…"
-              value={bgQuery}
-              onChange={(e) => {
-                setBgQuery(e.target.value)
-                setPages(prev => ({ ...prev, background: 0 }))
-              }}
-            />
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <input
+                type="search"
+                className="person-search !mb-0"
+                aria-label="搜索已隐藏路人"
+                placeholder="按文件名、目录或日期搜索路人…"
+                value={bgQuery}
+                onChange={(e) => {
+                  setBgQuery(e.target.value)
+                  setPages(prev => ({ ...prev, background: 0 }))
+                }}
+              />
+              <div className="mode-segment" role="group" aria-label="已隐藏路人排序">
+                <button type="button" aria-pressed={bgSort === 'recent'} onClick={() => { setBgSort('recent'); setPages(p => ({ ...p, background: 0 })) }}>最近隐藏优先</button>
+                <button type="button" aria-pressed={bgSort === 'salience'} onClick={() => { setBgSort('salience'); setPages(p => ({ ...p, background: 0 })) }}>清晰度优先</button>
+              </div>
+              {bgFaces.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    className="control secondary !h-8 !px-3 !text-xs"
+                    onClick={() => setCheckedBg(checkedBg.length === bgFaces.length ? [] : bgFaces.map(f => f.id))}
+                  >
+                    {checkedBg.length === bgFaces.length ? '取消全选' : '全选本页'}
+                  </button>
+                  <button
+                    type="button"
+                    className="control primary !h-8 !px-3 !text-xs"
+                    disabled={reviewDisabled || !checkedBg.length || !!busyFaceIds.size}
+                    title={reviewTip}
+                    onClick={() => void batchBgRestore()}
+                  >
+                    批量恢复为前景 ({checkedBg.length})
+                  </button>
+                </>
+              )}
+            </div>
             <span className="text-xs text-gray-500">共 {bgTotal.toLocaleString()} 张已隐藏路人人脸</span>
           </div>
           {notice || (bgFaces.length === 0 ? (
@@ -1329,12 +1637,21 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
               {debouncedBgQuery ? '未找到匹配的已隐藏路人人脸。' : '暂无可恢复的已隐藏路人人脸。'}
             </div>
           ) : (
-            <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 gap-3">
+            <div className="bg-faces-grid">
               {bgFaces.map((f) => (
-                <div key={f.id} className="bg-white border border-gray-200 rounded-xl overflow-hidden flex flex-col">
-                  <button type="button" onClick={() => onPreviewPhotoId(f.photo_id)} aria-label="预览原片" className="aspect-square bg-gray-100 overflow-hidden">
-                    <img src={f.crop_url} alt="" loading="lazy" decoding="async" fetchPriority="low" className="w-full h-full object-cover" />
-                  </button>
+                <div key={f.id} className={`bg-white border rounded-xl overflow-hidden flex flex-col ${checkedBg.includes(f.id) ? 'border-blue-500 ring-2 ring-blue-100' : 'border-gray-200'}`}>
+                  <div className="relative aspect-square bg-gray-100 overflow-hidden">
+                    <button type="button" onClick={() => onPreviewPhotoId(f.photo_id)} aria-label="预览原片" className="w-full h-full block">
+                      <AvatarImg src={f.crop_url} alt="" loading="lazy" decoding="async" fetchPriority="low" className="w-full h-full object-cover" fallbackClassName="w-full h-full text-sm" />
+                    </button>
+                    <input
+                      type="checkbox"
+                      aria-label={'选择路人 ' + (f.photo_file_name || f.id)}
+                      checked={checkedBg.includes(f.id)}
+                      onChange={(e) => setCheckedBg(e.target.checked ? [...checkedBg, f.id] : checkedBg.filter(id => id !== f.id))}
+                      className="absolute top-1.5 left-1.5 w-4 h-4 cursor-pointer"
+                    />
+                  </div>
                   <div className="p-2 space-y-1.5 text-xs">
                     <div className="text-gray-500 truncate" title={f.photo_file_name}>{f.photo_file_name || f.photo_id.slice(0, 8)}</div>
                     <button
@@ -1369,9 +1686,6 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
 
       <datalist id="person-category-list">
         {categories.map(value => <option key={value} value={value} />)}
-      </datalist>
-      <datalist id="known-persons-list">
-        {persons.map((p) => <option key={p.id} value={p.name} />)}
       </datalist>
     </div>
   )

@@ -30,7 +30,28 @@ def get_system_info(load_engines: bool = True) -> dict[str, Any]:
 
     def _load_counts(conn) -> dict[str, Any]:
         photo_count = int((conn.execute("SELECT COUNT(*) AS c FROM visible_photos").fetchone() or [0])[0])
-        person_count = int((conn.execute("SELECT COUNT(*) AS c FROM nas_people").fetchone() or [0])[0])
+        has_archived = db.has_archived_photos(conn)
+        if has_archived:
+            person_count = int(
+                (conn.execute(
+                    """SELECT COUNT(*) FROM persons pe WHERE EXISTS (
+                           SELECT 1 FROM faces f INDEXED BY idx_faces_person_bg_photo
+                           CROSS JOIN photos p INDEXED BY idx_visible_ids ON p.id=f.photo_id AND p.archived=0
+                           WHERE f.person_id=pe.id AND f.is_background=0
+                           LIMIT 1
+                       )"""
+                ).fetchone() or [0])[0]
+            )
+        else:
+            person_count = int(
+                (conn.execute(
+                    """SELECT COUNT(*) FROM persons pe WHERE EXISTS (
+                           SELECT 1 FROM faces f INDEXED BY idx_faces_person_bg_photo
+                           WHERE f.person_id=pe.id AND f.is_background=0
+                           LIMIT 1
+                       )"""
+                ).fetchone() or [0])[0]
+            )
         pending_analysis_count = int(
             (conn.execute("SELECT COUNT(*) AS c FROM photos WHERE archived=0 AND scanned=0").fetchone() or [0])[0]
         )
@@ -266,12 +287,17 @@ def preview_catalog() -> dict[str, Any]:
 
 
 @router.get("/catalog/progress")
-def catalog_progress():
+async def catalog_progress():
+    v3_prog = sync.get_sync_progress()
+    if v3_prog.get("active"):
+        return v3_prog
     return catalog.get_transfer_progress()
 
 
 @router.post("/catalog/cancel")
-def cancel_catalog():
+async def cancel_catalog():
+    if sync.get_sync_progress().get("active"):
+        return {"cancelled": sync.cancel_sync()}
     return {"cancelled": catalog.cancel_transfer()}
 
 def _stop_learning_or_409() -> None:
@@ -388,12 +414,12 @@ def open_folder(req: OpenFolderRequest) -> dict[str, Any]:
 
 
 @router.get("/jobs")
-def list_jobs() -> list[dict[str, Any]]:
+async def list_jobs() -> list[dict[str, Any]]:
     return [j.model_dump() for j in job_manager.list_recent(20)]
 
 
 @router.get("/jobs/{job_id}")
-def get_job(job_id: str) -> dict[str, Any]:
+async def get_job(job_id: str) -> dict[str, Any]:
     j = job_manager.get(job_id)
     if not j:
         raise HTTPException(404, "任务不存在")
@@ -401,11 +427,11 @@ def get_job(job_id: str) -> dict[str, Any]:
 
 
 @router.post("/jobs/{job_id}/cancel")
-def cancel_job(job_id: str) -> dict[str, Any]:
+async def cancel_job(job_id: str) -> dict[str, Any]:
     return {"cancelled": job_manager.cancel(job_id)}
 
 @router.get("/status")
-def desktop_status():
+async def desktop_status():
     job = next((j for j in job_manager.list_recent() if j.status in ("queued", "running")), None)
     v3_prog = sync.get_sync_progress()
     v2_prog = catalog.get_transfer_progress()
@@ -468,13 +494,54 @@ def check_sync():
     return _sync_call(sync.check_remote_status, runtime.db, config_manager.settings)
 
 
+@router.get("/sync/probe")
+def probe_sync_share(index_share: str = "") -> dict[str, Any]:
+    """Read-only probe for NasSetup to detect whether an existing shared catalog already exists at index_share."""
+    raw = (index_share or "").strip()
+    if not raw or "\x00" in raw:
+        return {"exists": False, "protocol": 0, "error": ""}
+    p = Path(raw)
+    if not p.is_absolute() or ".." in p.parts:
+        return {"exists": False, "protocol": 0, "error": ""}
+    try:
+        v3_manifest = p / "v3" / "manifest.json"
+        if v3_manifest.is_file():
+            mf = json.loads(v3_manifest.read_bytes())
+            return {
+                "exists": True,
+                "protocol": 3,
+                "revision": int(mf.get("revision") or 0),
+                "photos": int(mf.get("photo_count") or mf.get("photos") or 0),
+                "persons": int(mf.get("person_count") or mf.get("persons") or 0),
+                "device_name": str(mf.get("device_name") or ""),
+                "published_at": str(mf.get("published_at") or ""),
+                "error": "",
+            }
+        v2_manifest = p / "index-manifest.json"
+        if v2_manifest.is_file():
+            mf = json.loads(v2_manifest.read_bytes())
+            return {
+                "exists": True,
+                "protocol": 2,
+                "revision": int(mf.get("revision") or 0),
+                "photos": int(mf.get("photos") or 0),
+                "persons": int(mf.get("persons") or 0),
+                "device_name": "",
+                "published_at": str(mf.get("published_at") or ""),
+                "error": "",
+            }
+        return {"exists": False, "protocol": 0, "error": ""}
+    except (OSError, ValueError, TypeError) as exc:
+        return {"exists": False, "protocol": 0, "error": str(exc)}
+
+
 @router.get("/sync/progress")
-def sync_progress():
+async def sync_progress():
     return sync.get_sync_progress()
 
 
 @router.post("/sync/cancel")
-def sync_cancel():
+async def sync_cancel():
     return {"cancelled": sync.cancel_sync()}
 
 
@@ -592,6 +659,35 @@ def audit_issues():
         return result
 
     return job_manager.start("audit_issues", work, "正在核对原片目录").model_dump()
+
+
+class IssueIgnoreBatch(BaseModel):
+    category: str = ""
+    q: str = ""
+
+
+@router.post("/issues/ignore-filtered")
+def ignore_filtered_issues(req: IssueIgnoreBatch) -> dict[str, Any]:
+    if config_manager.settings.is_readonly:
+        raise HTTPException(403, "只读模式无法修改问题状态")
+    db = runtime.db
+    conds = ["status='open'"]
+    params: list[Any] = []
+    if req.category.strip():
+        conds.append("category=?")
+        params.append(req.category.strip())
+    if req.q.strip():
+        like = "%" + req.q.strip().replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
+        conds.append("(rel_path LIKE ? ESCAPE '!' OR file_name LIKE ? ESCAPE '!' OR detail LIKE ? ESCAPE '!')")
+        params.extend([like, like, like])
+    from ..database import now_iso
+    with db.transaction() as conn:
+        cur = conn.execute(
+            f"UPDATE issue_log SET status='ignored', last_seen_at=? WHERE {' AND '.join(conds)}",
+            (now_iso(), *params),
+        )
+        updated = int(cur.rowcount or 0)
+    return {"ignored": updated}
 
 
 @router.post("/issues/{issue_id}/status")

@@ -38,6 +38,7 @@ from ..services.library import (
     compute_dhash,
     decode_fast_thumb_bgr,
     JPG_EXTS,
+    RAW_EXTS,
     decode_reduced_bgr,
     decode_fast_thumb_from_bytes,
     extract_capture_time_from_bytes,
@@ -102,6 +103,47 @@ def _photo_summary_dict(row: dict[str, Any], faces: list[dict[str, Any]] | None 
     }
 
 
+def _photo_summary_dict_fast(row: dict[str, Any], face_count: int, person_names: list[str]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "file_name": row["file_name"],
+        "rel_path": (row.get("jpg_rel_path") or row.get("raw_rel_path") or "").replace("\\", "/"),
+        "has_raw": bool(row.get("raw_rel_path")),
+        "use_raw": bool(row.get("use_raw")),
+        "batch_name": row.get("batch_name", ""),
+        "stage": row.get("stage", ""),
+        "tags": row.get("tags", ""),
+        "captured_at": row.get("captured_at", ""),
+        "width": int(row.get("width", 0)),
+        "height": int(row.get("height", 0)),
+        "scanned": bool(row.get("scanned", 0)),
+        "thumb_url": f"/api/photos/{row['id']}/thumb",
+        "person_names": person_names,
+        "face_count": face_count,
+        "faces": [],
+    }
+
+
+def _flush_phase1_batch(
+    db: Any,
+    pending_writes: list[tuple[dict[str, Any], tuple[str, str, bytes, bytes, bytes] | None, str | None]],
+) -> None:
+    if not pending_writes:
+        return
+    with db.transaction() as conn:
+        for record, sig_entry, rel_for_issue in pending_writes:
+            db.upsert_photo(record, replace_index_path=True)
+            if sig_entry is not None:
+                conn.execute(
+                    """INSERT OR REPLACE INTO photo_visual_sigs(photo_id,thumb_sig,phash,dhash,vec)
+                       SELECT ?,?,?,?,? WHERE EXISTS (SELECT 1 FROM visible_photos WHERE id=?)""",
+                    (*sig_entry, sig_entry[0]),
+                )
+            if rel_for_issue:
+                db.resolve_issue(rel_path=rel_for_issue, photo_id=record["id"], import_only=True)
+    pending_writes.clear()
+
+
 def _index_nas_pair_fast(
     jpg_path: Path | None,
     raw_path: Path | None,
@@ -109,8 +151,11 @@ def _index_nas_pair_fast(
     changed: set[str] | None = None,
     scope: Path | None = None,
     known_stamp: str | None = None,
+    pending_writes: list[tuple[dict[str, Any], tuple[str, str, bytes, bytes, bytes] | None, str | None]] | None = None,
+    staged_ids: set[str] | None = None,
+    batch_flush_size: int = 64,
 ) -> tuple[str, bool, bool]:
-    """Phase 1: fast index + thumbnail with zero AI inference."""
+    """Phase 1: fast index + thumbnail with zero AI inference (single SMB read + batched DB writes)."""
     primary = jpg_path if jpg_path is not None else raw_path
     assert primary is not None
     db = runtime.db
@@ -130,14 +175,21 @@ def _index_nas_pair_fast(
 
     buf = None
     primary_mtime: float | None = None
-    if jpg_rel and primary.suffix.lower() in JPG_EXTS:
+    ext_lower = primary.suffix.lower()
+    if ext_lower in JPG_EXTS or ext_lower in RAW_EXTS:
         primary_size: int | None = None
+        comp_idx = 0 if jpg_rel else 1
         if known_stamp is not None:
             try:
                 parsed_stamps = json.loads(known_stamp)
-                if isinstance(parsed_stamps, list) and len(parsed_stamps) == 2 and isinstance(parsed_stamps[0], list) and len(parsed_stamps[0]) == 2:
-                    primary_size = int(parsed_stamps[0][0])
-                    primary_mtime = int(parsed_stamps[0][1]) / 1e9
+                if (
+                    isinstance(parsed_stamps, list)
+                    and len(parsed_stamps) == 2
+                    and isinstance(parsed_stamps[comp_idx], list)
+                    and len(parsed_stamps[comp_idx]) == 2
+                ):
+                    primary_size = int(parsed_stamps[comp_idx][0])
+                    primary_mtime = int(parsed_stamps[comp_idx][1]) / 1e9
             except (TypeError, ValueError):
                 primary_size = None
         if primary_size is None:
@@ -149,6 +201,10 @@ def _index_nas_pair_fast(
     digest = hashlib.sha256(buf).hexdigest() if buf is not None else sha256_file(primary)
     if stamp != signature(jpg_path, raw_path):
         raise ValueError("原片在扫描期间发生变化，请重新扫描")
+
+    if pending_writes and staged_ids and digest in staged_ids:
+        _flush_phase1_batch(db, pending_writes)
+        staged_ids.clear()
 
     matches = db.fetchall(
         """SELECT id, scanned, jpg_rel_path, raw_rel_path, archived FROM photos
@@ -181,6 +237,10 @@ def _index_nas_pair_fast(
     if changed is not None:
         changed.add(photo_id)
     if previous:
+        if pending_writes:
+            _flush_phase1_batch(db, pending_writes)
+            if staged_ids is not None:
+                staged_ids.clear()
         db.update_photo_fields(
             photo_id,
             {
@@ -196,12 +256,19 @@ def _index_nas_pair_fast(
         )
         return photo_id, False, not bool(previous["scanned"])
 
-    cap_dt = extract_capture_time_from_bytes(buf, primary_mtime) if buf is not None else extract_capture_time(primary)
+    cap_dt = (
+        extract_capture_time_from_bytes(buf, primary_mtime)
+        if (buf is not None and ext_lower in JPG_EXTS)
+        else (datetime.fromtimestamp(primary_mtime) if primary_mtime is not None else extract_capture_time(primary))
+    )
     use_raw = not jpg_rel
     decode_path = raw_path if use_raw else jpg_path
     assert decode_path is not None
-    thumb, w, h = (decode_fast_thumb_from_bytes(buf, primary.name, 420)
-                   if buf is not None else decode_fast_thumb_bgr(decode_path, 420))
+    thumb, w, h = (
+        decode_fast_thumb_from_bytes(buf, primary.name, 420)
+        if buf is not None
+        else decode_fast_thumb_bgr(decode_path, 420)
+    )
     gray_thumb = cv2.cvtColor(thumb, cv2.COLOR_BGR2GRAY)
     dhash = compute_dhash(gray_thumb)
     thumb_rel = f"cache/thumbs/{photo_id[:16]}.webp"
@@ -228,8 +295,24 @@ def _index_nas_pair_fast(
     }
     if photo_id != digest:
         record["variant_digest"] = digest
-    db.upsert_photo(record, replace_index_path=True)
-    visual_search.index_thumb(db, photo_id, thumb_rel, thumb)
+    if pending_writes is not None:
+        sig_entry = None
+        try:
+            thumb_st = (lib_dir / thumb_rel).stat()
+            sig_entry = (photo_id, visual_search._stamp(thumb_rel, thumb_st), *visual_search.signature(thumb))
+        except (OSError, cv2.error):
+            sig_entry = None
+        pending_writes.append((record, sig_entry, relative.as_posix()))
+        if staged_ids is not None:
+            staged_ids.add(photo_id)
+            staged_ids.add(digest)
+        if len(pending_writes) >= max(1, batch_flush_size):
+            _flush_phase1_batch(db, pending_writes)
+            if staged_ids is not None:
+                staged_ids.clear()
+    else:
+        db.upsert_photo(record, replace_index_path=True)
+        visual_search.index_thumb(db, photo_id, thumb_rel, thumb)
     return photo_id, True, True
 
 
@@ -353,11 +436,15 @@ def photo_timeline(
     person_ids: str = "",
     person_mode: Literal["all", "any"] = "all",
     role_tag: str | None = None,
+    q: str = "",
+    only_raw: bool = False,
 ) -> dict[str, Any]:
     """Fast year/month photo count summary for quick timeline jump (uses idx_photos_archived_captured)."""
     db = runtime.db
     conds = ["p.archived=0", "length(p.captured_at) >= 7"]
     params: list[Any] = []
+    if only_raw:
+        conds.append("p.raw_rel_path != ''")
     if folder:
         try:
             nas_folders.folder_filter(folder, conds, params)
@@ -376,6 +463,7 @@ def photo_timeline(
             for pid in pids:
                 conds.append("p.id IN (SELECT f.photo_id FROM faces f WHERE f.person_id=? AND f.is_background=0)")
                 params.append(pid)
+    add_search_filter(q, conds, params)
     where = " AND ".join(conds)
     cache_key = f"timeline:{where}:{repr(params)}"
 
@@ -447,6 +535,7 @@ def list_photos(
     offset: int = Query(0, ge=0),
     cursor: str = "",
     include_total: bool = True,
+    include_faces: bool = True,
 ) -> dict[str, Any]:
     db = runtime.db
     conds = ["1=1"]
@@ -510,14 +599,21 @@ def list_photos(
         tail += " OFFSET ?"
         params.append(offset)
     order = "p.captured_at DESC, p.file_name DESC, p.id DESC" if sort == "desc" else "p.captured_at ASC, p.file_name ASC, p.id ASC"
+    outer_order = "page.captured_at DESC, page.file_name DESC, page.id DESC" if sort == "desc" else "page.captured_at ASC, page.file_name ASC, page.id ASC"
     rows = db.fetchall(
         f"""
+        WITH page AS MATERIALIZED (
+            SELECT p.id, p.captured_at, p.file_name
+            FROM photos p
+            WHERE p.archived=0 AND {' AND '.join(conds)}
+            ORDER BY {order}
+            {tail}
+        )
         SELECT p.id, p.file_name, p.jpg_rel_path, p.raw_rel_path, p.use_raw, p.batch_name, p.stage, p.tags,
                p.captured_at, p.width, p.height, p.scanned
-        FROM photos p
-        WHERE p.archived=0 AND {' AND '.join(conds)}
-        ORDER BY {order}
-        {tail}
+        FROM page
+        CROSS JOIN photos p ON p.id=page.id
+        ORDER BY {outer_order}
         """,
         tuple(params),
     )
@@ -527,8 +623,12 @@ def list_photos(
         rows.pop()
         last = rows[-1]
         next_cursor = _encode_cursor(last["captured_at"], last["file_name"], last["id"])
-    fmap = db.get_faces_for_photos([r["id"] for r in rows], include_bg=False)
-    items = [_photo_summary_dict(r, fmap.get(r["id"], [])) for r in rows]
+    if include_faces:
+        fmap = db.get_faces_for_photos([r["id"] for r in rows], include_bg=False)
+        items = [_photo_summary_dict(r, fmap.get(r["id"], [])) for r in rows]
+    else:
+        smap = db.get_face_summaries_for_photos([r["id"] for r in rows])
+        items = [_photo_summary_dict_fast(r, *smap.get(r["id"], (0, []))) for r in rows]
     return {"total": total, "items": items, "has_more": has_more, "next_cursor": next_cursor}
 
 
@@ -849,6 +949,8 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
                 "SELECT id,jpg_rel_path,raw_rel_path,source_signature,scanned,batch_name FROM visible_photos"
             )
         previous = {(r["jpg_rel_path"], r["raw_rel_path"]): r for r in prev_rows}
+        pending_writes: list[tuple[dict[str, Any], tuple[str, str, bytes, bytes, bytes] | None, str | None]] = []
+        staged_ids: set[str] = set()
         for idx, (jpg_p, raw_p) in enumerate(pairs, start=1):
             if cancel_ev.is_set():
                 break
@@ -890,17 +992,19 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
                     relative = (jpg_p or raw_p).parent.relative_to(root)  # type: ignore
                     event = relative.as_posix() if relative.parts else (root.name or root.drive.split("\\")[-1] or "图库根目录")
                 photo_id, is_new, needs_scan = _index_nas_pair_fast(
-                    jpg_p, raw_p, event, changed, folder, pair_stamp
+                    jpg_p, raw_p, event, changed, folder, pair_stamp, pending_writes, staged_ids,
+                    1 if imported == 0 else 64,
                 )
                 touched.add(event)
                 seen.add(photo_id)
-                primary_p = jpg_p if jpg_p is not None else raw_p
-                if primary_p is not None:
-                    try:
-                        runtime.db.resolve_issue(rel_path=primary_p.relative_to(root).as_posix(),
-                                                 photo_id=photo_id, import_only=needs_scan)
-                    except ValueError:
-                        pass
+                if not is_new:
+                    primary_p = jpg_p if jpg_p is not None else raw_p
+                    if primary_p is not None:
+                        try:
+                            runtime.db.resolve_issue(rel_path=primary_p.relative_to(root).as_posix(),
+                                                     photo_id=photo_id, import_only=needs_scan)
+                        except ValueError:
+                            pass
                 if is_new:
                     imported += 1
                 else:
@@ -910,6 +1014,10 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
             except Exception as exc:
                 errors.append(f"{fname}: {exc}")
                 issue_tracker.record_import_failure(runtime.db, root, jpg_p, raw_p, exc)
+
+        if pending_writes:
+            _flush_phase1_batch(runtime.db, pending_writes)
+            staged_ids.clear()
 
         if req.recursive and not errors and not cancel_ev.is_set():
             for target in targets:

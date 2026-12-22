@@ -8,6 +8,7 @@ import stat
 import tempfile
 import threading
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -125,11 +126,23 @@ def _copy_originals(
     local_sources: list[Path] | None = None,
     use_hardlinks: bool = False,
     photo_root: Path | None = None,
+    resolved_root: Path | None = None,
+    dest_lock: threading.Lock | None = None,
 ) -> tuple[int, list[Path]]:
     """Export original JPG/RAW byte-for-byte. Reuses local copies for multi-person folders to avoid repeat SMB reads."""
+    def _reserve_paths(src_files: list[Path]) -> list[Path]:
+        if dest_lock is not None:
+            with dest_lock:
+                paths = _unique_dest_paths(folder, src_files)
+                for p in paths:
+                    p.touch(exist_ok=False)
+                return paths
+        return _unique_dest_paths(folder, src_files)
+
     if local_sources is not None:
-        paths = _unique_dest_paths(folder, local_sources)
+        paths = _reserve_paths(local_sources)
         staged_pairs: list[tuple[Path, Path]] = []
+        committed = False
         try:
             for src, dest in zip(local_sources, paths):
                 with tempfile.NamedTemporaryFile(dir=folder, prefix=".npc-", suffix=".tmp", delete=False) as tf:
@@ -145,30 +158,39 @@ def _copy_originals(
                     shutil.copy2(src, tmp_path)
             for tmp_path, dest in staged_pairs:
                 os.replace(tmp_path, dest)
+            committed = True
         finally:
-            for tmp_path, _ in staged_pairs:
+            for tmp_path, dest in staged_pairs:
                 tmp_path.unlink(missing_ok=True)
+            if not committed and dest_lock is not None:
+                for p in paths:
+                    p.unlink(missing_ok=True)
         return len(paths), paths
 
     root = photo_root if photo_root is not None else Path(config_manager.settings.photo_root)
     comps = _selected_components(photo, file_format)
     if not comps:
         return 0, []
-    files = [(i, indexed_source(root, photo, component=i)) for i, _ in comps]
-    paths = _unique_dest_paths(folder, [src for _, src in files])
+    files = [(i, indexed_source(root, photo, component=i, resolved_root=resolved_root)) for i, _ in comps]
+    paths = _reserve_paths([src for _, src in files])
     staged_pairs = []
+    committed = False
     try:
         for (i, src), dest in zip(files, paths):
             with tempfile.NamedTemporaryFile(dir=folder, prefix=".npc-", suffix=".tmp", delete=False) as tf:
                 tmp_path = Path(tf.name)
             staged_pairs.append((tmp_path, dest))
             shutil.copyfile(src, tmp_path)
-            indexed_source(root, photo, component=i)
+            indexed_source(root, photo, component=i, resolved_root=resolved_root)
         for tmp_path, dest in staged_pairs:
             os.replace(tmp_path, dest)
+        committed = True
     finally:
         for tmp_path, _ in staged_pairs:
             tmp_path.unlink(missing_ok=True)
+        if not committed and dest_lock is not None:
+            for p in paths:
+                p.unlink(missing_ok=True)
     return len(files), paths
 
 
@@ -256,10 +278,42 @@ def _query_export_photos(db: Database, req: ExportRequest) -> list[dict[str, Any
     return _query_export_rows(db, req, "p.*", ordered=True)
 
 
-def _named_person_counts(db: Database, photo_ids: list[str]) -> dict[str, int]:
+def _person_group_filters(req: ExportRequest) -> tuple[list[str], str]:
+    """When grouping by person under a person/category filter, default to target persons only unless group_by_all_persons is True."""
+    if getattr(req, "group_by_all_persons", False):
+        return [], ""
+    clean_pids = list(dict.fromkeys(s.strip() for s in (req.person_ids or []) if s and s.strip()))
+    role_tag = (getattr(req, "role_tag", None) or "").strip()
+    return clean_pids, role_tag
+
+
+def _build_person_scope_clause(person_ids: list[str], role_tag: str) -> tuple[str, list[Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if person_ids:
+        ph = ",".join("?" for _ in person_ids)
+        clauses.append(f"f.person_id IN ({ph})")
+        params.extend(person_ids)
+    if role_tag == "__uncategorized__":
+        clauses.append("TRIM(COALESCE(pe.role_tag, '')) = ''")
+    elif role_tag:
+        clauses.append("TRIM(COALESCE(pe.role_tag, '')) = ?")
+        params.append(role_tag)
+    if not clauses:
+        return "", []
+    return " AND " + " AND ".join(clauses), params
+
+
+def _named_person_counts(
+    db: Database,
+    photo_ids: list[str],
+    person_ids: list[str] | None = None,
+    role_tag: str = "",
+) -> dict[str, int]:
     """Compute distinct named foreground person count per photo via SQL GROUP BY without loading face dicts."""
     if not photo_ids:
         return {}
+    scope_sql, scope_params = _build_person_scope_clause(person_ids or [], role_tag)
     counts: dict[str, int] = {}
     if len(photo_ids) <= 2000:
         for start in range(0, len(photo_ids), 900):
@@ -269,18 +323,19 @@ def _named_person_counts(db: Database, photo_ids: list[str]) -> dict[str, int]:
                 f"""SELECT f.photo_id, COUNT(DISTINCT pe.name) AS c
                     FROM faces f
                     JOIN persons pe ON pe.id = f.person_id
-                    WHERE f.is_background = 0 AND f.photo_id IN ({ph})
+                    WHERE f.is_background = 0 AND f.photo_id IN ({ph}) AND pe.name != ''{scope_sql}
                     GROUP BY f.photo_id""",
-                tuple(chunk),
+                tuple([*chunk, *scope_params]),
             ):
                 counts[row["photo_id"]] = int(row["c"] or 0)
         return counts
     for row in db.fetchall(
-        """SELECT f.photo_id, COUNT(DISTINCT pe.name) AS c
-           FROM faces f
-           JOIN persons pe ON pe.id = f.person_id
-           WHERE f.is_background = 0 AND f.person_id IS NOT NULL
-           GROUP BY f.photo_id"""
+        f"""SELECT f.photo_id, COUNT(DISTINCT pe.name) AS c
+            FROM faces f
+            JOIN persons pe ON pe.id = f.person_id
+            WHERE f.is_background = 0 AND f.person_id IS NOT NULL AND pe.name != ''{scope_sql}
+            GROUP BY f.photo_id""",
+        tuple(scope_params),
     ):
         counts[row["photo_id"]] = int(row["c"] or 0)
     return counts
@@ -289,7 +344,8 @@ def _named_person_counts(db: Database, photo_ids: list[str]) -> dict[str, int]:
 def estimate_export(db: Database, req: ExportRequest) -> dict[str, Any]:
     """Estimate export photo count, file count, disk space bytes (from DB source_signature, zero SMB I/O) and free space."""
     photos = _query_export_rows(db, req, "p.id, p.jpg_rel_path, p.raw_rel_path, p.source_signature", ordered=False)
-    person_counts = _named_person_counts(db, [p["id"] for p in photos]) if req.group_by_person else {}
+    group_pids, group_role = _person_group_filters(req)
+    person_counts = _named_person_counts(db, [p["id"] for p in photos], group_pids, group_role) if req.group_by_person else {}
     total_files = 0
     estimated_bytes = 0
     skipped_format = 0
@@ -334,10 +390,16 @@ def estimate_export(db: Database, req: ExportRequest) -> dict[str, Any]:
     }
 
 
-def _photo_person_names(db: Database, photo_ids: list[str]) -> dict[str, list[str]]:
+def _photo_person_names(
+    db: Database,
+    photo_ids: list[str],
+    person_ids: list[str] | None = None,
+    role_tag: str = "",
+) -> dict[str, list[str]]:
     """Fetch only distinct named foreground person names per photo in 500-photo chunks."""
     if not photo_ids:
         return {}
+    scope_sql, scope_params = _build_person_scope_clause(person_ids or [], role_tag)
     names_map: dict[str, set[str]] = {}
     for start in range(0, len(photo_ids), 500):
         chunk = photo_ids[start : start + 500]
@@ -346,8 +408,8 @@ def _photo_person_names(db: Database, photo_ids: list[str]) -> dict[str, list[st
             f"""SELECT DISTINCT f.photo_id, pe.name AS person_name
                 FROM faces f
                 JOIN persons pe ON pe.id = f.person_id
-                WHERE f.is_background = 0 AND f.photo_id IN ({ph}) AND pe.name != ''""",
-            tuple(chunk),
+                WHERE f.is_background = 0 AND f.photo_id IN ({ph}) AND pe.name != ''{scope_sql}""",
+            tuple([*chunk, *scope_params]),
         ):
             names_map.setdefault(row["photo_id"], set()).add(row["person_name"])
     return {pid: sorted(names) for pid, names in names_map.items()}
@@ -379,18 +441,23 @@ def export_photos(
     register_export_dir(dest_root)
 
     # Lightweight SQL query fetching only (photo_id, person_name) in 500-photo chunks (skip when not grouping!).
-    person_names_map = _photo_person_names(db, [p["id"] for p in photos]) if req.group_by_person else {}
+    group_pids, group_role = _person_group_filters(req)
+    person_names_map = _photo_person_names(db, [p["id"] for p in photos], group_pids, group_role) if req.group_by_person else {}
+    try:
+        resolved_root: Path | None = photo_root.resolve(strict=True)
+    except OSError:
+        resolved_root = None
+
     exported = 0
     exported_photos = 0
     skipped_format = 0
     errors: list[str] = []
     failed_photo_ids: list[str] = []
+    dest_lock = threading.Lock()
 
-    for idx, photo in enumerate(photos, start=1):
+    def _export_one(photo: dict[str, Any], use_lock: bool) -> tuple[int, int, str | None, str]:
         if cancel is not None and cancel.is_set():
-            break
-        if progress_cb:
-            progress_cb(idx, len(photos), f"正在导出原片 {idx}/{len(photos)} · {photo['file_name']}")
+            return 0, 0, None, photo["id"]
         try:
             rel = (photo.get("jpg_rel_path") or photo.get("raw_rel_path") or "").replace("\\", "/")
             rel_parts = [safe_filename(part, "dir") for part in rel.split("/")[:-1] if part and part not in (".", "..")]
@@ -406,6 +473,7 @@ def export_photos(
 
             local_first: list[Path] | None = None
             photo_files = 0
+            skipped = 0
             for folder in folders:
                 count, written = _copy_originals(
                     photo,
@@ -414,19 +482,65 @@ def export_photos(
                     local_sources=local_first,
                     use_hardlinks=bool(req.use_hardlinks),
                     photo_root=photo_root,
+                    resolved_root=resolved_root,
+                    dest_lock=dest_lock if use_lock else None,
                 )
                 if count == 0:
-                    skipped_format += 1
+                    skipped = 1
                     break
                 if local_first is None:
                     local_first = written
                 photo_files += count
-            if photo_files > 0:
-                exported += photo_files
-                exported_photos += 1
+            return photo_files, skipped, None, photo["id"]
         except Exception as exc:
-            errors.append(f"{photo['file_name']}: {exc}")
-            failed_photo_ids.append(photo["id"])
+            return 0, 0, f"{photo['file_name']}: {exc}", photo["id"]
+
+    total_n = len(photos)
+    if total_n < 4:
+        for idx, photo in enumerate(photos, start=1):
+            if cancel is not None and cancel.is_set():
+                break
+            if progress_cb:
+                progress_cb(idx, total_n, f"正在导出原片 {idx}/{total_n} · {photo['file_name']}")
+            p_files, p_skip, err_msg, pid = _export_one(photo, False)
+            skipped_format += p_skip
+            if err_msg:
+                errors.append(err_msg)
+                failed_photo_ids.append(pid)
+            elif p_files > 0:
+                exported += p_files
+                exported_photos += 1
+    else:
+        done_count = 0
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="export") as pool:
+            it = iter(photos)
+            inflight = {}
+            for _ in range(min(8, total_n)):
+                if cancel is not None and cancel.is_set():
+                    break
+                p = next(it, None)
+                if p is None:
+                    break
+                inflight[pool.submit(_export_one, p, True)] = p
+            while inflight:
+                for fut in as_completed(list(inflight)):
+                    p = inflight.pop(fut)
+                    done_count += 1
+                    p_files, p_skip, err_msg, pid = fut.result()
+                    skipped_format += p_skip
+                    if err_msg:
+                        errors.append(err_msg)
+                        failed_photo_ids.append(pid)
+                    elif p_files > 0:
+                        exported += p_files
+                        exported_photos += 1
+                    if progress_cb:
+                        progress_cb(done_count, total_n, f"正在导出原片 {done_count}/{total_n} · {p['file_name']}")
+                    if cancel is None or not cancel.is_set():
+                        nxt = next(it, None)
+                        if nxt is not None:
+                            inflight[pool.submit(_export_one, nxt, True)] = nxt
+                    break
 
     return {
         "exported": exported,

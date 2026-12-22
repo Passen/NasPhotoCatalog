@@ -5,11 +5,11 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import stat
 import threading
 import time
 import uuid
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -18,16 +18,164 @@ from ..database import Database
 _MAX_WEBP = 4 * 1024 * 1024
 _KEY_RE = re.compile(r"^(thumb|face)-([a-zA-Z0-9_-]{1,128})$")
 
+_MANIFEST_TTL = 5.0
+_OFFLINE_BACKOFF = 10.0
 
 _index_lock = threading.Lock()
+_manifest_state: dict[str, tuple[float, int, int]] = {}  # share_root -> (checked_monotonic, st_size, st_mtime_ns)
+_offline_until: dict[str, float] = {}  # share_root -> monotonic deadline
+_pack_dbs: dict[str, tuple[threading.Lock, sqlite3.Connection]] = {}
 
 
-@lru_cache(maxsize=1)
-def _pack_index(root: Path, st_size: int, mtime_ns: int):
-    from .sync.packs import load_pack_index
+def _pack_db(library_dir: Path) -> tuple[threading.Lock, sqlite3.Connection]:
+    key = str(library_dir.resolve())
+    with _index_lock:
+        entry = _pack_dbs.get(key)
+        if entry is not None:
+            return entry
+        db_path = library_dir / "cache" / "pack_index.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path), check_same_thread=False, timeout=10.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-4096")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS pack_entries (
+                share_root TEXT NOT NULL,
+                key TEXT NOT NULL,
+                pack_id TEXT NOT NULL,
+                offset INTEGER NOT NULL,
+                length INTEGER NOT NULL,
+                sha256 TEXT NOT NULL,
+                PRIMARY KEY(share_root, key)
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS idx_pack_entries_pack ON pack_entries(share_root, pack_id);
+            CREATE TABLE IF NOT EXISTS pack_loaded (
+                share_root TEXT NOT NULL,
+                pack_id TEXT NOT NULL,
+                PRIMARY KEY(share_root, pack_id)
+            ) WITHOUT ROWID;
+            """
+        )
+        conn.commit()
+        entry = (threading.Lock(), conn)
+        _pack_dbs[key] = entry
+        return entry
 
-    manifest = json.loads((root / "manifest.json").read_bytes())
-    return load_pack_index(root / "packs", manifest["all_packs"], cache=False)
+
+def close_pack_index(library_dir: Path | None = None) -> None:
+    """Close local pack_index.db handles cleanly (e.g., on Database.close or library switch)."""
+    with _index_lock:
+        if library_dir is None:
+            items = list(_pack_dbs.items())
+            _pack_dbs.clear()
+        else:
+            key = str(library_dir.resolve())
+            entry = _pack_dbs.pop(key, None)
+            items = [(key, entry)] if entry is not None else []
+    for _, (lk, conn) in items:
+        with lk:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+
+def _lookup_pack_entry(library_dir: Path, root: Path, key: str) -> dict[str, Any] | None:
+    """Lookup pack location from local SQLite WITHOUT ROWID table with incremental SMB sync + offline circuit breaker."""
+    share_key = str(root)
+    now = time.monotonic()
+    with _index_lock:
+        if now < _offline_until.get(share_key, 0.0):
+            return None
+        cached_st = _manifest_state.get(share_key)
+    need_refresh = cached_st is None or (now - cached_st[0]) >= _MANIFEST_TTL
+    if need_refresh:
+        try:
+            mf_st = (root / "manifest.json").stat()
+            sig = (mf_st.st_size, mf_st.st_mtime_ns)
+        except OSError:
+            with _index_lock:
+                _offline_until[share_key] = time.monotonic() + _OFFLINE_BACKOFF
+            return None
+        changed = cached_st is None or (cached_st[1], cached_st[2]) != sig
+        if changed:
+            try:
+                manifest = json.loads((root / "manifest.json").read_bytes())
+                all_packs = [
+                    str(p) for p in (manifest.get("all_packs") or [])
+                    if isinstance(p, str) and p.replace("-", "").isalnum()
+                ]
+                packs_dir = root / "packs"
+                lk, conn = _pack_db(library_dir)
+                with lk:
+                    loaded = {
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT pack_id FROM pack_loaded WHERE share_root=?", (share_key,)
+                        ).fetchall()
+                    }
+                    desired = set(all_packs)
+                    removed = loaded - desired
+                    added = [p for p in all_packs if p not in loaded]
+                    if removed or added:
+                        with conn:
+                            for pid in removed:
+                                conn.execute(
+                                    "DELETE FROM pack_entries WHERE share_root=? AND pack_id=?",
+                                    (share_key, pid),
+                                )
+                                conn.execute(
+                                    "DELETE FROM pack_loaded WHERE share_root=? AND pack_id=?",
+                                    (share_key, pid),
+                                )
+                            for pid in added:
+                                idx_path = packs_dir / f"{pid}.idx.json"
+                                if not idx_path.is_file():
+                                    continue
+                                doc = json.loads(idx_path.read_text(encoding="utf-8"))
+                                entries = doc.get("entries") or {}
+                                batch: list[tuple[str, str, str, int, int, str]] = []
+                                for k, meta in entries.items():
+                                    length = int(meta["length"])
+                                    if meta.get("pack") != pid or not 0 < length <= _MAX_WEBP:
+                                        raise ValueError("媒体包索引无效")
+                                    batch.append(
+                                        (share_key, str(k), pid, int(meta["offset"]), length, str(meta["sha256"]))
+                                    )
+                                if batch:
+                                    conn.executemany(
+                                        """INSERT OR REPLACE INTO pack_entries
+                                           (share_root, key, pack_id, offset, length, sha256)
+                                           VALUES (?,?,?,?,?,?)""",
+                                        batch,
+                                    )
+                                conn.execute(
+                                    "INSERT OR REPLACE INTO pack_loaded(share_root, pack_id) VALUES (?,?)",
+                                    (share_key, pid),
+                                )
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error):
+                with _index_lock:
+                    _offline_until[share_key] = time.monotonic() + _OFFLINE_BACKOFF
+                return None
+        with _index_lock:
+            _manifest_state[share_key] = (time.monotonic(), sig[0], sig[1])
+            _offline_until.pop(share_key, None)
+
+    try:
+        lk, conn = _pack_db(library_dir)
+        with lk:
+            row = conn.execute(
+                "SELECT pack_id, offset, length, sha256 FROM pack_entries WHERE share_root=? AND key=?",
+                (share_key, key),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    return {"pack": row[0], "offset": row[1], "length": row[2], "sha256": row[3]}
 
 
 def _validate_webp(data: bytes) -> bool:
@@ -202,9 +350,7 @@ class MediaStore:
 
             root = self.index_share / "v3"
             try:
-                mf_st = (root / "manifest.json").stat()
-                with _index_lock:
-                    meta = _pack_index(root, mf_st.st_size, mf_st.st_mtime_ns).get(key)
+                meta = _lookup_pack_entry(self.library_dir, root, key)
                 if meta:
                     data = read_from_pack(root / "packs", meta)
                     sha = meta["sha256"]

@@ -896,7 +896,12 @@ def _import_embeddings_shards(
         return 0
     missing_ids = {
         r["id"]
-        for r in db.fetchall("SELECT id FROM visible_faces WHERE is_background=0 AND (embedding IS NULL OR embedding_dim <= 0)")
+        for r in db.fetchall(
+            """SELECT f.id
+               FROM faces f INDEXED BY idx_faces_fg_missing_emb
+               CROSS JOIN photos p INDEXED BY idx_visible_ids ON p.id=f.photo_id AND p.archived=0
+               WHERE f.is_background=0 AND (f.embedding IS NULL OR f.embedding_dim <= 0)"""
+        )
     }
     if not missing_ids:
         return 0
@@ -906,7 +911,11 @@ def _import_embeddings_shards(
     ]
     if not matching_shards:
         return 0
-    total_shard_bytes = sum(int(sh.get("bytes") or 0) for sh in matching_shards)
+    seen_shards = set(_read_state_json_list(db, "sync_v3_seen_emb_shards"))
+    unseen_shards = [sh for sh in matching_shards if _shard_key(sh) not in seen_shards]
+    if not unseen_shards:
+        return 0
+    total_shard_bytes = sum(int(sh.get("bytes") or 0) for sh in unseen_shards)
     est_bytes = len(missing_ids) * allowed_dim * 8
     if total_shard_bytes > 0:
         est_bytes = min(est_bytes, total_shard_bytes * 6)
@@ -916,42 +925,49 @@ def _import_embeddings_shards(
         r["alias_face_id"]: r["canonical_face_id"]
         for r in db.fetchall("SELECT alias_face_id, canonical_face_id FROM face_id_aliases")
     }
-    seen_shards = set(_read_state_json_list(db, "sync_v3_seen_emb_shards"))
     emb_root = v3 / "embeddings"
     imported = 0
-    for sh in matching_shards:
-        _sync_check_cancel()
-        try:
-            entries = read_embeddings_shard(emb_root, sh)
-        except Exception:
-            continue
-        updates: list[tuple[bytes, int, str]] = []
-        pushed_rows: list[tuple[str, str]] = []
-        for fid, blob, dim in entries:
-            target_fid = alias_map.get(fid, fid)
-            if target_fid in missing_ids:
-                updates.append((blob, dim, target_fid))
-                pushed_rows.append((target_fid, expected_fp))
-                if target_fid != fid:
-                    pushed_rows.append((fid, expected_fp))
-        seen_shards.add(_shard_key(sh))
-        if updates:
+    seen_dirty = False
+    try:
+        for sh in unseen_shards:
+            _sync_check_cancel()
+            try:
+                entries = read_embeddings_shard(emb_root, sh)
+            except Exception:
+                continue
+            updates: list[tuple[bytes, int, str]] = []
+            pushed_rows: list[tuple[str, str]] = []
+            for fid, blob, dim in entries:
+                target_fid = alias_map.get(fid, fid)
+                if target_fid in missing_ids:
+                    updates.append((blob, dim, target_fid))
+                    pushed_rows.append((target_fid, expected_fp))
+                    if target_fid != fid:
+                        pushed_rows.append((fid, expected_fp))
+            seen_shards.add(_shard_key(sh))
+            seen_dirty = True
+            if updates:
+                with db.transaction() as conn:
+                    conn.executemany(
+                        "UPDATE faces SET embedding=?, embedding_dim=? WHERE id=? AND (embedding IS NULL OR embedding_dim <= 0)",
+                        updates,
+                    )
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO sync_pushed_embeddings(face_id, model_fp) VALUES (?,?)",
+                        pushed_rows,
+                    )
+                    db.set_state_in(conn, "sync_v3_seen_emb_shards", json.dumps(sorted(seen_shards)))
+                seen_dirty = False
+                imported += len(updates)
+                _sync_add_bytes(int(sh.get("bytes") or 0), step=len(updates))
+                for _, _, fid in updates:
+                    missing_ids.discard(fid)
+                if not missing_ids:
+                    break
+    finally:
+        if seen_dirty:
             with db.transaction() as conn:
-                conn.executemany(
-                    "UPDATE faces SET embedding=?, embedding_dim=? WHERE id=? AND (embedding IS NULL OR embedding_dim <= 0)",
-                    updates,
-                )
-                conn.executemany(
-                    "INSERT OR REPLACE INTO sync_pushed_embeddings(face_id, model_fp) VALUES (?,?)",
-                    pushed_rows,
-                )
                 db.set_state_in(conn, "sync_v3_seen_emb_shards", json.dumps(sorted(seen_shards)))
-            imported += len(updates)
-            _sync_add_bytes(int(sh.get("bytes") or 0), step=len(updates))
-            for _, _, fid in updates:
-                missing_ids.discard(fid)
-            if not missing_ids:
-                break
     return imported
 
 

@@ -69,7 +69,13 @@ def check_relative(rel: str, allowed: set[str]) -> None:
         raise ValueError("无效的索引相对路径")
 
 
-def indexed_source(root: Path, row: dict[str, Any], *, component: int | None = None) -> Path:
+def indexed_source(
+    root: Path,
+    row: dict[str, Any],
+    *,
+    component: int | None = None,
+    resolved_root: Path | None = None,
+) -> Path:
     """Resolve and verify a shared-index relative path against the configured NAS photo_root."""
     if not root.is_absolute() or ".." in root.parts:
         raise ValueError("请先配置原片目录")
@@ -82,6 +88,7 @@ def indexed_source(root: Path, row: dict[str, Any], *, component: int | None = N
     order = (1, 0) if row.get("use_raw") else (0, 1)
     if component is not None:
         order = (component,)
+    base_resolved = resolved_root
     for i in order:
         rel = row.get(("jpg_rel_path", "raw_rel_path")[i])
         if not rel:
@@ -89,7 +96,9 @@ def indexed_source(root: Path, row: dict[str, Any], *, component: int | None = N
         path = root / rel
         try:
             st = path.stat()
-            if path.resolve(strict=True) != root.resolve(strict=True) / rel:
+            if base_resolved is None:
+                base_resolved = root.resolve(strict=True)
+            if path.resolve(strict=True) != base_resolved / rel:
                 raise ValueError("索引原片路径不能通过链接跳转")
         except FileNotFoundError:
             continue

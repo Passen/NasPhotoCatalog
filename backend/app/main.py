@@ -58,7 +58,7 @@ _EXCLUSIVE_JOB_PATHS = frozenset({
 _EXCLUSIVE_JOB_RE = re.compile(r"^/api/system/sync/conflicts/[^/]+/resolve$")
 _PEOPLE_PATCH_ALLOW_RE = re.compile(r"^/api/people/[^/]+$")
 _PEOPLE_POST_ALLOW_RE = re.compile(
-    r"^/api/people/(?:[^/]+/cover|faces/(?:batch-action|[^/]+/(?:assign|reject|toggle-background|undo))|clusters/(?:[^/]+/name|reject-merge))$"
+    r"^/api/people/(?:undo-batch|categories/rename|[^/]+/cover|faces/(?:batch-action|[^/]+/(?:assign|reject|toggle-background|undo))|clusters/(?:[^/]+/name|reject-merge))$"
 )
 
 

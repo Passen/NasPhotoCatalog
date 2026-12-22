@@ -12,6 +12,7 @@ interface LibraryViewProps {
     personMode:'all'|'any'; setPersonMode:(v:'all'|'any')=>void
   }
   selectionKey:string
+  searchQuery?: string
   canClear:boolean
   selectedIds?: string[]
   onSelectionChange?: (ids: string[]) => void
@@ -33,7 +34,11 @@ interface LibraryViewProps {
   pendingAnalysisCount?: number
   jobBusy?: boolean
   onClearPersons?: () => void
+  onRemovePerson?: (id: string) => void
   onClearRoleTag?: () => void
+  onClearSearch?: () => void
+  onClearFolder?: () => void
+  onClearAllFilters?: () => void
   onAnalyzePending?: () => void
   onReveal?: (photo: PhotoSummary) => void
   onOpenReview: (index: number) => void
@@ -47,7 +52,7 @@ function monthRange(ym: string): [string, string] {
 }
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
-  filters:f,selectionKey,canClear,selectedIds,onSelectionChange,onExportIds,scrollTopRef,reader,
+  filters:f,selectionKey,searchQuery='',canClear,selectedIds,onSelectionChange,onExportIds,scrollTopRef,reader,
   publisher,
   total,
   hasMore,
@@ -63,12 +68,32 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   pendingAnalysisCount = 0,
   jobBusy = false,
   onClearPersons,
+  onRemovePerson,
   onClearRoleTag,
+  onClearSearch,
+  onClearFolder,
+  onClearAllFilters,
   onAnalyzePending,
   onReveal,
   onOpenReview,
   onOpenImport,
 }) => {
+  const [fillCrop, setFillCrop] = useState(() => {
+    try { return localStorage.getItem('npc_grid_fill_crop') === '1' } catch { return false }
+  })
+  const [denseGrid, setDenseGrid] = useState(() => {
+    try { return localStorage.getItem('npc_grid_dense') === '1' } catch { return false }
+  })
+  const toggleFillCrop = () => setFillCrop((v) => {
+    const next = !v
+    try { localStorage.setItem('npc_grid_fill_crop', next ? '1' : '0') } catch {}
+    return next
+  })
+  const toggleDenseGrid = () => setDenseGrid((v) => {
+    const next = !v
+    try { localStorage.setItem('npc_grid_dense', next ? '1' : '0') } catch {}
+    return next
+  })
   const [localSelected, setLocalSelected] = React.useState(new Set<string>())
   const selected = React.useMemo(
     () => (selectedIds !== undefined ? new Set(selectedIds) : localSelected),
@@ -133,7 +158,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     if (banner || !hasPhotos) { setTimeline([]); return }
     const ctrl = new AbortController()
     const personIdList = selectedPersonIdsKey ? selectedPersonIdsKey.split(',') : []
-    api.getTimeline(activeFolder, personIdList, f.personMode, ctrl.signal, selectedRoleTag)
+    api.getTimeline(activeFolder, personIdList, f.personMode, ctrl.signal, selectedRoleTag, searchQuery, f.onlyRaw)
       .then(res => {
         if (ctrl.signal.aborted) return
         setTimeline(res.years)
@@ -145,7 +170,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       })
       .catch(() => {})
     return () => ctrl.abort()
-  }, [banner, hasPhotos, activeFolder, selectedPersonIdsKey, selectedRoleTag, f.personMode])
+  }, [banner, hasPhotos, activeFolder, selectedPersonIdsKey, selectedRoleTag, f.personMode, searchQuery, f.onlyRaw])
 
   React.useEffect(() => {
     if (!canClear || (!selected.size && !selectMode)) return
@@ -209,11 +234,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       : (activeFolder || '所有照片')
 
   const hasExtraFilters = Boolean(f.dateFrom || f.dateTo || f.onlyRaw)
+  const hasAnyFilter = Boolean(activeFolder || selectedPersons.length > 0 || selectedRoleTag || searchQuery.trim() || hasExtraFilters)
   const showTimeline = !banner && timeline.length >= 1 && (timeline.length > 1 || timeline[0].months.length > 1)
   const activeYearObj = timeline.find(y => y.year === expandedYear)
 
   return (
-    <main ref={scrollRef} className="album-scroll" key={banner ? "visual" : JSON.stringify([activeFolder, selectedRoleTag, selectedPersonIdsKey])}>
+    <main ref={scrollRef} className={selected.size ? 'album-scroll pb-24' : 'album-scroll'} key={banner ? "visual" : JSON.stringify([activeFolder, selectedRoleTag, selectedPersonIdsKey])}>
       {banner ?? <div className="page-heading">
         <div className="min-w-0">
           <h1 title={heading}>{heading}</h1>
@@ -274,7 +300,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         <input aria-label="结束日期" type="date" min={f.dateFrom} value={f.dateTo} onChange={e=>f.setDateTo(e.target.value)}/>
         {(f.dateFrom||f.dateTo)&&<button onClick={()=>{f.setDateFrom('');f.setDateTo('');setExpandedYear('')}}>清除日期</button>}
         <button aria-pressed={f.onlyRaw} onClick={()=>f.setOnlyRaw(!f.onlyRaw)}>仅 RAW</button>
-        {selectedPersons.length>1 && <button onClick={()=>f.setPersonMode(f.personMode==='all'?'any':'all')}>{f.personMode==='all'?'合照(全部)':'任一人物'}</button>}
+        {selectedPersons.length>1 && (
+          <div className="mode-segment" role="group" aria-label="多人物筛选模式">
+            <button type="button" aria-pressed={f.personMode==='all'} onClick={()=>f.setPersonMode('all')}>合照(同时出现)</button>
+            <button type="button" aria-pressed={f.personMode==='any'} onClick={()=>f.setPersonMode('any')}>任一人物</button>
+          </div>
+        )}
         <button
           type="button"
           aria-pressed={selectMode}
@@ -284,10 +315,54 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         >
           <CheckSquare size={13} /> 批量选择
         </button>
+        <button
+          type="button"
+          aria-pressed={fillCrop}
+          onClick={toggleFillCrop}
+          title={fillCrop ? '当前铺满网格（偏上保头顶），点击切换为完整比例' : '当前完整比例，点击切换为铺满网格（竖图偏上构图）'}
+        >
+          {fillCrop ? '铺满网格' : '完整比例'}
+        </button>
+        <button
+          type="button"
+          aria-pressed={denseGrid}
+          onClick={toggleDenseGrid}
+          title="切换网格紧凑度"
+        >
+          {denseGrid ? '紧凑网格' : '标准网格'}
+        </button>
       </div>}
 
+      {!banner && (searchQuery.trim() || selectedPersons.length > 0 || activeFolder) && (
+        <div className="filter-chips" aria-label="当前生效筛选">
+          {searchQuery.trim() && (
+            <span className="filter-chip">
+              搜索：{searchQuery.trim()}
+              {onClearSearch && <button type="button" aria-label="清除搜索词" onClick={onClearSearch}><X size={12} /></button>}
+            </span>
+          )}
+          {activeFolder && (
+            <span className="filter-chip">
+              目录：{activeFolder}
+              {onClearFolder && <button type="button" aria-label="清除目录筛选" onClick={onClearFolder}><X size={12} /></button>}
+            </span>
+          )}
+          {selectedPersons.map((p) => (
+            <span key={p.id} className="filter-chip">
+              {p.name}
+              {onRemovePerson && <button type="button" aria-label={`移除人物 ${p.name}`} onClick={() => onRemovePerson(p.id)}><X size={12} /></button>}
+            </span>
+          ))}
+          {hasAnyFilter && onClearAllFilters && (
+            <button type="button" className="text-xs text-gray-500 hover:text-blue-700 underline ml-1" onClick={() => { setExpandedYear(''); onClearAllFilters() }}>
+              清空全部筛选
+            </button>
+          )}
+        </div>
+      )}
+
       {showTimeline && (
-        <div className="px-6 pb-2 space-y-1.5 text-xs">
+        <div className="pb-3 space-y-1.5 text-xs">
           <div className="flex items-center gap-1.5 flex-wrap">
             <span className="text-gray-500 flex items-center gap-1"><Calendar size={12} /> 时间轴：</span>
             <button
@@ -353,7 +428,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       {!!selected.size && <div className="c-tools selection-bar">
         <span>已选 {selected.size} 张</span>
         <button onClick={()=>updateSelected(new Set(photos.map(p=>p.id)))}>全选已加载</button>
-        <button disabled={jobBusy} onClick={()=>onExportIds([...selected])}>导出已选</button>
+        <button className="selection-primary" disabled={jobBusy} onClick={()=>onExportIds([...selected])}>导出已选</button>
         <button onClick={clear}>取消选择</button>
       </div>}
       {photos.length === 0 ? banner ? (
@@ -363,10 +438,28 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           <Loader2 size={16} className="animate-spin mr-1.5" /> 正在加载照片…
         </div>
       ) : (
-        <EmptyAlbum title="没有符合条件的照片" hint="尝试切换文件夹，或清除人物筛选和搜索词。" />
+        <EmptyAlbum
+          title="没有符合条件的照片"
+          hint={selectedPersons.length > 1 && f.personMode === 'all'
+            ? '所选人物在当前条件下没有同框合照，可切换为「任一人物」查看他们各自的照片，或清空筛选。'
+            : '尝试切换文件夹，或清除人物筛选和搜索词。'}
+        >
+          <div className="flex items-center gap-2 flex-wrap justify-center">
+            {selectedPersons.length > 1 && f.personMode === 'all' && (
+              <button type="button" className="control primary" onClick={() => f.setPersonMode('any')}>
+                切换为「任一人物」查看各自照片
+              </button>
+            )}
+            {hasAnyFilter && onClearAllFilters && (
+              <button type="button" className="control secondary" onClick={() => { setExpandedYear(''); onClearAllFilters() }}>
+                一键清空全部筛选
+              </button>
+            )}
+          </div>
+        </EmptyAlbum>
       ) : (
         <>
-          <PhotoGrid selected={selected} pick={pick} selectMode={selectMode} photos={photos} onOpen={onOpenReview} onReveal={onReveal} />
+          <PhotoGrid selected={selected} pick={pick} selectMode={selectMode} fillCrop={fillCrop} dense={denseGrid} photos={photos} onOpen={onOpenReview} onReveal={onReveal} />
           {hasMore && (
             <button onClick={onMore} disabled={loadingMore} className="control more">
               {loadingMore ? '加载中…' : `继续加载 · 已显示 ${photos.length} / ${Math.max(photos.length, total)} 张`}

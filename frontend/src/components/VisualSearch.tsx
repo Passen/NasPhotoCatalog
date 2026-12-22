@@ -78,38 +78,40 @@ export function ReferenceDialog({ search }: { search: Search }) {
   return (
     <Sheet onClose={search.close}>
       <div className="reference-sheet">
-        <header>
+        <header className="sheet-head">
           <h2 id="sheet-title">以图搜图</h2>
           <button className="icon-control" aria-label="关闭以图搜图" onClick={search.close}><X size={18} /></button>
         </header>
-        <input ref={input} hidden type="file" accept="image/jpeg,image/png,image/webp" aria-label="选择参考图片"
-          onChange={e => {
-            const file = e.target.files?.[0]
-            e.target.value = ''
-            if (file) void search.run(file)
-          }} />
-        <button type="button" className={'reference-drop' + (drag ? ' dragging' : '')}
-          onDragOver={e => { e.preventDefault(); setDrag(true) }} onDragLeave={() => setDrag(false)}
-          onDrop={e => {
-            e.preventDefault()
-            setDrag(false)
-            const file = e.dataTransfer.files[0]
-            if (file) void search.run(file)
-          }}
-          onClick={() => { if (!search.busy) input.current?.click() }}>
-          {search.busy ? <>
-            <Loader2 size={30} className="animate-spin" />
-            <strong role="status">正在匹配相似照片…</strong>
-            <span>首次搜索时会补齐本机图片索引</span>
-          </> : <>
-            <ImagePlus size={32} strokeWidth={1.6} />
-            <strong>选择参考图片</strong>
-            <span>拖放到这里，或按 Ctrl + V 粘贴图片</span>
-          </>}
-        </button>
-        {search.error && <p role="alert">{search.error}</p>}
-        <p>JPG、PNG 或 WebP · 最大 25 MB</p>
-        <p>仅在本机匹配，不保存参考图。离线时也能搜索。</p>
+        <div className="sheet-body !pt-2">
+          <input ref={input} hidden type="file" accept="image/jpeg,image/png,image/webp" aria-label="选择参考图片"
+            onChange={e => {
+              const file = e.target.files?.[0]
+              e.target.value = ''
+              if (file) void search.run(file)
+            }} />
+          <button type="button" className={'reference-drop !mx-0 w-full' + (drag ? ' dragging' : '')}
+            onDragOver={e => { e.preventDefault(); setDrag(true) }} onDragLeave={() => setDrag(false)}
+            onDrop={e => {
+              e.preventDefault()
+              setDrag(false)
+              const file = e.dataTransfer.files[0]
+              if (file) void search.run(file)
+            }}
+            onClick={() => { if (!search.busy) input.current?.click() }}>
+            {search.busy ? <>
+              <Loader2 size={30} className="animate-spin" />
+              <strong role="status">正在匹配相似照片…</strong>
+              <span>首次搜索时会补齐本机图片索引</span>
+            </> : <>
+              <ImagePlus size={32} strokeWidth={1.6} />
+              <strong>选择参考图片</strong>
+              <span>拖放到这里，或按 Ctrl + V 粘贴图片</span>
+            </>}
+          </button>
+          {search.error && <p role="alert">{search.error}</p>}
+          <p>JPG、PNG 或 WebP · 最大 25 MB</p>
+          <p>仅在本机匹配，不保存参考图。离线时也能搜索。</p>
+        </div>
       </div>
     </Sheet>
   )

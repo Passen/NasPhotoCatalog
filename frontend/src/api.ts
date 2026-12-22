@@ -2,7 +2,7 @@ import type {
   BackgroundFacesPage,
   ExportEstimate,
   PhotoPage,
-  SyncCheckStatus, SyncConflict, SyncProgress, SyncRevision, SyncRunResult,
+  SyncCheckStatus, SyncConflict, SyncProbeStatus, SyncProgress, SyncRevision, SyncRunResult,
   TimelineYear,
   BatchInfo,
   ClusterOut, MergeCandidate, IssuePage, IssueStatus,
@@ -77,8 +77,34 @@ export function undoFaceAction(result: FaceEdit, refresh: () => Promise<void>): 
   }
 }
 
+export function undoBatchAction(
+  result: { batch_undo_token?: string },
+  refresh: () => Promise<void>,
+): ToastAction | undefined {
+  if (!result?.batch_undo_token) return
+  const token = result.batch_undo_token
+  return {
+    label: '撤销',
+    undo: true,
+    onClick: async () => {
+      try {
+        await post('/api/people/undo-batch', { undo_token: token, async_retrain: true })
+      } catch (error: any) {
+        throw new Error(await reviewFailure(error, refresh))
+      }
+      try {
+        await refresh()
+      } catch {
+        throw new Error('已撤销批次操作，但刷新界面失败，请手动刷新')
+      }
+    },
+  }
+}
+
 export const api = {
   syncCheck: () => request<SyncCheckStatus>('/api/system/sync/check'),
+  syncProbe: (indexShare: string, signal?: AbortSignal) =>
+    request<SyncProbeStatus>('/api/system/sync/probe?' + new URLSearchParams({ index_share: indexShare }), { signal }),
   syncProgress: () => request<SyncProgress>('/api/system/sync/progress'),
   cancelSync: () => post<{ cancelled: boolean }>('/api/system/sync/cancel', {}),
   previewCleanup: () => request<{ plan_id: string; file_count: number; total_bytes: number; grace_days: number; revision: number }>('/api/system/sync/cleanup/preview'),
@@ -107,10 +133,7 @@ export const api = {
   },
   getSystemInfo: (loadEngines = false) =>
     request<SystemInfo>(loadEngines ? '/api/system/info' : '/api/system/info?load_engines=false'),
-  getCatalogProgress: () => request<{
-    active: boolean; action: string; phase: string; current: number; total: number
-    bytes_done: number; bytes_total: number; message: string; cancelled: boolean
-  }>('/api/system/catalog/progress'),
+  getCatalogProgress: () => request<SyncProgress>('/api/system/catalog/progress'),
   cancelCatalogTransfer: () => request<{ cancelled: boolean }>('/api/system/catalog/cancel', { method: 'POST' }),
   previewCatalog: () => request<{
     plan_id: string; index_share: string; photos: number; persons: number; faces: number
@@ -150,12 +173,22 @@ export const api = {
   cancelJob: (jobId: string) => request(`/api/system/jobs/${jobId}/cancel`, { method: 'POST' }),
 
   listBatches: () => request<BatchInfo[]>('/api/photos/batches'),
-  getTimeline: (folder = '', personIds: string[] = [], personMode: 'all' | 'any' = 'all', signal?: AbortSignal, roleTag = '') => {
+  getTimeline: (
+    folder = '',
+    personIds: string[] = [],
+    personMode: 'all' | 'any' = 'all',
+    signal?: AbortSignal,
+    roleTag = '',
+    q = '',
+    onlyRaw = false,
+  ) => {
     const sp = new URLSearchParams()
     if (folder) sp.set('folder', folder)
     if (personIds.length) sp.set('person_ids', personIds.join(','))
     if (roleTag) sp.set('role_tag', roleTag)
     if (personMode) sp.set('person_mode', personMode)
+    if (q.trim()) sp.set('q', q.trim())
+    if (onlyRaw) sp.set('only_raw', 'true')
     return request<{ years: TimelineYear[] }>(`/api/photos/timeline?${sp.toString()}`, { signal })
   },
   listPhotos: (params: {
@@ -172,6 +205,7 @@ export const api = {
     limit?: number
     cursor?: string
     include_total?: boolean
+    include_faces?: boolean
     offset?: number
   }, signal?: AbortSignal) => {
     const sp = new URLSearchParams()
@@ -189,6 +223,7 @@ export const api = {
     if (params.offset) sp.set('offset', String(params.offset))
     if (params.cursor) sp.set('cursor', params.cursor)
     if (params.include_total !== undefined) sp.set('include_total', String(params.include_total))
+    if (params.include_faces !== undefined) sp.set('include_faces', String(params.include_faces))
     return request<PhotoPage>(`/api/photos?${sp.toString()}`, { signal })
   },
   analyzePending: () => request<JobState>('/api/photos/analyze-pending', { method: 'POST' }),
@@ -198,7 +233,7 @@ export const api = {
     request<PhotoSummary>(`/api/photos/${id}?include_bg=${includeBg ? 'true' : 'false'}`),
   estimateExport: (body: {
     output_dir: string; folder?: string; q?: string; batch_name?: string
-    photo_ids?: string[]; person_ids?: string[]; role_tag?: string; group_by_person?: boolean
+    photo_ids?: string[]; person_ids?: string[]; role_tag?: string; group_by_person?: boolean; group_by_all_persons?: boolean
     date_from?: string; date_to?: string; person_mode?: 'any'|'all'
     only_raw?: boolean; preserve_structure?: boolean; file_format?: 'both'|'jpg'|'raw'
     use_hardlinks?: boolean
@@ -211,7 +246,7 @@ export const api = {
     }),
   startExport: (body: {
     output_dir: string; folder?: string; q?: string; batch_name?: string
-    photo_ids?: string[]; person_ids?: string[]; role_tag?: string; group_by_person?: boolean
+    photo_ids?: string[]; person_ids?: string[]; role_tag?: string; group_by_person?: boolean; group_by_all_persons?: boolean
     date_from?: string; date_to?: string; person_mode?: 'any'|'all'
     only_raw?: boolean; preserve_structure?: boolean; file_format?: 'both'|'jpg'|'raw'
     use_hardlinks?: boolean
@@ -242,20 +277,28 @@ export const api = {
     return request<FaceBox[]>(`/api/people/${id}/faces?${sp.toString()}`, { signal })
   },
   listPending: (limit = 80, offset = 0, signal?: AbortSignal) => request<PendingItem[]>(`/api/people/pending?limit=${limit}&offset=${offset}`, { signal }),
-  listBackgroundFaces: (limit = 80, offset = 0, q = '', signal?: AbortSignal) => {
-    const sp = new URLSearchParams({ limit: String(limit), offset: String(offset) })
+  listBackgroundFaces: (limit = 80, offset = 0, q = '', sort: 'salience' | 'recent' = 'salience', signal?: AbortSignal) => {
+    const sp = new URLSearchParams({ limit: String(limit), offset: String(offset), sort })
     if (q.trim()) sp.set('q', q.trim())
     return request<BackgroundFacesPage>(`/api/people/background?${sp.toString()}`, { signal })
   },
   getClusterMergeCandidates: (signal?:AbortSignal) =>
     request<{candidates:MergeCandidate[]}>('/api/people/clusters/merge-candidates', {signal}),
-  mergeClusters: (target_cluster_id:number, source_cluster_id:number, person_name='') =>
-    post('/api/people/clusters/merge', {target_cluster_id, source_cluster_id, person_name}),
+  mergeClusters: (target_cluster_id:number, source_cluster_id?:number, person_name='', source_cluster_ids?:number[]) =>
+    post<{ mode: string; assigned?: number; moved_faces?: number; total_faces?: number; batch_undo_token?: string }>(
+      '/api/people/clusters/merge',
+      { target_cluster_id, source_cluster_id: source_cluster_id ?? null, source_cluster_ids: source_cluster_ids ?? [], person_name },
+    ),
   rejectMerge: (rep_face_a:string, rep_face_b:string) =>
     post('/api/people/clusters/reject-merge', {rep_face_a, rep_face_b}),
-  dismissClusters: (cluster_ids:number[]) => post('/api/people/clusters/dismiss', {cluster_ids}),
+  dismissClusters: (cluster_ids:number[]) =>
+    post<{ dismissed_clusters: number; dismissed_faces: number; batch_undo_token?: string }>('/api/people/clusters/dismiss', {cluster_ids}),
+  renameCategory: (old_name: string, new_name: string) =>
+    post<{ updated: number; old_name: string; new_name: string }>('/api/people/categories/rename', { old_name, new_name }),
   issues: (status:IssueStatus, category:string, q:string, offset:number, signal?:AbortSignal) =>
     request<IssuePage>('/api/system/issues?' + new URLSearchParams({status,category,q,offset:String(offset),limit:'50'}), {signal}),
+  ignoreFilteredIssues: (category: string, q: string) =>
+    post<{ ignored: number }>('/api/system/issues/ignore-filtered', { category, q }),
   auditIssues: () => post<JobState>('/api/system/issues/audit', {}),
   retryIssues: (issue_ids:string[]=[]) => post<JobState>('/api/system/issues/retry', {issue_ids}),
   revealIssue: (id:string) => post('/api/system/issues/'+id+'/reveal', {}),
@@ -279,18 +322,18 @@ export const api = {
     }),
   setPersonCover: (personId: string, faceId: string | null) =>
     request('/api/people/'+personId+'/cover', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({face_id:faceId}) }),
-  batchFaceAction: (action: 'confirm' | 'reject' | 'background', items: { face: FaceBox; person_id?: string }[]) =>
-    post<{ processed: number }>('/api/people/faces/batch-action', {
+  batchFaceAction: (action: 'confirm' | 'reject' | 'background' | 'restore_fg', items: { face: FaceBox; person_id?: string }[]) =>
+    post<{ processed: number; batch_undo_token?: string }>('/api/people/faces/batch-action', {
       action, async_retrain: true,
       items: items.map(({ face, person_id }) => ({ face_id: face.id, person_id, ...expectedFace(face) })),
     }),
   toggleFaceBackground: (face: FaceBox) =>
     post<FaceEdit>(`/api/people/faces/${face.id}/toggle-background`, { ...expectedFace(face), async_retrain: true }),
-  nameCluster: (clusterId: number, name: string, roleTag: string, excludeFaceIds: string[], reviewedFaceIds: string[], async_retrain = false) =>
-    request<{ assigned: number; excluded_as_hard_negatives: number }>(`/api/people/clusters/${clusterId}/name`, {
+  nameCluster: (clusterId: number, name: string, roleTag: string, excludeFaceIds: string[], reviewedFaceIds: string[], async_retrain = false, applyAll = false) =>
+    request<{ assigned: number; excluded_as_hard_negatives: number; batch_undo_token?: string }>(`/api/people/clusters/${clusterId}/name`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, role_tag: roleTag, exclude_face_ids: excludeFaceIds, reviewed_face_ids: reviewedFaceIds, async_retrain }),
+      body: JSON.stringify({ name, role_tag: roleTag, exclude_face_ids: excludeFaceIds, reviewed_face_ids: reviewedFaceIds, async_retrain, apply_all: applyAll }),
     }),
   retrainFaces: ({ background = false, recluster = false }: { background?: boolean; recluster?: boolean } = {}) =>
     request(`/api/people/retrain?background=${background}&recluster=${recluster}`, { method: 'POST' }),

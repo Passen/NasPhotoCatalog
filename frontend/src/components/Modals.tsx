@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Check, Cpu, Loader2, Sliders, X } from 'lucide-react'
 import { api } from '../api'
-import type { ExportEstimate, IssuePage, IssueStatus, SyncRevision, SyncConflict, JobState, PersonOut, PhotoSummary, SystemInfo } from '../types'
+import { AvatarImg } from './AvatarImg'
+import type { ExportEstimate, IssuePage, IssueStatus, SyncProbeStatus, SyncRevision, SyncConflict, JobState, PersonOut, PhotoSummary, SystemInfo } from '../types'
 
 export function Sheet({ onClose, children }: { onClose: () => void; children: React.ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null)
@@ -108,7 +109,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     return () => window.clearTimeout(timer)
   }, [outputDir])
   const [groupByPerson, setGroupByPerson] = useState(false)
+  const [groupByAllPersons, setGroupByAllPersons] = useState(false)
   const [useHardlinks, setUseHardlinks] = useState(false)
+  const hasPersonFilter = !explicit && (selectedPersonIds.length > 0 || Boolean(roleTag))
   const [est, setEst] = useState<ExportEstimate | null>(null)
   const [err, setErr] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -143,6 +146,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         person_ids: personIdList,
         role_tag: isExplicit ? undefined : (roleTag || undefined),
         group_by_person: groupByPerson,
+        group_by_all_persons: groupByPerson && hasPersonFilter ? groupByAllPersons : false,
         preserve_structure: structure,
         file_format: format,
         use_hardlinks: effectiveHardlinks,
@@ -154,7 +158,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     return () => { window.clearTimeout(timer); ctrl.abort() }
   }, [
     debouncedOutputDir, singleId, hasResultIds, resultIdsKey, folder, query,
-    personIdsKey, roleTag, groupByPerson, structure, format, effectiveHardlinks,
+    personIdsKey, roleTag, groupByPerson, groupByAllPersons, hasPersonFilter, structure, format, effectiveHardlinks,
     dateFrom, dateTo, personMode, onlyRaw,
   ])
 
@@ -174,7 +178,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         photo_ids: single ? [single.id] : resultIds ?? [],
         person_ids: explicit ? [] : selectedPersonIds,
         role_tag: explicit ? undefined : (roleTag || undefined),
-        group_by_person: groupByPerson, preserve_structure:structure,file_format:format,
+        group_by_person: groupByPerson,
+        group_by_all_persons: groupByPerson && hasPersonFilter ? groupByAllPersons : false,
+        preserve_structure:structure,file_format:format,
         use_hardlinks: groupByPerson && useHardlinks,
         ...(!explicit && {date_from:dateFrom,date_to:dateTo,person_mode:personMode,only_raw:onlyRaw}),
       })
@@ -191,14 +197,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   return (
     <Sheet onClose={() => { if (!submitting && !picker.picking) onClose() }}>
       <div className="bg-white border border-gray-200 rounded-xl w-full max-w-lg shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-gray-200">
+        <div className="sheet-head flex items-center justify-between border-b border-gray-200">
           <h3 id="sheet-title" className="font-semibold text-base">
             {single ? '导出当前原片' : '批量导出 NAS 原片'}
           </h3>
 
           <button disabled={submitting || picker.picking} onClick={onClose} aria-label="关闭" className="icon-control"><X size={18} /></button>
         </div>
-        <div className="p-5 space-y-4 text-sm">
+        <div className="sheet-body space-y-4 text-sm">
           {isFullLibrary && (
             <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900 font-medium">
               注意：当前未选择任何目录或人物筛选，将导出{(est?.eligible_photos ?? libraryTotal) ? `全部 ${(est?.eligible_photos ?? libraryTotal ?? 0).toLocaleString()} 张照片` : '图库全部照片'}
@@ -251,6 +257,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               <input type="checkbox" checked={groupByPerson} onChange={(e) => setGroupByPerson(e.target.checked)} />
               按人物姓名自动分文件夹保存
             </label>
+            {groupByPerson && hasPersonFilter && (
+              <label className="flex items-center gap-2 pl-5 text-gray-500">
+                <input type="checkbox" checked={groupByAllPersons} onChange={(e) => setGroupByAllPersons(e.target.checked)} />
+                同时分发给合影中其他已命名人物（默认关闭：仅按本次筛选的目标人物建文件夹）
+              </label>
+            )}
             {groupByPerson && (
               <label className="flex items-center gap-2 pl-5 text-gray-500">
                 <input type="checkbox" checked={useHardlinks} onChange={(e) => setUseHardlinks(e.target.checked)} />
@@ -261,12 +273,12 @@ export const ExportModal: React.FC<ExportModalProps> = ({
 
           {err && <div role="alert" className="text-xs text-red-700 bg-red-50 px-3 py-2 rounded-lg">{err}</div>}
         </div>
-        <div className="flex justify-end gap-2 px-5 py-3.5 bg-gray-100 border-t border-gray-200">
-          <button disabled={submitting || picker.picking} onClick={onClose} className="px-4 py-1.5 text-sm text-gray-700">取消</button>
+        <div className="sheet-foot flex justify-end gap-2">
+          <button disabled={submitting || picker.picking} onClick={onClose} className="control secondary">取消</button>
           <button
             disabled={picker.picking || submitting}
             onClick={submit}
-            className="px-5 py-1.5 text-sm font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg"
+            className="control primary"
           >
             {submitting ? '启动中…' : '开始导出'}
           </button>
@@ -281,11 +293,11 @@ export function ExportErrorsModal({ errors, onClose }: { errors: string[]; onClo
   return (
     <Sheet onClose={onClose}>
       <div className="bg-white rounded-xl w-full max-w-2xl max-h-[82vh] flex flex-col overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-gray-200">
+        <div className="sheet-head flex items-center justify-between border-b border-gray-200">
           <h3 id="sheet-title" className="font-semibold text-base">导出失败详情 ({errors.length} 项)</h3>
           <button type="button" onClick={onClose} aria-label="关闭" className="icon-control"><X size={18} /></button>
         </div>
-        <div className="p-5 overflow-y-auto space-y-2 text-xs">
+        <div className="sheet-body space-y-2 text-xs">
           <p className="text-gray-500">以下原片未能成功导出，请检查 NAS 网络连接、文件权限或原片是否存在：</p>
           <ul className="divide-y divide-gray-100 border border-gray-200 rounded-lg bg-gray-50/70">
             {errors.map((line, i) => (
@@ -293,10 +305,10 @@ export function ExportErrorsModal({ errors, onClose }: { errors: string[]; onClo
             ))}
           </ul>
         </div>
-        <div className="flex justify-end gap-2 px-5 py-3.5 bg-gray-100 border-t border-gray-200">
+        <div className="sheet-foot flex justify-end gap-2">
           <button
             type="button"
-            className="px-4 py-1.5 text-sm text-gray-700"
+            className="control secondary"
             onClick={async () => {
               try {
                 await navigator.clipboard.writeText(errors.join('\n'))
@@ -307,7 +319,7 @@ export function ExportErrorsModal({ errors, onClose }: { errors: string[]; onClo
           >
             {copied ? '已复制' : '复制全部'}
           </button>
-          <button type="button" onClick={onClose} className="px-5 py-1.5 text-sm font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg">
+          <button type="button" onClick={onClose} className="control primary">
             关闭
           </button>
         </div>
@@ -323,7 +335,7 @@ interface SettingsModalProps {
   onPublish: () => void
   sysInfo: SystemInfo
   onClose: () => void
-  onSaved: () => void | Promise<void>
+  onSaved: (opts?: { clusterEpsChanged?: boolean }) => void | Promise<void>
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, onSaved, onPublish, canPublish, busy = false, onIssues }) => {
@@ -404,7 +416,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
         window.location.reload()
         return
       }
-      await onSaved()
+      const clusterEpsChanged = !sysInfo.reader_only && Math.abs(clusterEps - s.face_cluster_eps) > 1e-4
+      await onSaved({ clusterEpsChanged })
       onClose()
     } catch (e: any) {
       setErrorMsg(e.message)
@@ -416,14 +429,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
   return (
     <Sheet onClose={() => { if (!saving && !anyPicking) onClose() }}>
       <div className="bg-white border border-gray-200 rounded-xl w-full max-w-2xl max-h-[88vh] flex flex-col shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-gray-200">
+        <div className="sheet-head flex items-center justify-between border-b border-gray-200">
           <h3 id="sheet-title" className="font-semibold text-base flex items-center gap-2">
             <Sliders size={16} className="text-blue-700" /> 图库设置
           </h3>
-          <button className="control" disabled={saving || anyPicking} onClick={onIssues}>资料库健康 · 问题原片</button>
-          <button disabled={saving || anyPicking} onClick={onClose} aria-label="关闭" className="icon-control"><X size={18} /></button>
+          <div className="flex items-center gap-2">
+            <button className="control secondary" disabled={saving || anyPicking} onClick={onIssues}>资料库健康 · 问题原片</button>
+            <button disabled={saving || anyPicking} onClick={onClose} aria-label="关闭" className="icon-control"><X size={18} /></button>
+          </div>
         </div>
-        <div className="p-5 overflow-y-auto space-y-5 text-sm">
+        <div className="sheet-body space-y-5 text-sm">
           <div className="engine-note">
             <Cpu size={19} />
             <div>
@@ -564,13 +579,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
           {statusMsg && <div role="status" className="text-xs text-emerald-800 bg-emerald-50 border border-emerald-200 px-3 py-2 rounded-lg">{statusMsg}</div>}
           {errorMsg && <div role="alert" className="text-xs text-red-700 bg-red-50 px-3 py-2 rounded-lg">{errorMsg}</div>}
         </div>
-        <div className="flex justify-end gap-2 px-5 py-3.5 bg-gray-100 border-t border-gray-200">
-          <button disabled={saving || anyPicking} onClick={onClose} className="px-4 py-1.5 text-sm text-gray-700">取消</button>
+        <div className="sheet-foot flex justify-end gap-2">
+          <button disabled={saving || anyPicking} onClick={onClose} className="control secondary">取消</button>
           <button
             disabled={busy || saving || anyPicking}
             title={busy ? '后台任务运行中，完成后可保存设置' : undefined}
             onClick={save}
-            className="px-5 py-1.5 text-sm font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg flex items-center gap-1"
+            className="control primary"
           >
             <Check size={15} /> 保存设置
           </button>
@@ -588,11 +603,11 @@ function Confirmation({ title, button, busy, onClose, onConfirm, children }: Con
   return (
     <Sheet onClose={() => { if (!busy) onClose() }}>
       <div className="confirmation">
-        <h3 id="sheet-title">{title}</h3>
-        <div>{children}</div>
-        <footer className="flex justify-end gap-2">
-          <button disabled={busy} onClick={onClose}>取消</button>
-          <button disabled={busy} onClick={onConfirm}>{busy ? '处理中…' : button}</button>
+        <h3 id="sheet-title" className="sheet-head">{title}</h3>
+        <div className="sheet-body">{children}</div>
+        <footer className="sheet-foot flex justify-end gap-2">
+          <button className="control secondary" disabled={busy} onClick={onClose}>取消</button>
+          <button className="control primary" disabled={busy} onClick={onConfirm}>{busy ? '处理中…' : button}</button>
         </footer>
       </div>
     </Sheet>
@@ -694,6 +709,27 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted, onSyncExisting
   const [err, setError] = useState('')
   const [saving, setSaving] = useState(false)
   const [syncing, setSyncing] = useState(false)
+  const [probe, setProbe] = useState<SyncProbeStatus | null>(null)
+  const [probing, setProbing] = useState(false)
+
+  useEffect(() => {
+    const trimmed = share.trim()
+    if (!trimmed || !/^(?:[A-Za-z]:[\\/]|\\\\)/.test(trimmed)) {
+      setProbe(null)
+      setProbing(false)
+      return
+    }
+    const ctrl = new AbortController()
+    const timer = window.setTimeout(() => {
+      setProbing(true)
+      api.syncProbe(trimmed, ctrl.signal)
+        .then((res) => { if (!ctrl.signal.aborted) setProbe(res) })
+        .catch(() => { if (!ctrl.signal.aborted) setProbe(null) })
+        .finally(() => { if (!ctrl.signal.aborted) setProbing(false) })
+    }, 350)
+    return () => { window.clearTimeout(timer); ctrl.abort() }
+  }, [share])
+
   const changeRoot = (value: string) => {
     if (!share.trim() || share === suggestedIndex(root)) setShare(suggestedIndex(value))
     setFolders([])
@@ -719,9 +755,11 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted, onSyncExisting
       setSyncing(false)
     }
   }
-  const submit = async (event: React.FormEvent) => {
-    event.preventDefault()
+  const startFirstScan = async () => {
     if (busy || saving || syncing) return
+    if (probe?.exists && !window.confirm('检测到该共享目录已存在团队图库索引，建议直接「同步现有图库」免重扫。确定仍要重新扫描原片建库吗？')) {
+      return
+    }
     setSaving(true)
     setError('')
     try {
@@ -734,6 +772,14 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted, onSyncExisting
       setSaving(false)
     }
   }
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault()
+    if (probe?.exists) {
+      await syncFromNas()
+      return
+    }
+    await startFirstScan()
+  }
   return (
     <main className="nas-setup">
       <form onSubmit={submit}>
@@ -741,7 +787,7 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted, onSyncExisting
         <p>所有工作站共享同一份 NAS 索引与原片。若 NAS 已有其他电脑建立的共享索引，请直接同步免重扫。</p>
         <fieldset disabled={busy || saving || syncing || source.picking || target.picking}>
           <label htmlFor="nas-source">NAS 原片路径</label>
-          <div>
+          <div className="nas-field-row">
             <input
               id="nas-source"
               value={root}
@@ -751,7 +797,7 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted, onSyncExisting
             <BrowseButton {...source} />
           </div>
           <label htmlFor="nas-share">NAS 共享索引路径</label>
-          <div>
+          <div className="nas-field-row">
             <input
               id="nas-share"
               value={share}
@@ -760,14 +806,27 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted, onSyncExisting
             />
             <BrowseButton {...target} />
           </div>
-          <div className="rounded-lg bg-blue-50 border border-blue-200 p-3 space-y-2 text-xs text-blue-900">
-            <strong>新电脑接入已有图库（推荐）</strong>
-            <p>如果团队其他电脑已经扫描并同步过该共享目录，直接点击下方按钮拉取现有索引与人物标签，避免重复扫描原片。</p>
+          <div className={`rounded-lg border p-4 mt-5 space-y-2 text-xs ${probe?.exists ? 'bg-blue-50 border-blue-400 text-blue-950 ring-2 ring-blue-100' : 'bg-blue-50 border-blue-200 text-blue-900'}`}>
+            <div className="flex items-center justify-between gap-2">
+              <strong>{probe?.exists ? '已检测到 NAS 现有共享图库（强烈推荐直接同步）' : '新电脑接入已有图库（推荐）'}</strong>
+              {probing && <span className="text-blue-600 inline-flex items-center gap-1"><Loader2 size={12} className="animate-spin" /> 探测中…</span>}
+            </div>
+            {probe?.exists ? (
+              <p className="!my-1 text-blue-900 font-medium">
+                发现 {probe.protocol === 3 ? `v3 共享库 (R${probe.revision ?? 0})` : 'v2 共享库'}
+                {probe.photos ? ` · ${probe.photos.toLocaleString()} 张照片` : ''}
+                {probe.persons ? ` · ${probe.persons.toLocaleString()} 位人物` : ''}
+                {probe.device_name ? ` · 最近维护：${probe.device_name}` : ''}
+                。直接同步即可复用全部索引与人脸标签，无需重新扫描原片。
+              </p>
+            ) : (
+              <p className="!my-1">如果团队其他电脑已经扫描并同步过该共享目录，直接点击下方按钮拉取现有索引与人物标签，避免重复扫描原片。</p>
+            )}
             <button
-              type="button"
-              className="control primary"
+              type={probe?.exists ? 'submit' : 'button'}
+              className="control primary !mt-2"
               disabled={!root.trim() || !share.trim() || syncing}
-              onClick={() => void syncFromNas()}
+              onClick={probe?.exists ? undefined : () => void syncFromNas()}
             >
               {syncing ? '正在从 NAS 同步现有图库…' : '直接从 NAS 同步现有图库（免重扫）'}
             </button>
@@ -796,7 +855,12 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted, onSyncExisting
             )}
           </section>
           {err && <p role="alert">{err}</p>}
-          <button className="control secondary" disabled={!root.trim() || !share.trim()}>
+          <button
+            type={probe?.exists ? 'button' : 'submit'}
+            className="control secondary"
+            disabled={!root.trim() || !share.trim()}
+            onClick={probe?.exists ? () => void startFirstScan() : undefined}
+          >
             {busy ? '正在建立索引…' : saving ? '正在连接…' : '首次建库：保存路径并扫描原片与人脸'}
           </button>
         </fieldset>
@@ -848,11 +912,11 @@ export function SyncConflictsModal({ onClose, onContinue }: { onClose: () => voi
     finally { setBusy(false) }
   }
   return <Sheet onClose={() => { if (!busy) onClose() }}>
-    <div className="p-5 space-y-4 overflow-y-auto max-h-[75vh]">
-      <div className="flex justify-between items-center gap-3 flex-wrap">
-        <h2 id="sheet-title" className="font-semibold">
+    <div className="max-w-2xl">
+      <header className="sheet-head flex justify-between items-center gap-3 flex-wrap border-b border-gray-200">
+        <h3 id="sheet-title" className="font-semibold">
           确认同步冲突{items ? ` (${items.length} 项)` : ''}
-        </h2>
+        </h3>
         <div className="flex items-center gap-2">
           {items && items.length > 0 && (
             <>
@@ -860,39 +924,51 @@ export function SyncConflictsModal({ onClose, onContinue }: { onClose: () => voi
               <button type="button" disabled={busy} className="control secondary" onClick={() => void resolveAll('keep_remote')}>全部采用 NAS</button>
             </>
           )}
-          <button aria-label="关闭" disabled={busy} onClick={onClose}><X size={18} /></button>
+          <button type="button" className="icon-control" aria-label="关闭" disabled={busy} onClick={onClose}><X size={18} /></button>
         </div>
+      </header>
+      <div className="sheet-body space-y-3">
+        {error && <p role="alert" className="text-red-700 text-sm">{error}</p>}
+        {!items && !error && <p className="text-sm text-gray-500">正在读取冲突…</p>}
+        {items?.length === 0 && (
+          <p className="text-sm text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2.5">
+            全部同步冲突已裁决完成，请点击下方「继续同步」完成本次双向同步。
+          </p>
+        )}
+        {items?.map(item => {
+          const crop = item.local.face_crop_url || item.remote.face_crop_url
+          const photoName = item.local.photo_file_name || item.remote.photo_file_name
+          const localText = item.local.display_label || (typeof item.local.value === 'string' ? item.local.value : JSON.stringify(item.local.value))
+          const remoteText = item.remote.display_label || (typeof item.remote.value === 'string' ? item.remote.value : JSON.stringify(item.remote.value))
+          return <section key={item.id} className="border-t first:border-t-0 py-3 first:pt-0 space-y-2 text-sm">
+            <div className="flex items-start gap-3">
+              {crop && <AvatarImg src={crop} alt="" className="w-14 h-14 rounded-lg object-cover border border-gray-200 shrink-0" />}
+              <div className="min-w-0 flex-1 space-y-1">
+                <strong className="block">{item.summary}</strong>
+                {photoName && <span className="text-xs text-gray-500">涉及照片：{photoName}</span>}
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-4 break-all">
+              <div className="rounded-lg bg-gray-50 p-2.5 space-y-2">
+                <div className="text-xs text-gray-500">本机修改</div>
+                <div className="font-medium text-gray-900">{localText}</div>
+                <button type="button" disabled={busy} className="control secondary" onClick={() => void resolve(item.id, 'keep_local')}>保留本机</button>
+              </div>
+              <div className="rounded-lg bg-blue-50 p-2.5 space-y-2">
+                <div className="text-xs text-blue-700">NAS 远端修改</div>
+                <div className="font-medium text-blue-950">{remoteText}</div>
+                <button type="button" disabled={busy} className="control secondary" onClick={() => void resolve(item.id, 'keep_remote')}>采用 NAS</button>
+              </div>
+            </div>
+          </section>
+        })}
       </div>
-      {error && <p role="alert" className="text-red-700">{error}</p>}
-      {!items && !error && <p>正在读取冲突…</p>}
-      {items?.map(item => {
-        const crop = item.local.face_crop_url || item.remote.face_crop_url
-        const photoName = item.local.photo_file_name || item.remote.photo_file_name
-        const localText = item.local.display_label || (typeof item.local.value === 'string' ? item.local.value : JSON.stringify(item.local.value))
-        const remoteText = item.remote.display_label || (typeof item.remote.value === 'string' ? item.remote.value : JSON.stringify(item.remote.value))
-        return <section key={item.id} className="border-t py-3 space-y-2 text-sm">
-          <div className="flex items-start gap-3">
-            {crop && <img src={crop} alt="" className="w-14 h-14 rounded-lg object-cover border border-gray-200 shrink-0" />}
-            <div className="min-w-0 flex-1 space-y-1">
-              <strong className="block">{item.summary}</strong>
-              {photoName && <span className="text-xs text-gray-500">涉及照片：{photoName}</span>}
-            </div>
-          </div>
-          <div className="grid grid-cols-2 gap-4 break-all">
-            <div className="rounded-lg bg-gray-50 p-2.5 space-y-2">
-              <div className="text-xs text-gray-500">本机修改</div>
-              <div className="font-medium text-gray-900">{localText}</div>
-              <button disabled={busy} className="control secondary" onClick={() => void resolve(item.id, 'keep_local')}>保留本机</button>
-            </div>
-            <div className="rounded-lg bg-blue-50 p-2.5 space-y-2">
-              <div className="text-xs text-blue-700">NAS 远端修改</div>
-              <div className="font-medium text-blue-950">{remoteText}</div>
-              <button disabled={busy} className="control secondary" onClick={() => void resolve(item.id, 'keep_remote')}>采用 NAS</button>
-            </div>
-          </div>
-        </section>
-      })}
-      {items?.length === 0 && <button disabled={busy} className="control primary" onClick={onContinue}>继续同步</button>}
+      <footer className="sheet-foot flex justify-end gap-2">
+        <button type="button" disabled={busy} className="control secondary" onClick={onClose}>关闭</button>
+        {items?.length === 0 && (
+          <button type="button" disabled={busy} className="control primary" onClick={onContinue}>继续同步</button>
+        )}
+      </footer>
     </div>
   </Sheet>
 }
@@ -939,12 +1015,29 @@ export function IssuesModal({root,readonly,busy:externalBusy=false,job,track,ref
     }
   }
   return <Sheet onClose={onClose}><div className="issue-sheet text-sm">
-    <header className="space-y-3">
+    <header className="sheet-head space-y-3">
       <h3 id="sheet-title">资料库健康 · 问题原片清单</h3>
       <div className="flex gap-2 flex-wrap">
         {!readonly && <>
           <button className="control primary" disabled={writeBusy} onClick={()=>act(()=>api.auditIssues().then(track))}>排查未入库/损坏原片</button>
           <button className="control" disabled={writeBusy||!data?.summary.open} onClick={()=>act(()=>api.retryIssues().then(track))}>重试待处理原片</button>
+          {status === 'open' && (data?.total ?? 0) > 0 && (
+            <button
+              className="control secondary"
+              disabled={writeBusy}
+              onClick={() => {
+                if (!window.confirm(`确认批量忽略当前筛选下的 ${data?.total ?? 0} 条待处理问题记录？`)) return
+                void act(async () => {
+                  const res = await api.ignoreFilteredIssues(category, q)
+                  setMsg(`已批量忽略 ${res.ignored} 条记录`)
+                  reload()
+                  await refresh()
+                })
+              }}
+            >
+              批量忽略当前筛选 ({data?.total})
+            </button>
+          )}
         </>}
         <button className="control" disabled={acting} title="导出此类别的全部状态" onClick={()=>act(()=>api.exportIssues(category))}>导出 CSV</button>
       </div>
@@ -960,7 +1053,7 @@ export function IssuesModal({root,readonly,busy:externalBusy=false,job,track,ref
       <p role="status">{jobRunning ? job?.message : job?.kind.endsWith('_issues') ? job.error||job.message : ''} {msg}</p>
       {jobRunning && job && <progress className="w-full" max={1} value={job.total?job.progress:undefined}/>}
     </header>
-    <section className="divide-y">
+    <section className="sheet-body divide-y">
       {data?.total===0 && <p className="py-10 text-center text-gray-500">当前筛选下没有问题原片</p>}
       {data?.items.map(row=><article key={row.id} className="py-4 space-y-2 break-all">
         <strong>{row.file_name}</strong> <span className="rounded bg-amber-50 text-amber-800 px-2">{issueLabels[row.category]||row.category}</span>
@@ -983,11 +1076,11 @@ export function IssuesModal({root,readonly,busy:externalBusy=false,job,track,ref
         </div>
       </article>)}
     </section>
-    <footer className="flex items-center gap-3">
+    <footer className="sheet-foot flex items-center gap-3">
       共 {data?.total??0} 项
-      <button disabled={!offset} onClick={()=>setOffset(offset-50)}>上一页</button>
-      <button disabled={offset+50>=(data?.total??0)} onClick={()=>setOffset(offset+50)}>下一页</button>
-      <button className="ml-auto" onClick={onClose}>关闭</button>
+      <button className="control secondary" disabled={!offset} onClick={()=>setOffset(offset-50)}>上一页</button>
+      <button className="control secondary" disabled={offset+50>=(data?.total??0)} onClick={()=>setOffset(offset+50)}>下一页</button>
+      <button className="control primary ml-auto" onClick={onClose}>关闭</button>
     </footer>
   </div></Sheet>
 }

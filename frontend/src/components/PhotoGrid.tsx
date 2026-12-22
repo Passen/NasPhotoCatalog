@@ -6,15 +6,18 @@ type GridProps = {
   selected:Set<string>
   pick:(i:number,range:boolean)=>void
   selectMode?: boolean
+  fillCrop?: boolean
+  dense?: boolean
   photos: PhotoSummary[]
   onOpen: (index: number) => void
   onReveal?: (photo: PhotoSummary) => void
 }
 
-export function PhotoGrid({ selected, pick, selectMode = false, photos, onOpen, onReveal }: GridProps) {
+export function PhotoGrid({ selected, pick, selectMode = false, fillCrop = false, dense = false, photos, onOpen, onReveal }: GridProps) {
   const grid=React.useRef<HTMLDivElement>(null)
-  const virtual=photos.length>200
-  const [windowRows,setRows]=React.useState({start:0,end:100,top:0,bottom:0})
+  const [brokenThumbs, setBrokenThumbs] = React.useState<Set<string>>(() => new Set())
+  const virtual=photos.length>80
+  const [windowRows,setRows]=React.useState({start:0,end:80,top:0,bottom:0})
   React.useLayoutEffect(()=>{
     if(!virtual) return
     const el=grid.current
@@ -46,10 +49,11 @@ export function PhotoGrid({ selected, pick, selectMode = false, photos, onOpen, 
     root.addEventListener('scroll',schedule)
     update()
     return ()=>{observer.disconnect();root.removeEventListener('scroll',schedule);cancelAnimationFrame(frame)}
-  },[virtual,photos.length])
+  },[virtual,photos.length,dense])
   const {start,end,top,bottom}=windowRows
+  const gridClass = ['photo-grid', selectMode ? 'select-mode' : '', dense ? 'dense' : ''].filter(Boolean).join(' ')
   return (
-    <div ref={grid} className={selectMode ? 'photo-grid select-mode' : 'photo-grid'} style={virtual?{paddingTop:top,paddingBottom:bottom,overflowAnchor:'none'}:undefined}>
+    <div ref={grid} className={gridClass} style={virtual?{paddingTop:top,paddingBottom:bottom,overflowAnchor:'none'}:{overflowAnchor:'none'}}>
       {(virtual?photos.slice(start,end):photos).map((photo, i) => {
         const index=virtual?start+i:i
         const people = photo.person_names.join('、')
@@ -74,13 +78,23 @@ export function PhotoGrid({ selected, pick, selectMode = false, photos, onOpen, 
                 }}
                 title={detail}
               >
-                <img
-                  src={photo.thumb_url}
-                  alt={photo.file_name}
-                  loading="lazy"
-                  decoding="async"
-                  className={photo.height > 0 && Math.abs(photo.width / photo.height - 1.5) > 0.08 ? 'uncropped' : ''}
-                />
+                {brokenThumbs.has(photo.id) ? (
+                  <div className="tile-img-fallback" aria-label={photo.file_name}>缩略图暂不可用</div>
+                ) : (
+                  <img
+                    src={photo.thumb_url}
+                    alt={photo.file_name}
+                    loading="lazy"
+                    decoding="async"
+                    className={fillCrop ? 'crop-top' : (photo.height > 0 && Math.abs(photo.width / photo.height - 1.5) > 0.08 ? 'uncropped' : '')}
+                    onError={() => setBrokenThumbs((prev) => {
+                      if (prev.has(photo.id)) return prev
+                      const next = new Set(prev)
+                      next.add(photo.id)
+                      return next
+                    })}
+                  />
+                )}
               </button>
               <button className="tile-check" role="checkbox" aria-checked={selected.has(photo.id)} aria-label={'选择 '+photo.file_name}
                 onClick={e=>{e.stopPropagation();pick(index,e.shiftKey)}}>{selected.has(photo.id)?'✓':''}</button>

@@ -119,6 +119,13 @@ const JobStatusBar = React.memo(function JobStatusBar({
 export default function App() {
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null)
   const [view, setView] = useState<'library' | 'people'>('library')
+  const [peopleMounted, setPeopleMounted] = useState(false)
+  useEffect(() => {
+    if (view === 'people') setPeopleMounted(true)
+  }, [view])
+  useEffect(() => {
+    setPeopleMounted(false)
+  }, [sysInfo?.library_stats.active_dir])
 
   const [photos, setPhotos] = useState<PhotoSummary[]>([])
   const [persons, setPersons] = useState<PersonOut[]>([])
@@ -161,6 +168,7 @@ export default function App() {
   const [deleting, setDeleting] = useState(false)
   const [exportErrors, setExportErrors] = useState<string[] | null>(null)
   const [peopleActivePersonId, setPeopleActivePersonId] = useState('')
+  const [exportPersonOverride, setExportPersonOverride] = useState('')
   const jobBusy = activeJob?.status === 'running' || activeJob?.status === 'queued'
   const jobWriting = jobBusy && !['export', 'audit_issues'].includes(activeJob?.kind ?? '')
   const blockReview = reader || transfer || (jobBusy && !['export', 'audit_issues', 'import', 'analyze'].includes(activeJob?.kind ?? ''))
@@ -272,11 +280,11 @@ export default function App() {
     const seen = new Set<string>()
     const hints: string[] = []
     for (const p of persons) {
-      if (hints.length >= 200) break
+      if (hints.length >= 1000) break
       if (p.name && !seen.has(p.name)) { seen.add(p.name); hints.push(p.name) }
     }
     for (const f of folders) {
-      if (hints.length >= 260) break
+      if (hints.length >= 1200) break
       const seg = f.path.split('/').pop() || f.path
       if (seg && !seen.has(seg)) { seen.add(seg); hints.push(seg) }
     }
@@ -311,6 +319,8 @@ export default function App() {
   const nextCursor = React.useRef<string | null>(null)
   const hasMoreRef = React.useRef(false)
   const loadedLimit = React.useRef(120)
+  const selectionResetSig = JSON.stringify([activeFolder, selectedPersonIds, selectedRoleTag, searchQuery, dateFrom, dateTo, onlyRaw, personMode])
+  const prevSelectionResetSig = React.useRef(selectionResetSig)
   const filterSig = JSON.stringify([activeFolder, selectedPersonIds, selectedRoleTag, searchQuery, sortOrder, dateFrom, dateTo, onlyRaw, personMode])
   const fetchSig = filterSig + '|' + revision
 
@@ -352,9 +362,12 @@ export default function App() {
     setViewerId('')
     setPhotos([])
     setTotal(0)
-    setCheckedPhotoIds([])
+    if (prevSelectionResetSig.current !== selectionResetSig) {
+      prevSelectionResetSig.current = selectionResetSig
+      setCheckedPhotoIds([])
+    }
     if (role) setLoadingPhotos(true)
-  }, [filterSig])
+  }, [filterSig, selectionResetSig])
 
   const loadPhotos = useCallback(async (offset = 0, sig = '') => {
     if (offset && !hasMoreRef.current) return
@@ -377,7 +390,7 @@ export default function App() {
           q: searchQuery,
           sort: sortOrder, dateFrom, dateTo, onlyRaw, personMode, limit,
           offset: cursor ? undefined : offset,
-          cursor: cursor ?? undefined, include_total: !offset,
+          cursor: cursor ?? undefined, include_total: !offset, include_faces: false,
         },
         signal,
       )
@@ -502,7 +515,7 @@ export default function App() {
       )}
       <button type="button" disabled={progress.cancelled || progress.phase === 'commit' || progress.cancellable === false}
         onClick={() => void (syncMode === 'v3' ? api.cancelSync() : api.cancelCatalogTransfer()).catch(e => showToast(e.message))}>
-        {syncMode === 'v3' ? '取消同步' : '取消传输'}
+        {syncMode === 'v3' || progress.action === 'sync' ? '取消同步' : '取消传输'}
       </button>
     </div>
   )
@@ -687,6 +700,30 @@ export default function App() {
     setSelectedPersonIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]))
   }, [visualExit])
 
+  const clearAllLibraryFilters = useCallback(() => {
+    visualExit()
+    setActiveFolder('')
+    setSelectedPersonIds([])
+    setSelectedRoleTag('')
+    setSearchInput('')
+    setSearchQuery('')
+    setDateFrom('')
+    setDateTo('')
+    setOnlyRaw(false)
+  }, [visualExit])
+
+  const findSimilarFromPhoto = useCallback(async (photo: PhotoSummary) => {
+    try {
+      const resp = await fetch(photo.thumb_url)
+      if (!resp.ok) throw new Error('无法读取该照片缩略图')
+      const blob = await resp.blob()
+      const file = new File([blob], `${photo.id}.webp`, { type: blob.type || 'image/webp' })
+      setViewerId('')
+      await visual.run(file)
+    } catch (e: any) {
+      showToast(e.message || '启动相似画面搜索失败')
+    }
+  }, [visual, showToast])
   const selectCategory = useCallback((roleTag: string) => {
     const wasVisual = Boolean(visualResultRef.current)
     visualExit()
@@ -700,11 +737,14 @@ export default function App() {
     [visual.result],
   )
   const exportSelectedPersonIds = useMemo(
-    () => (view === 'library' && !visual.result
-      ? selectedPersonIds
-      : (view === 'people' && peopleActivePersonId ? [peopleActivePersonId] : [])),
-    [view, visual.result, selectedPersonIds, peopleActivePersonId],
+    () => (exportPersonOverride
+      ? [exportPersonOverride]
+      : (view === 'library' && !visual.result
+        ? selectedPersonIds
+        : (view === 'people' && peopleActivePersonId ? [peopleActivePersonId] : []))),
+    [exportPersonOverride, view, visual.result, selectedPersonIds, peopleActivePersonId],
   )
+  const peopleExportBlocked = view === 'people' && !peopleActivePersonId
   const selectedPersonsList = useMemo(
     () => persons.filter((p) => selectedPersonIds.includes(p.id)),
     [persons, selectedPersonIds],
@@ -956,12 +996,15 @@ export default function App() {
               {publisher && pending > 0 && <span title="待同步操作" className="rounded-full bg-blue-100 text-blue-800 px-2 text-xs">{pending}</span>}
             </button>
             <button
-              disabled={jobBusy || transfer || visual.result?.total === 0}
-              title={view === 'people' && peopleActivePersonId
-                ? `导出「${persons.find(p => p.id === peopleActivePersonId)?.name ?? ''}」的原片`
-                : undefined}
+              disabled={jobBusy || transfer || visual.result?.total === 0 || peopleExportBlocked}
+              title={peopleExportBlocked
+                ? '请先在人物墙点选某人或在「核对与纠错」中选中人物后再导出'
+                : (view === 'people' && peopleActivePersonId
+                  ? `导出「${persons.find(p => p.id === peopleActivePersonId)?.name ?? ''}」的原片`
+                  : undefined)}
               onClick={() => {
                 setExportTarget(null)
+                setExportPersonOverride('')
                 if (view === 'library' && !visual.result && checkedPhotoIds.length > 0) {
                   setPhotoIds(checkedPhotoIds)
                 }
@@ -1011,81 +1054,115 @@ export default function App() {
             onSyncExisting={async () => { await syncNow() }}
           />
         )}
-        {view === 'library' && !setup && (
-          <LibraryView
-            selectionKey={JSON.stringify([activeFolder,selectedPersonIds,selectedRoleTag,searchQuery,dateFrom,dateTo,onlyRaw,personMode,sortOrder,visualResultIds])}
-            canClear={allowPaste && !visual.open}
-            selectedIds={checkedPhotoIds}
-            onSelectionChange={setCheckedPhotoIds}
-            onExportIds={ids=>{setPhotoIds(ids);setShowExport(true)}}
-            scrollTopRef={libraryScrollRef}
-            filters={{sortOrder,setSortOrder,dateFrom,setDateFrom,dateTo,setDateTo,onlyRaw,setOnlyRaw,personMode,setPersonMode}}
-            publisher={publisher}
-            reader={reader}
-            total={visual.result?.total ?? total}
-            hasMore={!visual.result && hasMore}
-            loadingPhotos={!visual.result && loadingPhotos}
-            loadingMore={loadingMore}
-            onMore={async () => {
-              if (moreInFlightRef.current) return
-              moreInFlightRef.current = true
-              setLoadingMore(true)
-              try { await loadPhotos(photos.length) }
-              catch (e: any) { showToast(e.message) }
-              finally {
-                moreInFlightRef.current = false
-                setLoadingMore(false)
-              }
-            }}
-            photos={shown}
-            hasPhotos={Boolean(sysInfo?.library_stats.photo_count)}
-            banner={visual.result && <VisualBanner search={visual} folder={activeFolder} />}
-            activeFolder={activeFolder}
-            selectedPersons={selectedPersonsList}
-            selectedRoleTag={visual.result ? '' : selectedRoleTag}
-            pendingAnalysisCount={sysInfo?.library_stats.pending_analysis_count ?? 0}
-            jobBusy={jobBusy || transfer}
-            onClearPersons={() => setSelectedPersonIds([])}
-            onClearRoleTag={() => setSelectedRoleTag('')}
-            onAnalyzePending={handleAnalyzePending}
-            onReveal={(photo) => void handleRevealPhoto(photo.id, photo.file_name)}
-            onOpenReview={changeViewer}
-            onOpenImport={() => startScan().catch((e) => showToast(e.message))}
-          />
+        {!setup && (
+          <div className={view === 'library' ? 'view-panel' : 'view-hidden'}>
+            <LibraryView
+              selectionKey={JSON.stringify([activeFolder,selectedPersonIds,selectedRoleTag,searchQuery,dateFrom,dateTo,onlyRaw,personMode,visualResultIds])}
+              searchQuery={visual.result ? '' : searchQuery}
+              canClear={allowPaste && !visual.open}
+              selectedIds={checkedPhotoIds}
+              onSelectionChange={setCheckedPhotoIds}
+              onExportIds={ids=>{setPhotoIds(ids);setShowExport(true)}}
+              scrollTopRef={libraryScrollRef}
+              filters={{sortOrder,setSortOrder,dateFrom,setDateFrom,dateTo,setDateTo,onlyRaw,setOnlyRaw,personMode,setPersonMode}}
+              publisher={publisher}
+              reader={reader}
+              total={visual.result?.total ?? total}
+              hasMore={!visual.result && hasMore}
+              loadingPhotos={!visual.result && loadingPhotos}
+              loadingMore={loadingMore}
+              onMore={async () => {
+                if (moreInFlightRef.current) return
+                moreInFlightRef.current = true
+                setLoadingMore(true)
+                try { await loadPhotos(photos.length) }
+                catch (e: any) { showToast(e.message) }
+                finally {
+                  moreInFlightRef.current = false
+                  setLoadingMore(false)
+                }
+              }}
+              photos={shown}
+              hasPhotos={Boolean(sysInfo?.library_stats.photo_count)}
+              banner={visual.result && <VisualBanner search={visual} folder={activeFolder} />}
+              activeFolder={activeFolder}
+              selectedPersons={selectedPersonsList}
+              selectedRoleTag={visual.result ? '' : selectedRoleTag}
+              pendingAnalysisCount={sysInfo?.library_stats.pending_analysis_count ?? 0}
+              jobBusy={jobBusy || transfer}
+              onClearPersons={() => setSelectedPersonIds([])}
+              onRemovePerson={(id) => setSelectedPersonIds((prev) => prev.filter((item) => item !== id))}
+              onClearRoleTag={() => setSelectedRoleTag('')}
+              onClearSearch={() => { setSearchInput(''); setSearchQuery('') }}
+              onClearFolder={() => setActiveFolder('')}
+              onClearAllFilters={clearAllLibraryFilters}
+              onAnalyzePending={handleAnalyzePending}
+              onReveal={(photo) => void handleRevealPhoto(photo.id, photo.file_name)}
+              onOpenReview={changeViewer}
+              onOpenImport={() => startScan().catch((e) => showToast(e.message))}
+            />
+          </div>
         )}
 
-        {view === 'people' && (
-          <PeopleStudio key={sysInfo?.library_stats.active_dir} reviewRevision={revision}
-            onPreviewPhotoId={id=>api.getPhoto(id).then(p=>{setSnapshot([p]);setViewerId(p.id)}).catch(e=>showToast(e.message))}
-            learningStatus={learningStatus}
-            onLearningStatusChange={setLearningStatus}
-            onActivePersonChange={setPeopleActivePersonId}
-            onPeopleUpdated={onPeopleUpdated}
-            readerOnly={reader}
-            blockReview={blockReview}
-            blockStructural={blockStructural}
-            persons={persons}
-            stats={peopleStats}
-            onRefresh={async () => { await Promise.all([loadPeople(), loadSystem(false)]); refreshView() }}
-            onViewPersonPhotos={(pid) => {
-              setActiveFolder('')
-              visual.exit()
-              setSearchInput('')
-              setSearchQuery('')
-              setSelectedRoleTag('')
-              setSelectedPersonIds([pid])
-              refreshView()
-              setView('library')
-            }}
-            onRevealPhoto={(photoId, fileName) => void handleRevealPhoto(photoId, fileName)}
-            onToast={showToast}
-          />
+        {peopleMounted && (
+          <div className={view === 'people' ? 'view-panel' : 'view-hidden'}>
+            <PeopleStudio
+              key={sysInfo?.library_stats.active_dir}
+              active={view === 'people'}
+              reviewRevision={revision}
+              onPreviewPhotoId={id=>api.getPhoto(id).then(p=>{setSnapshot([p]);setViewerId(p.id)}).catch(e=>showToast(e.message))}
+              learningStatus={learningStatus}
+              onLearningStatusChange={setLearningStatus}
+              onActivePersonChange={setPeopleActivePersonId}
+              onExportPerson={(pid) => {
+                setExportTarget(null)
+                setPhotoIds(undefined)
+                setExportPersonOverride(pid)
+                setShowExport(true)
+              }}
+              onJumpFolder={(folder) => {
+                visual.exit()
+                setSelectedPersonIds([])
+                setSelectedRoleTag('')
+                setSearchInput('')
+                setSearchQuery('')
+                setDateFrom('')
+                setDateTo('')
+                setOnlyRaw(false)
+                setActiveFolder(folder)
+                setView('library')
+              }}
+              onPeopleUpdated={onPeopleUpdated}
+              readerOnly={reader}
+              blockReview={blockReview}
+              blockStructural={blockStructural}
+              persons={persons}
+              stats={peopleStats}
+              onRefresh={async () => { await Promise.all([loadPeople(), loadSystem(false)]); refreshView() }}
+              onViewPersonPhotos={(pid) => {
+                setActiveFolder('')
+                visual.exit()
+                setSearchInput('')
+                setSearchQuery('')
+                setSelectedRoleTag('')
+                setDateFrom('')
+                setDateTo('')
+                setOnlyRaw(false)
+                setSelectedPersonIds([pid])
+                refreshView()
+                setView('library')
+              }}
+              onRevealPhoto={(photoId, fileName) => void handleRevealPhoto(photoId, fileName)}
+              onToast={showToast}
+            />
+          </div>
         )}
 
         {viewerIndex >= 0 && (
           <NasPhotoViewer
             readOnly={blockReview}
             exportDisabled={jobBusy || transfer}
+            photoRoot={sysInfo?.settings.photo_root ?? ''}
             photos={viewerPhotos}
             index={viewerIndex}
             total={view === 'library' && !visual.result ? total : viewerPhotos.length}
@@ -1111,6 +1188,18 @@ export default function App() {
             onClose={() => setViewerId('')}
             onReveal={(photo) => void handleRevealPhoto(photo.id, photo.file_name)}
             onExport={(photo) => { setExportTarget(photo); setShowExport(true) }}
+            onFindSimilar={(photo) => void findSimilarFromPhoto(photo)}
+            onSelectPerson={(pid) => {
+              setViewerId('')
+              visual.exit()
+              setActiveFolder('')
+              setSelectedRoleTag('')
+              setDateFrom('')
+              setDateTo('')
+              setOnlyRaw(false)
+              setSelectedPersonIds([pid])
+              setView('library')
+            }}
             onPhotoUpdated={(updated) => {
               if (viewRef.current === 'people') {
                 lastFetchedSig.current = ''
@@ -1128,7 +1217,7 @@ export default function App() {
         {toast && floatingToast && (
           <div
             role="status"
-            className={`fixed z-50 ${checkedPhotoIds.length > 0 && viewerIndex < 0 ? 'bottom-24' : 'bottom-12'} left-1/2 -translate-x-1/2 max-w-[85vw] bg-white text-sm px-4 py-2 rounded-lg shadow-lg`}
+            className={`fixed z-50 ${checkedPhotoIds.length > 0 && viewerIndex < 0 ? 'bottom-24' : 'bottom-12'} left-1/2 -translate-x-1/2 max-w-[85vw] bg-white border border-blue-100 text-sm px-4 py-2 rounded-lg shadow-lg`}
           >
             {toastContent}
           </div>
@@ -1215,17 +1304,17 @@ export default function App() {
       )}
       {showExport && (
         <ExportModal
-          photoIds={photoIds}
-          {...(view === 'library' ? { dateFrom, dateTo, personMode, onlyRaw } : {})}
-          folder={view === 'library' && !visual.result ? activeFolder : ''}
-          single={exportTarget}
-          resultIds={visualResultIds}
-          query={view === 'library' && !visual.result ? searchQuery : ''}
-          roleTag={view === 'library' && !visual.result ? selectedRoleTag : ''}
+          photoIds={exportPersonOverride ? undefined : photoIds}
+          {...(view === 'library' && !exportPersonOverride ? { dateFrom, dateTo, personMode, onlyRaw } : {})}
+          folder={view === 'library' && !visual.result && !exportPersonOverride ? activeFolder : ''}
+          single={exportPersonOverride ? null : exportTarget}
+          resultIds={exportPersonOverride ? undefined : visualResultIds}
+          query={view === 'library' && !visual.result && !exportPersonOverride ? searchQuery : ''}
+          roleTag={view === 'library' && !visual.result && !exportPersonOverride ? selectedRoleTag : ''}
           selectedPersonIds={exportSelectedPersonIds}
           persons={persons}
           libraryTotal={sysInfo?.library_stats.photo_count}
-          onClose={() => { setPhotoIds(undefined); setShowExport(false); setExportTarget(null) }}
+          onClose={() => { setPhotoIds(undefined); setExportPersonOverride(''); setShowExport(false); setExportTarget(null) }}
           onJobStarted={trackJob}
         />
       )}
@@ -1249,11 +1338,22 @@ export default function App() {
           onPublish={() => { setShowSettings(false); void transferIndex(false, false) }}
           sysInfo={sysInfo}
           onClose={() => setShowSettings(false)}
-          onSaved={async () => {
+          onSaved={async (opts) => {
             visual.exit()
             refreshView()
             await Promise.all([loadSystem(true), loadPeople()])
-            showToast('设置已保存')
+            if (opts?.clusterEpsChanged) {
+              showToast('设置已保存（聚类宽松度已更新）', {
+                label: '立即按新阈值重聚未命名组',
+                onClick: async () => {
+                  await api.retrainFaces({ background: true, recluster: true })
+                  await onPeopleUpdated()
+                  showToast('已启动按新阈值重新聚类，完成后自动刷新')
+                },
+              })
+            } else {
+              showToast('设置已保存')
+            }
           }}
         />
       )}

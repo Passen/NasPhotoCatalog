@@ -201,12 +201,19 @@ def _dir_mtime_ns(library: Path) -> int:
 
 
 def _mask_pack(pack, allowed_ids: set[str]):
-    thumbs, ph, dh, vectors = pack
-    idx = [i for i, t in enumerate(thumbs) if t.pid in allowed_ids]
+    pids, rels, stamps, ph, dh, vectors = pack
+    idx = [i for i, pid in enumerate(pids) if pid in allowed_ids]
     if not idx:
         return None
     arr = np.asarray(idx, dtype=np.intp)
-    return [thumbs[i] for i in idx], ph[arr], dh[arr], vectors[arr]
+    return (
+        tuple(pids[i] for i in idx),
+        tuple(rels[i] for i in idx),
+        tuple(stamps[i] for i in idx),
+        ph[arr],
+        dh[arr],
+        vectors[arr],
+    )
 
 
 def _candidates(db: Database, reader: bool, folder: str, people: str):
@@ -216,12 +223,12 @@ def _candidates(db: Database, reader: bool, folder: str, people: str):
         conditions.append("p.id IN (SELECT photo_id FROM faces WHERE person_id=? AND is_background=0)")
         params.append(person)
 
-    token = db.data_token()
+    token = db.photo_data_token()
     dir_mtime = _dir_mtime_ns(db.library_dir)
     full_entry = db.visual_cache.get("full")
 
-    # Fast path 1: Reuse the single cached full-library matrix!
-    # On large libraries (>= 1000 photos), validate with O(1) directory mtime + data_token (ZERO 130k scandir!).
+    # Fast path 1: Reuse the single cached full-library float16 matrix!
+    # Bound to photo_data_token() so daily face naming/retraining NEVER invalidates visual cache.
     if full_entry and full_entry["token"] == token and full_entry["reader"] == reader:
         full_count = len(full_entry["pack"][0])
         full_valid = (
@@ -293,15 +300,18 @@ def _candidates(db: Database, reader: bool, folder: str, people: str):
             available.extend((*t, *parts) for t, *parts in batch)
     if not available:
         return None
-    thumbs = [Thumb(*row[:3]) for row in available]
+    pids = tuple(row[0] for row in available)
+    rels = tuple(row[1] for row in available)
+    stamps = tuple(row[2] for row in available)
     ph, dh, vectors = (np.frombuffer(b"".join(row[i] for row in available), dtype).reshape(len(available), -1)
                        for i, dtype in enumerate(("u1", "u1", "<f2"), 3))
-    result = thumbs, ph, dh, vectors.astype(np.float32)
+    # Keep vectors as float16 in RAM (~44 MB vs ~87 MB float32 at 130k photos) and avoid 130k Thumb NamedTuples.
+    result = pids, rels, stamps, ph, dh, vectors
     # Retain ONLY ONE single full-library feature matrix in memory (prevents 4x RAM duplication!).
     if not scoped and len(available) == len(rows):
         db.visual_cache.clear()
         db.visual_cache["full"] = {
-            "token": db.data_token(),
+            "token": db.photo_data_token(),
             "reader": reader,
             "dir_mtime": _dir_mtime_ns(db.library_dir),
             "inventory": inventory if len(available) < 1000 else None,
@@ -313,9 +323,14 @@ def _candidates(db: Database, reader: bool, folder: str, people: str):
 def _coarse(queries, ph, dh, vectors):
     # Rows correspond to 0/90/270 degrees. Keep only the best orientation per id.
     query = [signature(img) for img in queries]
-    qvec = np.frombuffer(b"".join(r[2] for r in query), "<f2").reshape(len(query), -1)
-    # Avoid spinning up a BLAS worker team for just three rows.
-    scores = np.einsum("ik,jk->ij", qvec.astype(np.float32), vectors)
+    qvec = np.frombuffer(b"".join(r[2] for r in query), "<f2").reshape(len(query), -1).astype(np.float32)
+    n = len(vectors)
+    scores = np.empty((len(query), n), dtype=np.float32)
+    # Chunked float16 -> float32 upcast keeps peak scratch memory tiny (< 11 MB) with identical float32 accuracy.
+    chunk_sz = 16384
+    for start in range(0, n, chunk_sz):
+        end = min(n, start + chunk_sz)
+        scores[:, start:end] = np.einsum("ik,jk->ij", qvec, vectors[start:end].astype(np.float32))
     scores *= .52
     for i, (qp, qd, _) in enumerate(query):
         hp = _POP[ph ^ np.frombuffer(qp, "u1")].sum(axis=1)
@@ -375,7 +390,7 @@ def search(db: Database, reader: bool, stream, *, folder="", person_ids="", limi
         candidates = _candidates(db, reader, folder, person_ids)
     if not candidates:
         return 0, []
-    candidates, ph, dh, vectors = candidates
+    pids, rels, stamps, ph, dh, vectors = candidates
     scores, rotations = _coarse(queries, ph, dh, vectors)
     k = max(limit, TOP_K)
     if len(scores) > k * 2:
@@ -389,7 +404,7 @@ def search(db: Database, reader: bool, stream, *, folder="", person_ids="", limi
     details = [_detail(image) for image in queries]
 
     def rank(i):
-        thumb = candidates[i]
+        thumb = Thumb(pids[i], rels[i], stamps[i])
         image = _read(db, thumb, reader)
         if image is not None:
             score = _refine(details[rotations[i]], _detail(image), float(scores[i]))
@@ -398,4 +413,4 @@ def search(db: Database, reader: bool, stream, *, folder="", person_ids="", limi
 
     matches = [match for match in _POOL.map(rank, best) if match]
     matches.sort(key=lambda m: (-m[1], m[0]))
-    return len(candidates), matches[:limit]
+    return len(pids), matches[:limit]

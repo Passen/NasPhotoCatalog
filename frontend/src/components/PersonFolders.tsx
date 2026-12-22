@@ -1,8 +1,10 @@
 import React, { useDeferredValue, useEffect, useMemo, useState } from 'react'
-import { ChevronDown, ChevronRight, Folder, FolderInput, FolderOpen, Images } from 'lucide-react'
+import { ChevronDown, ChevronRight, Folder, FolderInput, FolderOpen, Images, Pencil } from 'lucide-react'
 import { api } from '../api'
 import type { PersonOut } from '../types'
 import { Sheet } from './Modals'
+import { AvatarImg } from './AvatarImg'
+import { matchPersonText } from '../utils/pinyin'
 
 const uncategorized = '未分类'
 const category = (p: PersonOut) => p.role_tag?.trim() || uncategorized
@@ -32,6 +34,9 @@ export const PersonFolders = React.memo(function PersonFolders({
   const [error, setError] = useState('')
   const [draggingId, setDraggingId] = useState('')
   const [target, setTarget] = useState('')
+  const [renamingTag, setRenamingTag] = useState('')
+  const [renameValue, setRenameValue] = useState('')
+  const [renameError, setRenameError] = useState('')
   const moving = useMemo(() => (movingId ? people.find(p => p.id === movingId) : undefined), [movingId, people])
   const dragging = useMemo(() => (draggingId ? people.find(p => p.id === draggingId) : undefined), [draggingId, people])
   useEffect(() => {
@@ -58,7 +63,6 @@ export const PersonFolders = React.memo(function PersonFolders({
       await api.updatePerson(p.id, { role_tag: tag === uncategorized ? '' : tag, expected_role_tag: p.role_tag || '' })
       setMovingId('')
       setCollapsed(was => { const next = new Set(was); next.delete(tag); return next })
-      search('')
       notify('已将「' + p.name + '」移至「' + tag + '」')
       try { await updated() } catch { notify('分类已保存，刷新列表失败，请检查本机服务') }
     } catch (e: any) {
@@ -72,9 +76,26 @@ export const PersonFolders = React.memo(function PersonFolders({
     {readOnly ? '同步后可按姓名查找。' : '在「人物」中为照片里的人命名。'}
   </p></div>
 
+  const submitRenameCategory = async () => {
+    const nextTag = renameValue.trim()
+    if (!editable || saving || !renamingTag || nextTag === renamingTag) return
+    setSaving(true)
+    setRenameError('')
+    try {
+      const res = await api.renameCategory(renamingTag, nextTag)
+      setRenamingTag('')
+      notify(`已将分类「${renamingTag}」重命名为「${nextTag || uncategorized}」（更新 ${res.updated} 人）`)
+      try { await updated() } catch { notify('分类已重命名，刷新列表失败，请检查本机服务') }
+    } catch (e: any) {
+      setRenameError(e.message || '重命名分类失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
   const folders = groups.map(([tag, members]) => {
-    const all = !term || tag.toLowerCase().includes(term)
-    const matched = all ? members : members.filter(p => p.name.toLowerCase().includes(term))
+    const all = !term || matchPersonText(tag, '', term) > 0
+    const matched = all ? members : members.filter(p => matchPersonText(p.name, p.role_tag, term) > 0)
     if (term && !matched.length) return null
     const opened = !!term || !collapsed.has(tag)
     const Icon = opened ? FolderOpen : Folder
@@ -108,6 +129,17 @@ export const PersonFolders = React.memo(function PersonFolders({
           <Arrow className="fold-arrow" /><Icon /><span>{tag}</span>
           <small>{activeCount ? activeCount + '/' : ''}{matched.length} 人</small>
         </button>
+        {editable && tag !== uncategorized && members.length > 0 && (
+          <button
+            type="button"
+            className="person-move"
+            title={'重命名分类「' + tag + '」'}
+            aria-label={'重命名分类 ' + tag}
+            onClick={() => { setRenamingTag(tag); setRenameValue(tag); setRenameError('') }}
+          >
+            <Pencil />
+          </button>
+        )}
         {matched.length > 0 && <button type="button" className="folder-pick"
           aria-pressed={selectedRoleTag === roleParam}
           title={'查看「' + tag + '」分类下全部人物的照片'}
@@ -124,7 +156,7 @@ export const PersonFolders = React.memo(function PersonFolders({
             }}
             onDragEnd={() => { setDraggingId(''); setTarget('') }}
             onClick={() => select(p.id)}>
-            {p.cover_url ? <img src={p.cover_url} loading="lazy" decoding="async" draggable={false} alt="" /> : <i>{p.name[0]}</i>}
+            <AvatarImg src={p.cover_url} name={p.name} inlineIcon loading="lazy" decoding="async" draggable={false} alt="" />
             <span>{p.name}</span><small>{p.photo_count}</small>
           </button>
           {editable && <button type="button" disabled={saving} className="person-move"
@@ -158,6 +190,23 @@ export const PersonFolders = React.memo(function PersonFolders({
           <button type="button" className="control secondary" disabled={saving} onClick={() => setMovingId('')}>取消</button>
           <button className="control primary" disabled={saving || !editable || (destination.trim() || uncategorized) === category(moving)}>
             {saving ? '保存中…' : '确认移动'}
+          </button>
+        </footer>
+      </form>
+    </Sheet>}
+    {renamingTag && <Sheet onClose={() => { if (!saving) setRenamingTag('') }}>
+      <form className="folder-dialog" onSubmit={e => { e.preventDefault(); void submitRenameCategory() }}>
+        <h3 id="sheet-title">重命名人物分类</h3>
+        <p className="mb-3 text-sm text-gray-500">将「{renamingTag}」下的所有人物统一更改为新分类名称（留空则移入未分类）。</p>
+        <label className="block text-sm">新分类名称
+          <input className="mt-2 block w-full" value={renameValue} placeholder="例如 高三教师（留空即未分类）" autoFocus
+            onFocus={e => e.target.select()} onChange={e => setRenameValue(e.target.value)} />
+        </label>
+        {renameError && <p role="alert" className="text-red-700 text-sm mt-2">{renameError}</p>}
+        <footer className="flex gap-2 justify-end">
+          <button type="button" className="control secondary" disabled={saving} onClick={() => setRenamingTag('')}>取消</button>
+          <button className="control primary" disabled={saving || !editable || renameValue.trim() === renamingTag}>
+            {saving ? '保存中…' : '确认重命名'}
           </button>
         </footer>
       </form>

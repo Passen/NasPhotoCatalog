@@ -210,7 +210,7 @@ class ActiveFaceLearner:
         manual_rows = self.db.fetchall(
             f"""
             SELECT f.id, f.photo_id, f.embedding, f.embedding_dim, f.person_id
-            FROM faces f {vis_join}
+            FROM faces f INDEXED BY idx_faces_bg_source_cluster {vis_join}
             WHERE f.is_background=0 AND f.assignment_source='manual'
               AND f.embedding IS NOT NULL AND f.embedding_dim > 0
             ORDER BY f.rowid
@@ -286,7 +286,7 @@ class ActiveFaceLearner:
         # Also capture manual (photo_id, person_id) pairs for manual faces without embeddings
         if persons:
             for r in self.db.fetchall(
-                f"SELECT f.photo_id, f.person_id FROM faces f {vis_join} WHERE f.is_background=0 AND f.assignment_source='manual' AND f.person_id IS NOT NULL AND (f.embedding IS NULL OR f.embedding_dim IS NULL OR f.embedding_dim<=0)"
+                f"SELECT f.photo_id, f.person_id FROM faces f INDEXED BY idx_faces_bg_source_cluster {vis_join} WHERE f.is_background=0 AND f.assignment_source='manual' AND f.person_id IS NOT NULL AND (f.embedding IS NULL OR f.embedding_dim IS NULL OR f.embedding_dim<=0)"
             ):
                 manual_pairs.add((r["photo_id"], r["person_id"]))
 
@@ -362,11 +362,18 @@ class ActiveFaceLearner:
             if pid in positions:
                 forbidden[fid].append(positions[pid])
 
-        proto_matrix = np.vstack(list(prototypes.values())) if known_pids else None
+        proto_matrix = np.vstack(list(prototypes.values())).astype(np.float32, copy=False) if known_pids else None
         proto_starts = np.cumsum([0] + [len(prototypes[p]) for p in known_pids[:-1]]) if known_pids else None
         clf_columns = [clf_classes.index(p) for p in known_pids] if (clf is not None and known_pids) else []
+        clf_w: np.ndarray | None = None
+        clf_b: np.ndarray | None = None
+        clf_binary = False
+        if clf is not None and known_pids:
+            clf_w = np.asarray(clf.coef_, dtype=np.float32)
+            clf_b = np.asarray(clf.intercept_, dtype=np.float32)
+            clf_binary = clf_w.shape[0] == 1
         negatives = [
-            (i, np.vstack(rejected_vecs_by_person[p]))
+            (i, np.vstack(rejected_vecs_by_person[p]).astype(np.float32, copy=False))
             for i, p in enumerate(known_pids)
             if rejected_vecs_by_person.get(p)
         ]
@@ -382,26 +389,23 @@ class ActiveFaceLearner:
         need_cluster_photos: list[str] = []
         need_cluster_ids: list[str] = []
         need_cluster_old: list[tuple[Any, ...]] = []
-        need_cluster_vecs: list[np.ndarray] = []
+        need_cluster_blocks: list[np.ndarray] = []
         # Pre-collect one highest-salience unit vector per existing unassigned cluster during the
         # single streaming pass, eliminating ~81k random BLOB seeks into the faces table later!
         rep_cache: dict[int, tuple[float, str, np.ndarray]] = {}
 
-        def _track_rep(row: dict[str, Any], vec: np.ndarray) -> None:
-            if recluster_all:
-                return
-            cid = row["cluster_id"]
-            if cid is None or row["assignment_source"] != "unassigned":
+        def _track_rep_tuple(cid: Any, source: str, sal_v: Any, fid_s: str, vec: np.ndarray) -> None:
+            if recluster_all or cid is None or source != "unassigned":
                 return
             cid_i = int(cid)
-            sal = float(row["salience_score"] or 0.0)
-            fid_s = str(row["id"])
+            sal = float(sal_v or 0.0)
             cur = rep_cache.get(cid_i)
             if cur is None or sal > cur[0] or (sal == cur[0] and fid_s < cur[1]):
                 rep_cache[cid_i] = (sal, fid_s, vec)
 
-        # Stream SQL on read-only connection so writer lock is never held during scans
+        # Stream SQL on read-only connection using raw tuples (zero 400k dict allocations)
         last_rowid = 0
+        expected_blob_len = main_dim * 4
         stream_sql = (
             f"""
             SELECT f.rowid AS _rid, f.id, f.photo_id, f.embedding, f.embedding_dim,
@@ -415,68 +419,101 @@ class ActiveFaceLearner:
             """
         )
 
+        def _fetch_chunk(rid: int) -> list[tuple[Any, ...]]:
+            def _q(conn):
+                cur = conn.cursor()
+                cur.row_factory = None
+                return cur.execute(stream_sql, (rid, batch_size)).fetchall()
+            return self.db.read_query(_q)
+
         while True:
             if cancel_ev is not None and cancel_ev.is_set():
                 return {"cancelled": True, "changed_faces": 0}
-            chunk = self.db.fetchall(stream_sql, (last_rowid, batch_size))
+            chunk = _fetch_chunk(last_rowid)
             if not chunk:
                 break
-            last_rowid = int(chunk[-1]["_rid"])
+            last_rowid = int(chunk[-1][0])
 
-            valid_rows: list[dict[str, Any]] = []
-            valid_vecs: list[np.ndarray] = []
+            # Tuple indices: 0:rowid, 1:id, 2:photo_id, 3:embedding, 4:embedding_dim,
+            # 5:person_id, 6:source, 7:det_score, 8:sharpness, 9:salience_score,
+            # 10:yaw, 11:w, 12:h, 13:suggested_person_id, 14:cluster_id, 15:confidence
+            cand_rows: list[tuple[Any, ...]] = []
+            cand_blobs: list[bytes] = []
             for r in chunk:
-                # Skip still-valid manual rows (already counted in valid_manual_count)
-                if r["assignment_source"] == "manual":
+                source = r[6]
+                if source == "manual":
                     continue
-                if int(r["embedding_dim"]) != main_dim:
-                    if r["assignment_source"] in ("auto", "suggested"):
-                        updates.append((None, None, None, "unassigned", 0.0, r["id"],
-                                        r["person_id"], r["suggested_person_id"], r["cluster_id"], r["assignment_source"]))
-                        if r["person_id"]:
-                            affected_person_ids.add(r["person_id"])
+                blob = r[3]
+                if int(r[4]) != main_dim or not blob or len(blob) != expected_blob_len:
+                    if source in ("auto", "suggested"):
+                        updates.append((None, None, None, "unassigned", 0.0, r[1], r[5], r[13], r[14], source))
+                        if r[5]:
+                            affected_person_ids.add(r[5])
                     continue
-                vec = _decode_unit_vec(r["embedding"], main_dim)
-                if vec is None:
-                    if r["assignment_source"] in ("auto", "suggested"):
-                        updates.append((None, None, None, "unassigned", 0.0, r["id"],
-                                        r["person_id"], r["suggested_person_id"], r["cluster_id"], r["assignment_source"]))
-                        if r["person_id"]:
-                            affected_person_ids.add(r["person_id"])
-                    continue
-                total_fg_faces += 1
-                valid_rows.append(r)
-                valid_vecs.append(vec)
+                cand_rows.append(r)
+                cand_blobs.append(blob)
 
-            if not valid_rows:
+            if not cand_rows:
                 continue
+
+            # Vectorized batch decode + L2 normalization for all rows in this chunk
+            raw_mat = np.frombuffer(b"".join(cand_blobs), dtype=np.float32).reshape(len(cand_rows), main_dim)
+            norms = np.linalg.norm(raw_mat, axis=1)
+            good_mask = np.isfinite(norms) & (norms >= 1e-6)
+            if not bool(good_mask.all()):
+                for i in np.flatnonzero(~good_mask):
+                    r = cand_rows[int(i)]
+                    if r[6] in ("auto", "suggested"):
+                        updates.append((None, None, None, "unassigned", 0.0, r[1], r[5], r[13], r[14], r[6]))
+                        if r[5]:
+                            affected_person_ids.add(r[5])
+                good_idx = np.flatnonzero(good_mask)
+                if not len(good_idx):
+                    continue
+                valid_rows = [cand_rows[int(i)] for i in good_idx]
+                mat = raw_mat[good_idx] / norms[good_idx, None]
+            else:
+                valid_rows = cand_rows
+                mat = raw_mat / norms[:, None]
+
+            total_fg_faces += len(valid_rows)
 
             if not known_pids:
-                for r, vec in zip(valid_rows, valid_vecs):
-                    if recluster_all or r["assignment_source"] != "unassigned" or r["cluster_id"] is None:
-                        old_t = (r["person_id"], r["suggested_person_id"], r["cluster_id"], r["assignment_source"], r["confidence"])
-                        need_cluster_ids.append(r["id"])
-                        need_cluster_photos.append(r["photo_id"])
+                keep_idx: list[int] = []
+                for idx_v, r in enumerate(valid_rows):
+                    if recluster_all or r[6] != "unassigned" or r[14] is None:
+                        old_t = (r[5], r[13], r[14], r[6], r[15])
+                        need_cluster_ids.append(r[1])
+                        need_cluster_photos.append(r[2])
                         need_cluster_old.append(old_t)
-                        need_cluster_vecs.append(vec)
+                        keep_idx.append(idx_v)
                     else:
-                        _track_rep(r, vec)
+                        _track_rep_tuple(r[14], r[6], r[9], r[1], mat[idx_v].copy())
+                if keep_idx:
+                    need_cluster_blocks.append(mat[keep_idx].copy())
                 continue
 
-            # Score in 128-row sub-blocks for compact cache footprint
-            for sub_start in range(0, len(valid_rows), 128):
-                sub_rows = valid_rows[sub_start:sub_start + 128]
-                sub_vecs = valid_vecs[sub_start:sub_start + 128]
-                vecs = np.stack(sub_vecs)
-                similarity = np.maximum.reduceat(vecs @ proto_matrix.T, proto_starts, axis=1).astype(np.float64)  # type: ignore[union-attr]
+            # Score in 512-row sub-blocks using fast float32 BLAS matmul + direct linear-layer softmax/sigmoid
+            for sub_start in range(0, len(valid_rows), 512):
+                sub_rows = valid_rows[sub_start:sub_start + 512]
+                vecs = mat[sub_start:sub_start + 512]
+                similarity = np.maximum.reduceat(vecs @ proto_matrix.T, proto_starts, axis=1).astype(np.float32, copy=False)  # type: ignore[union-attr]
                 scores = similarity.copy()
-                if clf is not None:
-                    scores = 0.72 * scores + 0.28 * clf.predict_proba(vecs)[:, clf_columns]
+                if clf_w is not None and clf_b is not None:
+                    logits = vecs @ clf_w.T + clf_b
+                    if clf_binary:
+                        p1 = 1.0 / (1.0 + np.exp(-np.clip(logits[:, 0], -40.0, 40.0)))
+                        probs = np.column_stack((1.0 - p1, p1))
+                    else:
+                        logits -= logits.max(axis=1, keepdims=True)
+                        exp_l = np.exp(logits)
+                        probs = exp_l / exp_l.sum(axis=1, keepdims=True)
+                    scores = 0.72 * scores + 0.28 * probs[:, clf_columns]
                 for col, neg in negatives:
                     scores[:, col] -= 0.65 * np.maximum(0.0, (vecs @ neg.T).max(axis=1) - 0.70)
                 np.maximum(scores, 0.0, out=scores)
                 for i, row in enumerate(sub_rows):
-                    for col in forbidden.get(row["id"], ()):
+                    for col in forbidden.get(row[1], ()):
                         similarity[i, col] = scores[i, col] = -np.inf
                 idx = np.arange(len(sub_rows))
                 winners = scores.argmax(axis=1)
@@ -486,18 +523,19 @@ class ActiveFaceLearner:
                 runners = scores.argmax(axis=1)
                 others = similarity.max(axis=1)
 
+                sub_cluster_idx: list[int] = []
                 for i, r in enumerate(sub_rows):
-                    fid = r["id"]
-                    old_t = (r["person_id"], r["suggested_person_id"], r["cluster_id"], r["assignment_source"], r["confidence"])
+                    fid = r[1]
+                    old_t = (r[5], r[13], r[14], r[6], r[15])
                     j, k = int(winners[i]), int(runners[i])
                     if not np.isfinite(best[i]):
-                        if recluster_all or r["assignment_source"] != "unassigned" or r["cluster_id"] is None:
+                        if recluster_all or r[6] != "unassigned" or r[14] is None:
                             need_cluster_ids.append(fid)
-                            need_cluster_photos.append(r["photo_id"])
+                            need_cluster_photos.append(r[2])
                             need_cluster_old.append(old_t)
-                            need_cluster_vecs.append(sub_vecs[i])
+                            sub_cluster_idx.append(i)
                         else:
-                            _track_rep(r, sub_vecs[i])
+                            _track_rep_tuple(r[14], r[6], r[9], fid, vecs[i].copy())
                         continue
 
                     best_pid = known_pids[j]
@@ -509,10 +547,10 @@ class ActiveFaceLearner:
                     req_auto = person_auto_thresh.get(best_pid, base_auto)
 
                     weak_crop = (
-                        0 < (r["sharpness"] or 0) < 26
-                        or 0 < (r["det_score"] or 0) < 0.66
-                        or abs(r["yaw"] or 0) > 48
-                        or min(r["w"], r["h"]) < 0.025
+                        0 < (r[8] or 0) < 26
+                        or 0 < (r[7] or 0) < 0.66
+                        or abs(r[10] or 0) > 48
+                        or min(r[11], r[12]) < 0.025
                     )
                     conf = round(best_score, 4)
                     if (
@@ -523,7 +561,7 @@ class ActiveFaceLearner:
                         and best_proto - next_proto >= 0.055
                     ):
                         entry_idx = len(auto_entries)
-                        auto_conflicts[(r["photo_id"], best_pid)].append((best_score, entry_idx))
+                        auto_conflicts[(r[2], best_pid)].append((best_score, entry_idx))
                         auto_entries.append(((best_pid, None, None, "auto", conf), old_t, fid))
                         auto_count += 1
                     elif best_proto >= base_suggest or best_score >= base_suggest:
@@ -534,13 +572,15 @@ class ActiveFaceLearner:
                                 affected_person_ids.add(old_t[0])
                         suggested_count += 1
                     else:
-                        if recluster_all or r["assignment_source"] != "unassigned" or r["cluster_id"] is None:
+                        if recluster_all or r[6] != "unassigned" or r[14] is None:
                             need_cluster_ids.append(fid)
-                            need_cluster_photos.append(r["photo_id"])
+                            need_cluster_photos.append(r[2])
                             need_cluster_old.append(old_t)
-                            need_cluster_vecs.append(sub_vecs[i])
+                            sub_cluster_idx.append(i)
                         else:
-                            _track_rep(r, sub_vecs[i])
+                            _track_rep_tuple(r[14], r[6], r[9], fid, vecs[i].copy())
+                if sub_cluster_idx:
+                    need_cluster_blocks.append(vecs[sub_cluster_idx].copy())
 
         # Resolve same-photo duplicate-person conflicts across auto entries
         for pair, matches in auto_conflicts.items():
@@ -574,9 +614,14 @@ class ActiveFaceLearner:
         # use a face that is about to be promoted as the old group's anchor.
         anchors: dict[int, str] = {}
         if need_cluster_ids:
-            # _decode_unit_vec already returns unit float32 vectors; avoid redundant full-matrix copy!
-            umat = np.vstack(need_cluster_vecs)
-            need_cluster_vecs.clear()
+            # Pre-allocate umat directly from chunked blocks to halve peak RAM vs Python list + vstack!
+            umat = np.empty((len(need_cluster_ids), main_dim), dtype=np.float32)
+            pos = 0
+            while need_cluster_blocks:
+                blk = need_cluster_blocks.pop(0)
+                n_b = len(blk)
+                umat[pos:pos + n_b] = blk
+                pos += n_b
             distance = float(self.settings.face_cluster_eps)
             labels = (np.zeros(1, dtype=int) if len(umat) == 1 else
                       cluster_unknowns(umat, distance, cancel_ev=cancel_ev))

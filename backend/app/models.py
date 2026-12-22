@@ -65,6 +65,8 @@ class ClusterOut(BaseModel):
     face_count: int
     photo_count: int = 0
     date_span: str = ""
+    top_batches: list[str] = Field(default_factory=list)
+    top_folders: list[str] = Field(default_factory=list)
     sample_faces: list[FaceBox]
 
 
@@ -93,9 +95,11 @@ class ExportRequest(BaseModel):
     batch_name: str = ""
     person_ids: list[str] = Field(default_factory=list)
     person_mode: Literal["all", "any"] = "all"
+    role_tag: str | None = None
     only_raw: bool = False
     output_dir: str
     group_by_person: bool = False
+    group_by_all_persons: bool = False
     preserve_structure: bool = False
     file_format: Literal["both", "jpg", "raw"] = "both"
     use_hardlinks: bool = False
