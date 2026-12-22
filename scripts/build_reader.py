@@ -29,7 +29,7 @@ def safe(root, path):
         or parts[-1].startswith(".env")
         or (parts[-1].startswith(("config.", "reader.")) and path.suffix.lower() not in (".py", ".pyi"))
         or any(ext in parts[-1] for ext in (".db", ".sqlite"))
-        or path.suffix.lower() in {".pyc", ".onnx", ".tmp", ".pem", ".key", ".log", ".zip",
+        or path.suffix.lower() in {".pyc", ".onnx", ".tmp", ".pem", ".key", ".log", ".zip", ".whl",
                                    ".jpg", ".webp", ".jpeg", ".png", ".bat", ".cmd", ".ps1"}
     )
 

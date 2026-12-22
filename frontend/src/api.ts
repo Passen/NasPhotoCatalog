@@ -187,9 +187,11 @@ export const api = {
     roleTag = '',
     q = '',
     onlyRaw = false,
+    directOnly = false,
   ) => {
     const sp = new URLSearchParams()
     if (folder) sp.set('folder', folder)
+    if (directOnly === true) sp.set('direct_only', 'true')
     if (personIds.length) sp.set('person_ids', personIds.join(','))
     if (roleTag) sp.set('role_tag', roleTag)
     if (personMode) sp.set('person_mode', personMode)
@@ -240,30 +242,34 @@ export const api = {
   getPhoto: (id: string, includeBg = false, signal?: AbortSignal) =>
     request<PhotoSummary>(`/api/photos/${id}?include_bg=${includeBg ? 'true' : 'false'}`, { signal }),
   estimateExport: (body: {
-    output_dir: string; folder?: string; q?: string; batch_name?: string
+    output_dir: string; folder?: string; direct_only?: boolean; directOnly?: boolean; q?: string; batch_name?: string
     photo_ids?: string[]; person_ids?: string[]; role_tag?: string; group_by_person?: boolean; group_by_all_persons?: boolean
     date_from?: string; date_to?: string; person_mode?: 'any'|'all'
     only_raw?: boolean; preserve_structure?: boolean; file_format?: 'both'|'jpg'|'raw'
     use_hardlinks?: boolean
-  }, signal?: AbortSignal) =>
-    request<ExportEstimate>('/api/photos/export/estimate', {
+  }, signal?: AbortSignal) => {
+    const { directOnly, ...rest } = body
+    return request<ExportEstimate>('/api/photos/export/estimate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...rest, direct_only: Boolean(body.direct_only ?? directOnly) }),
       signal,
-    }),
+    })
+  },
   startExport: (body: {
-    output_dir: string; folder?: string; q?: string; batch_name?: string
+    output_dir: string; folder?: string; direct_only?: boolean; directOnly?: boolean; q?: string; batch_name?: string
     photo_ids?: string[]; person_ids?: string[]; role_tag?: string; group_by_person?: boolean; group_by_all_persons?: boolean
     date_from?: string; date_to?: string; person_mode?: 'any'|'all'
     only_raw?: boolean; preserve_structure?: boolean; file_format?: 'both'|'jpg'|'raw'
     use_hardlinks?: boolean
-  }) =>
-    request<JobState>('/api/photos/export', {
+  }) => {
+    const { directOnly, ...rest } = body
+    return request<JobState>('/api/photos/export', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    }),
+      body: JSON.stringify({ ...rest, direct_only: Boolean(body.direct_only ?? directOnly) }),
+    })
+  },
 
   listPeople: () => request<{ persons: PersonOut[]; stats: PeopleStats; learning_status?: LearningStatus }>('/api/people'),
   updatePerson: (id: string, body: { name?: string; role_tag?: string; expected_role_tag?: string; threshold_override?: number | null }) =>

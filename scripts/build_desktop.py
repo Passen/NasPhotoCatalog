@@ -7,7 +7,7 @@ Packages:
   - Built frontend (`frontend/dist`) and MIT `LICENSE`
   - Optional ONNX face models (`--models-dir`, validated to exist and contain `.onnx` files when specified)
 
-NEVER bundles `library_data/`, `config.json`, `config.*.json`, `.env*`, `*.db*`, `*.sqlite*`, `*.log`, `*.pem`, `*.key`, `.venv`, `.test-tmp`, `.npc-workspace.lock`, symlinks, or `__pycache__`.
+NEVER bundles `library_data/`, `config.json`, `config.*.json`, `.env*`, `*.db*`, `*.sqlite*`, `*.log`, `*.pem`, `*.key`, `*.whl`, `.venv`, `.test-tmp`, `.npc-workspace.lock`, symlinks, or `__pycache__`.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import argparse
 import os
 import re
 import shutil
+import stat
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -54,6 +55,7 @@ FORBIDDEN_SUFFIXES = {
     ".key",
     ".tmp",
     ".part",
+    ".whl",
 }
 
 
@@ -138,6 +140,64 @@ def _validate_frontend_dist(dist_dir: Path) -> None:
             raise FileNotFoundError(f"frontend/dist/index.html 引用的前端资源缺失或为无效链接: {asset}")
 
 
+def _is_reparse_or_symlink(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(st, "st_file_attributes", 0) & reparse_flag)
+
+
+def _assert_no_out_reparse(out_dir: Path) -> None:
+    if _is_reparse_or_symlink(out_dir):
+        raise ValueError(f"输出目录不能是符号链接或重解析点: {out_dir}")
+    out_abs = Path(os.path.abspath(out_dir))
+    if _is_reparse_or_symlink(out_abs):
+        raise ValueError(f"输出目录不能是符号链接或重解析点: {out_dir}")
+    for parent in out_abs.parents:
+        if _is_reparse_or_symlink(parent):
+            raise ValueError(f"输出目录父路径包含符号链接或重解析点: {parent}")
+
+
+def _validate_out_dir(
+    out_dir: Path,
+    *,
+    electron_dir: Path,
+    python_dir: Path | None,
+    models_dir: Path | None,
+) -> None:
+    _assert_no_out_reparse(out_dir)
+    out_resolved = out_dir.resolve()
+    root_resolved = ROOT.resolve()
+    if out_resolved == out_resolved.parent:
+        raise ValueError(f"输出目录不能是磁盘根目录: {out_dir}")
+    if out_resolved == root_resolved or root_resolved.is_relative_to(out_resolved):
+        raise ValueError(f"输出目录不能与项目根目录重合或包含项目根目录: {out_dir}")
+    source_dirs: list[tuple[str, Path | None]] = [
+        ("electron_dir", electron_dir),
+        ("python_dir", python_dir),
+        ("models_dir", models_dir),
+        ("backend/app", ROOT / "backend" / "app"),
+        ("frontend/dist", ROOT / "frontend" / "dist"),
+        ("scripts", ROOT / "scripts"),
+    ]
+    for label, src in source_dirs:
+        if src is None:
+            continue
+        src_resolved = src.resolve()
+        if (
+            out_resolved == src_resolved
+            or src_resolved.is_relative_to(out_resolved)
+            or out_resolved.is_relative_to(src_resolved)
+        ):
+            raise ValueError(f"输出目录与源目录 {label} 重叠，已阻止清理: {out_dir} <-> {src}")
+
+
 def _collect_manifest(electron_dir: Path, python_dir: Path | None, models_dir: Path | None) -> dict[str, int]:
     def count_files(base: Path | None) -> int:
         if not base or not base.is_dir():
@@ -187,13 +247,18 @@ def build(
         _assert_no_symlinks(python_dir)
     if models_dir is not None:
         _assert_no_symlinks(models_dir)
-    if out_dir.is_symlink():
-        raise ValueError(f"输出目录不能是符号链接: {out_dir}")
+    _validate_out_dir(
+        out_dir,
+        electron_dir=electron_dir,
+        python_dir=python_dir,
+        models_dir=models_dir,
+    )
 
     stats = _collect_manifest(electron_dir, python_dir, models_dir)
     if dry_run:
         return stats
 
+    _assert_no_out_reparse(out_dir)
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.parent.mkdir(parents=True, exist_ok=True)

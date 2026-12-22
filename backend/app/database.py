@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS faces (
     confidence REAL DEFAULT 0.0
 );
 
+CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_id);
 CREATE INDEX IF NOT EXISTS idx_faces_suggested ON faces(suggested_person_id);
 CREATE INDEX IF NOT EXISTS idx_faces_bg ON faces(is_background);
 
@@ -251,8 +252,9 @@ CREATE TABLE IF NOT EXISTS face_id_aliases (
 CREATE INDEX IF NOT EXISTS idx_face_aliases_canonical ON face_id_aliases(canonical_face_id);
 
 CREATE TABLE IF NOT EXISTS sync_pushed_embeddings (
-    face_id TEXT PRIMARY KEY,
-    model_fp TEXT NOT NULL
+    face_id TEXT NOT NULL,
+    model_fp TEXT NOT NULL,
+    PRIMARY KEY(face_id, model_fp)
 );
 
 CREATE TABLE IF NOT EXISTS sync_remote_emb_index (
@@ -437,6 +439,21 @@ class Database:
             self._conn.execute("ALTER TABLE catalog_pending ADD COLUMN byte_size INTEGER")
         if "sha256" not in pending_cols:
             self._conn.execute("ALTER TABLE catalog_pending ADD COLUMN sha256 TEXT")
+        spe_info = self._conn.execute("PRAGMA table_info(sync_pushed_embeddings)").fetchall()
+        spe_pks = [r[1] for r in sorted((r for r in spe_info if r[5] > 0), key=lambda r: r[5])]
+        if spe_info and spe_pks != ["face_id", "model_fp"]:
+            self._conn.execute(
+                """CREATE TABLE sync_pushed_embeddings_v2 (
+                    face_id TEXT NOT NULL,
+                    model_fp TEXT NOT NULL,
+                    PRIMARY KEY(face_id, model_fp)
+                )"""
+            )
+            self._conn.execute(
+                "INSERT OR IGNORE INTO sync_pushed_embeddings_v2(face_id, model_fp) SELECT face_id, model_fp FROM sync_pushed_embeddings"
+            )
+            self._conn.execute("DROP TABLE sync_pushed_embeddings")
+            self._conn.execute("ALTER TABLE sync_pushed_embeddings_v2 RENAME TO sync_pushed_embeddings")
         # Zero-rescan migration: drop ON DELETE CASCADE from photo_visual_sigs so metadata-only
         # reader syncs preserve 100% of locally computed visual search signatures.
         sig_ddl_row = self._conn.execute(
@@ -471,6 +488,14 @@ class Database:
             )""")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_photo_paths ON photos(jpg_rel_path,raw_rel_path)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_photo_raw_paths ON photos(raw_rel_path)")
+        for idx_name, col_name in (("idx_faces_person", "person_id"), ("idx_faces_suggested", "suggested_person_id")):
+            idx_row = self._conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name=?",
+                (idx_name,),
+            ).fetchone()
+            if idx_row and idx_row[0] and "WHERE" in str(idx_row[0]).upper():
+                self._conn.execute(f"DROP INDEX IF EXISTS {idx_name}")
+            self._conn.execute(f"CREATE INDEX IF NOT EXISTS {idx_name} ON faces({col_name})")
         self._conn.execute(
             """CREATE INDEX IF NOT EXISTS idx_faces_person_bg_photo
                ON faces(person_id, is_background, photo_id, assignment_source)
@@ -520,7 +545,7 @@ class Database:
         # Drop obsolete review indexes and strict prefixes only after replacements
         # exist. idx_faces_bg is intentional: learning streams in rowid order.
         for obsolete in ("idx_faces_bg_salience", "idx_faces_background_review",
-                         "idx_faces_photo", "idx_faces_photo_bg_person", "idx_faces_person",
+                         "idx_faces_photo", "idx_faces_photo_bg_person",
                          "idx_feedback_face", "idx_photos_captured", "idx_photos_batch",
                          "idx_faces_cluster"):
             self._conn.execute(f"DROP INDEX IF EXISTS {obsolete}")

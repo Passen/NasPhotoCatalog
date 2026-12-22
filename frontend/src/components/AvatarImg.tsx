@@ -1,4 +1,4 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { User } from 'lucide-react'
 
 interface AvatarImgProps {
@@ -12,6 +12,7 @@ interface AvatarImgProps {
   decoding?: 'async' | 'sync' | 'auto'
   fetchPriority?: 'high' | 'low' | 'auto'
   draggable?: boolean
+  retryKey?: number | string
 }
 
 export const AvatarImg: React.FC<AvatarImgProps> = ({
@@ -25,8 +26,12 @@ export const AvatarImg: React.FC<AvatarImgProps> = ({
   decoding = 'async',
   fetchPriority,
   draggable,
+  retryKey,
 }) => {
   const [failedSrc, setFailedSrc] = useState<string | null>(null)
+  useEffect(() => {
+    setFailedSrc(null)
+  }, [retryKey, src])
   const failed = Boolean(src && failedSrc === src)
 
   const initial = name.trim().slice(0, 1)

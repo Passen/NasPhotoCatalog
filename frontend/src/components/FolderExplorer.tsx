@@ -19,6 +19,7 @@ type ExplorerViewMode = 'cards' | 'list'
 
 export interface FolderExplorerProps {
   active?: boolean
+  revision?: number
   folderTree: FolderTreeData
   activeFolder: string
   hasCrossFilter: boolean
@@ -33,6 +34,7 @@ export interface FolderExplorerProps {
 
 export const FolderExplorer = React.memo(function FolderExplorer({
   active = true,
+  revision = 0,
   folderTree,
   activeFolder,
   hasCrossFilter,
@@ -68,7 +70,7 @@ export const FolderExplorer = React.memo(function FolderExplorer({
 
   useEffect(() => {
     setBrokenCovers((prev) => (prev.size ? new Set() : prev))
-  }, [folderTree])
+  }, [folderTree, revision])
 
   const activeNode = activeFolder ? folderTree.nodes.get(activeFolder.toLowerCase()) : undefined
   const ancestors = useMemo(

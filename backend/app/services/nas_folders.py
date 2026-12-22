@@ -224,17 +224,27 @@ def purge_photos(conn, db, targets, discard, stamp, commit=""):
         conn.execute("DELETE FROM removed_ids")
         conn.executemany("INSERT INTO removed_ids VALUES (?)", targets)
         cand_thumbs: dict[str, Path] = {}
-        cand_crops: dict[str, Path] = {}
-        for table, id_col, col, kind, bucket in (
-            ("photos", "id", "thumb_rel_path", "thumbs", cand_thumbs),
-            ("faces", "photo_id", "crop_rel_path", "faces", cand_crops),
-        ):
-            for (rel,) in conn.execute(f"SELECT {col} FROM {table} WHERE {id_col} IN (SELECT id FROM removed_ids)"):
-                if rel and Path(rel).parent == Path("cache") / kind and ":" not in rel:
-                    p = Path(rel)
-                    discard.add(p)
-                    bucket[rel] = p
-                    bucket[p.as_posix()] = p
+        std_face_ids: list[str] = []
+        seen_std_fids: set[str] = set()
+        non_std_crops: dict[str, Path] = {}
+        for (rel,) in conn.execute("SELECT thumb_rel_path FROM photos WHERE id IN (SELECT id FROM removed_ids)"):
+            if rel and Path(rel).parent == Path("cache") / "thumbs" and ":" not in rel:
+                p = Path(rel)
+                discard.add(p)
+                cand_thumbs[rel] = p
+                cand_thumbs[p.as_posix()] = p
+        for fid, rel in conn.execute("SELECT id, crop_rel_path FROM faces WHERE photo_id IN (SELECT id FROM removed_ids)"):
+            if rel and Path(rel).parent == Path("cache") / "faces" and ":" not in rel:
+                p = Path(rel)
+                discard.add(p)
+                norm = p.as_posix()
+                if norm == f"cache/faces/{fid}.webp":
+                    if fid not in seen_std_fids:
+                        seen_std_fids.add(fid)
+                        std_face_ids.append(str(fid))
+                else:
+                    non_std_crops[rel] = p
+                    non_std_crops[norm] = p
         affected = [r[0] for r in conn.execute(
             "SELECT DISTINCT person_id FROM faces WHERE photo_id IN removed_ids AND person_id IS NOT NULL")]
         conn.execute("DELETE FROM sync_pushed_photos WHERE photo_id IN removed_ids")
@@ -244,9 +254,16 @@ def purge_photos(conn, db, targets, discard, stamp, commit=""):
         conn.execute("DELETE FROM sync_pushed_embeddings WHERE face_id IN (SELECT id FROM faces WHERE photo_id IN removed_ids)")
         conn.execute("DELETE FROM photos WHERE id IN (SELECT id FROM removed_ids)")
         conn.execute("DELETE FROM photo_visual_sigs WHERE photo_id IN (SELECT id FROM removed_ids)")
+        if std_face_ids:
+            for start in range(0, len(std_face_ids), 500):
+                chunk = std_face_ids[start : start + 500]
+                ph = ",".join("?" for _ in chunk)
+                for (rel,) in conn.execute(f"SELECT crop_rel_path FROM faces WHERE id IN ({ph})", tuple(chunk)):
+                    if rel:
+                        discard.discard(Path(rel))
         for table, col, bucket in (
             ("photos", "thumb_rel_path", cand_thumbs),
-            ("faces", "crop_rel_path", cand_crops),
+            ("faces", "crop_rel_path", non_std_crops),
         ):
             if not bucket:
                 continue

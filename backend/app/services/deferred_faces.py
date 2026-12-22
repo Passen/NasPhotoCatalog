@@ -26,16 +26,16 @@ from .review_actions import StaleReview
 from .sync.merge import _bbox_iou
 
 _crop_locks_guard = threading.Lock()
-_crop_locks: dict[str, tuple[threading.Lock, int]] = {}
+_crop_locks: dict[str, tuple[threading.RLock, int]] = {}
 
 
 @contextmanager
 def _face_lock(lock_key: str):
-    """Per-face singleflight lock preventing concurrent GET /crop races on os.replace."""
+    """Per-face reentrant singleflight lock serializing crop recovery and foreground promotion writes."""
     with _crop_locks_guard:
         entry = _crop_locks.get(lock_key)
         if entry is None:
-            lk = threading.Lock()
+            lk = threading.RLock()
             _crop_locks[lock_key] = (lk, 1)
         else:
             lk, count = entry
@@ -209,14 +209,33 @@ class PreparedFace:
             conn.execute(f"UPDATE faces SET {cols} WHERE id=?", (*self.fields.values(), fid))
 
 
-def _write_crop_safe(db: Database, store: MediaStore, row: dict, img: np.ndarray, key: str, rel: str) -> str | None:
+def _write_crop_safe(
+    db: Database,
+    store: MediaStore,
+    row: dict,
+    img: np.ndarray,
+    key: str,
+    rel: str,
+    *,
+    preview_only: bool = False,
+    no_overwrite: bool = False,
+) -> str | None:
     fid = row["id"]
     try:
         data = _crop(img, row)
-        if not data or _row(db, fid) != row:
+        if not data:
             return None
-        if store.put_local(rel, data):
-            return rel
+        lock_key = f"{db.library_dir.resolve()}::{fid}"
+        with _face_lock(lock_key):
+            live = _row(db, fid)
+            if live != row:
+                return None
+            if preview_only and (not live["is_background"] or bool(live["crop_rel_path"])):
+                return None
+            if (preview_only or no_overwrite) and store.has_local(key, rel):
+                return rel
+            if store.put_local(rel, data):
+                return rel
     except (ValueError, OSError, cv2.error):
         pass
     if store.has_local(key, rel):
@@ -224,7 +243,7 @@ def _write_crop_safe(db: Database, store: MediaStore, row: dict, img: np.ndarray
     return None
 
 
-def _prepare(db, fid, *, promote):
+def _prepare(db, fid, *, promote, preview: bool | None = None):
     settings = config_manager.settings
     row = _row(db, fid)
     if not row or (promote and (not row["is_background"] or settings.is_readonly)):
@@ -246,12 +265,13 @@ def _prepare(db, fid, *, promote):
     img = None
     from_original = False
     need_features = promote and _needs_features(row)
+    use_preview = (not promote) if preview is None else bool(preview)
     if not persisted_crop or need_features:
-        img, from_original = _frame(store, row, settings, preview=not promote)
+        img, from_original = _frame(store, row, settings, preview=use_preview)
     if persisted_crop:
         fields["crop_rel_path"] = hint if (db.library_dir / hint).is_file() else rel
     elif img is not None:
-        written = _write_crop_safe(db, store, row, img, key, rel)
+        written = _write_crop_safe(db, store, row, img, key, rel, preview_only=use_preview, no_overwrite=not promote)
         if written:
             fields["crop_rel_path"] = written
     # CRITICAL: Never extract permanent embeddings/landmarks from a 420px thumbnail fallback!
@@ -264,14 +284,17 @@ def recover_crop(db: Database, face_id: str) -> str | None:
     """GET may populate the private media cache but never changes catalog rows."""
     lock_key = f"{db.library_dir.resolve()}::{face_id}"
     with _face_lock(lock_key):
+        live = _row(db, face_id)
+        if not live:
+            return None
         store = MediaStore(db)
         key = "face-" + face_id
         rel = store._default_rel_path(key)
         if rel and store.has_local(key, rel):
-            if _row(db, face_id):
-                return rel
-            return None
-        result = _prepare(db, face_id, promote=False)
+            return rel
+        # Missing foreground crops recover from the verified 1600px original first (falling back
+        # to thumbnail only if offline); background faces use lightweight thumbnail preview.
+        result = _prepare(db, face_id, promote=False, preview=bool(live["is_background"]))
         if result and result.fields.get("crop_rel_path"):
             return result.fields["crop_rel_path"]
         if rel and store.has_local(key, rel) and _row(db, face_id):

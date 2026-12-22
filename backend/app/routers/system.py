@@ -858,15 +858,43 @@ def retry_issues(req: IssueRetry):
                     ext = path.suffix.lower()
                     if ext not in JPG_EXTS | RAW_EXTS:
                         raise ValueError("不支持的原片格式")
-                    jpg, raw = (path, None) if ext in JPG_EXTS else (None, path)
-                    if jpg:
-                        for suffix in sorted(RAW_EXTS):
-                            other = jpg.with_suffix(suffix)
-                            if other.is_file():
-                                raw = _issue_path(other.relative_to(root).as_posix())
-                                break
-                    event = path.parent.relative_to(root)
-                    pid, _, scan = _index_nas_pair_fast(jpg, raw, event.as_posix() if event.parts else root.name)
+                    stem_lower = path.stem.lower()
+                    jpg: Path | None = path if ext in JPG_EXTS else None
+                    raw: Path | None = path if ext in RAW_EXTS else None
+                    with os.scandir(path.parent) as entries:
+                        siblings = sorted(entries, key=lambda e: e.name.lower())
+                    for item in siblings:
+                        cand = Path(item.path)
+                        if cand.stem.lower() != stem_lower:
+                            continue
+                        cand_ext = cand.suffix.lower()
+                        if cand_ext not in JPG_EXTS and cand_ext not in RAW_EXTS:
+                            continue
+                        try:
+                            info = item.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if (
+                            stat.S_ISLNK(info.st_mode)
+                            or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+                            or not stat.S_ISREG(info.st_mode)
+                        ):
+                            continue
+                        if cand_ext in JPG_EXTS and jpg is None:
+                            jpg = _issue_path(cand.relative_to(root).as_posix())
+                        elif cand_ext in RAW_EXTS and raw is None:
+                            raw = _issue_path(cand.relative_to(root).as_posix())
+                    for item in siblings:
+                        if item.name.lower() == path.name.lower():
+                            exact = _issue_path((path.parent / item.name).relative_to(root).as_posix())
+                            if ext in JPG_EXTS:
+                                jpg = exact
+                            else:
+                                raw = exact
+                            break
+                    relative = path.parent.relative_to(root)
+                    event = relative.as_posix() if relative.parts else (root.name or root.drive.split("\\")[-1] or "图库根目录")
+                    pid, _, scan = _index_nas_pair_fast(jpg, raw, event)
                 else:
                     scan = not bool(existing["scanned"])
                 if scan:

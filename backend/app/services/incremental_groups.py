@@ -171,7 +171,8 @@ def assign_groups(db: Database, vectors: np.ndarray, labels: np.ndarray, ids: li
 
     groups = sorted(members, key=lambda key: (-len(members[key]), key))
     next_id = 1 if recluster_all else int(db.fetchone(
-        "SELECT COALESCE(MAX(cluster_id), 0) AS m FROM faces"
+        "SELECT COALESCE(MAX(cluster_id), 0) AS m FROM faces "
+        "WHERE is_background=0 AND assignment_source='unassigned' AND cluster_id IS NOT NULL"
     )["m"]) + 1
     mapping = {key: next_id + j for j, key in enumerate(groups)}
     anchors = {}

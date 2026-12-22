@@ -388,6 +388,9 @@ async function run() {
     })
     await selectRoot('reader')
     assert.ok((await sync()).bootstrapped_local)
+    // SWP-P0-2 regression: visiting 人物 and returning to NAS 图库 MUST NOT break 继续加载 pagination
+    await page.locator('.sidebar nav button').filter({ hasText: '人物' }).click()
+    await page.locator('.sidebar nav button').filter({ hasText: 'NAS 图库' }).click()
     await page.locator('button.more').click()
     await untilCount(2)
     await page.locator('.photo-open').last().click()
@@ -407,7 +410,9 @@ async function run() {
     await chooseDir('西')
     await page.getByText('没有符合条件的照片', { exact: true }).waitFor()
     await untilCount(0)
-    await btn('展开文件夹 东').click()
+    // SWP-P1-2: peer workspace inherits source_scope=['东/教研','西'] from v3 snapshot so '东/教研' is a root node
+    assert.equal(await btn('展开文件夹 东').count(), 0)
+    await btn('展开文件夹 东/教研').click()
     await chooseDir('东/教研')
     await untilCount(1)
     await page.evaluate(async () => {
@@ -442,6 +447,9 @@ async function run() {
     await picks.first().click()
     await picks.nth(3).click({ modifiers: ['Shift'] })
     await page.getByText('已选 4 张', { exact: true }).waitFor()
+    // SWP-P1-10 regression: Tailwind pb-24 utility MUST win over @layer components custom styles
+    const scrollPb = await page.locator('.album-scroll').evaluate((el) => parseFloat(getComputedStyle(el).paddingBottom))
+    assert.ok(scrollPb >= 88, `Expected .album-scroll pb-24 >= 88px while selection-bar visible, got ${scrollPb}`)
     assert.equal(await viewer.count(), 0)
     await btn('全选已加载').click()
     await page.getByText('已选 10000 张', { exact: true }).waitFor()

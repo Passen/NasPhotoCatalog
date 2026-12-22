@@ -35,6 +35,7 @@ function groupPendingItems(items: PendingItem[]) {
 interface PeopleStudioProps {
   active?: boolean
   readerOnly?: boolean
+  exportDisabled?: boolean
   blockReview?: boolean
   blockStructural?: boolean
   reviewRevision?: number
@@ -57,6 +58,7 @@ interface PeopleStudioProps {
 export const PeopleStudio: React.FC<PeopleStudioProps> = ({
   active = true,
   readerOnly = false,
+  exportDisabled = false,
   blockReview = false,
   blockStructural = false,
   reviewRevision = 0,
@@ -110,10 +112,11 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
   const [checkedKnown, setCheckedKnown] = useState<string[]>([])
   const [reassignInputs, setReassignInputs] = useState<Record<string, string>>({})
   const selectedPerson = persons.find(p => p.id === personId)
+  const selectedPersonId = selectedPerson?.id ?? ''
 
   useEffect(() => {
-    onActivePersonChange?.(subTab === 'known' ? personId : '')
-  }, [subTab, personId, onActivePersonChange])
+    onActivePersonChange?.(subTab === 'known' ? selectedPersonId : '')
+  }, [subTab, selectedPersonId, onActivePersonChange])
   useEffect(() => () => onActivePersonChange?.(''), [onActivePersonChange])
 
   useEffect(() => {
@@ -160,9 +163,10 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
 
   const [reloadTick, reload] = React.useReducer(n => n + 1, 0)
   const [silentTick, silentReload] = React.useReducer(n => n + 1, 0)
+  const avatarRetryKey = `${reviewRevision}:${peopleDataRev}:${reloadTick}:${silentTick}`
   const viewKey = [
     subTab,
-    personId,
+    selectedPersonId,
     offset,
     tier,
     subTab === 'known' ? knownSource : '',
@@ -170,6 +174,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
   ].join(':')
   const requestKey = [viewKey, reloadTick, silentTick, reviewRevision].join(':')
   const visibleKey = subTab === 'pending' ? [viewKey, reloadTick, reviewRevision].join(':') : viewKey
+  const loadedKeyRef = React.useRef('')
   // A partially reviewed group keeps its server ID. Hide it for this pass, including
   // late responses and automatic learning refreshes, until the user asks to see it.
   const namedGroups = React.useRef(new Set<number>())
@@ -239,25 +244,31 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     prevActiveRef.current = active
     if (!wasActive && active && dirtyWhileHiddenRef.current) {
       dirtyWhileHiddenRef.current = false
-      silentReload()
+      if (loadedKeyRef.current === requestKey) {
+        silentReload()
+      }
     }
-  }, [active])
+  }, [active, requestKey])
 
   // Lightweight polling via /api/system/status every 2.5s during background face learning;
   // only trigger heavy onPeopleUpdated every ~10s or immediately upon completion.
-  const learning = active && !readerOnly && !!(learningStatus?.running || learningStatus?.queued)
+  const rawLearning = !readerOnly && !!(learningStatus?.running || learningStatus?.queued)
+  const learning = active && rawLearning
   const wasLearning = React.useRef(false)
   const lastLearningSigRef = React.useRef(`${learningStatus?.revision ?? 0}:${learningStatus?.last_finished_at ?? ''}`)
   useEffect(() => {
     const sig = `${learningStatus?.revision ?? 0}:${learningStatus?.last_finished_at ?? ''}`
     const sigChanged = sig !== lastLearningSigRef.current
     lastLearningSigRef.current = sig
-    if (wasLearning.current && !learning) {
-      silentReload()
-    } else if (active && !learning && sigChanged && learningStatus?.last_finished_at) {
-      silentReload()
+    const finishedLearning = wasLearning.current && !rawLearning
+    wasLearning.current = rawLearning
+    if (finishedLearning || (!rawLearning && sigChanged && learningStatus?.last_finished_at)) {
+      if (active) {
+        silentReload()
+      } else {
+        dirtyWhileHiddenRef.current = true
+      }
     }
-    wasLearning.current = learning
     if (!learning) return
     let inFlight = false
     let ticks = 0
@@ -281,13 +292,17 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
       }
     }, 2500)
     return () => window.clearInterval(timer)
-  }, [active, learning, learningStatus?.revision, learningStatus?.last_finished_at, onLearningStatusChange, onPeopleUpdated, onToast])
+  }, [active, learning, rawLearning, learningStatus?.revision, learningStatus?.last_finished_at, onLearningStatusChange, onPeopleUpdated, onToast])
 
   useEffect(() => {
     if (readerOnly || subTab === 'wall') {
+      loadedKeyRef.current = ''
       setLoadedView('')
       return
     }
+    if (!active) return
+    if (loadedKeyRef.current === requestKey) return
+    loadedKeyRef.current = ''
     const current = new AbortController()
     controller.current = current
     const { signal } = current
@@ -298,18 +313,18 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
           if (tier === 'merge') {
             const data = await api.getClusterMergeCandidates(signal)
             if (!signal.aborted) setPairs(data.candidates)
-            return
-          }
-          const rows = await api.listClusters(1, pageSize, offset, 16, signal, undefined, tier)
-          if (!signal.aborted) {
-            const visible = rows.filter(row => !namedGroups.current.has(row.cluster_id))
-            setClusters(previous => visible.map(row => {
-              const expanded = previous.find(c => c.cluster_id === row.cluster_id)
-              return expanded && expanded.face_count === row.face_count
-                && expanded.sample_faces.length > row.sample_faces.length
-                && row.sample_faces.every((f, i) => expanded.sample_faces[i]?.id === f.id)
-                ? expanded : row
-            }))
+          } else {
+            const rows = await api.listClusters(1, pageSize, offset, 16, signal, undefined, tier)
+            if (!signal.aborted) {
+              const visible = rows.filter(row => !namedGroups.current.has(row.cluster_id))
+              setClusters(previous => visible.map(row => {
+                const expanded = previous.find(c => c.cluster_id === row.cluster_id)
+                return expanded && expanded.face_count === row.face_count
+                  && expanded.sample_faces.length > row.sample_faces.length
+                  && row.sample_faces.every((f, i) => expanded.sample_faces[i]?.id === f.id)
+                  ? expanded : row
+              }))
+            }
           }
         } else if (subTab === 'pending') {
           const epoch = pendingMutation.current
@@ -328,10 +343,13 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
         } else if (subTab === 'background') {
           const res = await api.listBackgroundFaces(pageSize, offset, debouncedBgQuery, bgSort, signal)
           if (!signal.aborted) { setBgFaces(res.items); setBgTotal(res.total) }
-        } else if (personId) {
-          const rows = await api.getPersonFaces(personId, pageSize, offset, knownSource, signal)
+        } else if (selectedPersonId) {
+          const rows = await api.getPersonFaces(selectedPersonId, pageSize, offset, knownSource, signal)
           if (!signal.aborted) setPersonFaces(rows)
+        } else {
+          setPersonFaces([])
         }
+        if (!signal.aborted) loadedKeyRef.current = requestKey
       } catch (e: any) {
         if (!signal.aborted) {
           if (subTab === 'pending') setQueue(q => ({ ...q, drained: false }))
@@ -343,7 +361,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     }
     void loadData()
     return () => current.abort()
-  }, [readerOnly, subTab, personId, offset, pageSize, tier, knownSource, debouncedBgQuery, bgSort, viewKey, requestKey, visibleKey])
+  }, [active, readerOnly, subTab, selectedPersonId, offset, pageSize, tier, knownSource, debouncedBgQuery, bgSort, viewKey, requestKey, visibleKey])
 
   const notice = loadingTab ? <div className="people-notice" role="status"><RefreshCw size={15} className="animate-spin" />加载中…</div>
     : error ? <div className="people-notice" role="alert">{error}<button className="control" onClick={reload}>重试</button></div> : null
@@ -380,7 +398,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
     reload()
   })
   const handleRetrain = async (recluster = false) => {
-    if (structuralDisabled || retraining || learning) return
+    if (structuralDisabled || retraining || rawLearning) return
     if (recluster && !window.confirm('按当前聚类宽松度重新聚类全部未命名人脸？已命名人物与人工确认结果不受影响。')) return
     setRetraining(true)
     try {
@@ -453,6 +471,17 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
 
   const [deleting, setDeleting] = useState(false)
   const [checked, setChecked] = useState<string[]>([])
+  useEffect(() => {
+    if (personId && !selectedPerson) {
+      setPersonId('')
+      setPersonFaces([])
+      setCheckedKnown([])
+      setConfirmingMerge(false)
+      setDeleting(false)
+      setMergeTargetName('')
+      setModalError('')
+    }
+  }, [personId, selectedPerson])
   useEffect(() => setSelected([]), [viewKey])
   useEffect(() => {
     const valid = new Set(clusters.map(c => c.cluster_id))
@@ -800,7 +829,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                     title={`查看「${p.name}」的全部 ${p.photo_count} 张照片`}
                   >
                     <div className="person-avatar">
-                      <AvatarImg src={p.cover_url} name={p.name} alt={p.name} loading="lazy" decoding="async" />
+                      <AvatarImg src={p.cover_url} name={p.name} alt={p.name} retryKey={avatarRetryKey} loading="lazy" decoding="async" />
                     </div>
                     <strong className="truncate">{p.name}</strong>
                     <small className="truncate">
@@ -810,8 +839,9 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                   {onExportPerson && p.photo_count > 0 && (
                     <button
                       type="button"
+                      disabled={exportDisabled}
                       className="person-wall-audit !right-auto !left-[10px]"
-                      title={`导出「${p.name}」的全部原片`}
+                      title={exportDisabled ? '后台任务或同步进行中，完成后可导出' : `导出「${p.name}」的全部原片`}
                       aria-label={`导出 ${p.name}`}
                       onClick={(e) => {
                         e.stopPropagation()
@@ -854,7 +884,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                     <p className="text-sm mb-2">第 {c.cluster_id} 组 · {c.face_count} 张人脸 · {c.photo_count} 张照片 · {c.date_span}</p>
                     <div className="flex flex-wrap gap-1">{c.sample_faces.map(f =>
                       <button key={f.id} type="button" aria-label="预览原片" onClick={() => onPreviewPhotoId(f.photo_id)}>
-                        <AvatarImg className="w-16 h-16 object-cover rounded-lg" fallbackClassName="w-16 h-16 rounded-lg text-sm" src={f.crop_url} alt="" loading="lazy" decoding="async" />
+                        <AvatarImg className="w-16 h-16 object-cover rounded-lg" fallbackClassName="w-16 h-16 rounded-lg text-sm" src={f.crop_url} alt="" retryKey={avatarRetryKey} loading="lazy" decoding="async" />
                       </button>)}</div>
                   </div>)}
                 </div>
@@ -1027,13 +1057,25 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                         </span>
                         {cl.top_batches && cl.top_batches.length > 0 && cl.top_batches.map((bname, bi) => {
                           const targetFolder = cl.top_folders?.[bi] ?? ''
+                          if (!targetFolder || !onJumpFolder) {
+                            return (
+                              <span
+                                key={bname}
+                                className="cluster-folder-chip cursor-default hover:!bg-[#f1f4f8] hover:!text-[#39485e]"
+                                title={bname}
+                              >
+                                <FolderOpen size={11} className="shrink-0" />
+                                <span className="truncate">{bname}</span>
+                              </span>
+                            )
+                          }
                           return (
                             <button
                               key={bname}
                               type="button"
                               className="cluster-folder-chip"
-                              title={targetFolder ? `点击查看活动目录：${targetFolder}` : bname}
-                              onClick={() => { if (targetFolder && onJumpFolder) onJumpFolder(targetFolder) }}
+                              title={`点击查看活动目录：${targetFolder}`}
+                              onClick={() => onJumpFolder(targetFolder)}
                             >
                               <FolderOpen size={11} className="shrink-0" />
                               <span className="truncate">{bname}</span>
@@ -1128,7 +1170,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                         return (
                           <div key={f.id} data-excluded={excluded ? 'true' : undefined}>
                             <button type="button" onClick={() => onPreviewPhotoId(f.photo_id)} aria-label="预览原片">
-                              <AvatarImg src={f.crop_url} alt="" className="w-full h-full rounded-[10px] object-cover" fallbackClassName="w-full h-full rounded-[10px] text-xs" loading="lazy" decoding="async" />
+                              <AvatarImg src={f.crop_url} alt="" retryKey={avatarRetryKey} className="w-full h-full rounded-[10px] object-cover" fallbackClassName="w-full h-full rounded-[10px] text-xs" loading="lazy" decoding="async" />
                               {excluded && <span className="cluster-excluded-badge" aria-hidden>×</span>}
                             </button>
                             {passer(f)}
@@ -1214,7 +1256,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                     <div className="flex items-center justify-center gap-4 py-1">
                       <div className="text-center">
                         <button aria-label="预览原片" onClick={() => onPreviewPhotoId(item.face.photo_id)}>
-                          <AvatarImg src={item.face.crop_url} alt="" loading="lazy" decoding="async" className="w-20 h-20 rounded-xl object-cover border-2 border-amber-200" fallbackClassName="w-20 h-20 rounded-xl border-2 border-amber-200 text-lg" />
+                          <AvatarImg src={item.face.crop_url} alt="" retryKey={avatarRetryKey} loading="lazy" decoding="async" className="w-20 h-20 rounded-xl object-cover border-2 border-amber-200" fallbackClassName="w-20 h-20 rounded-xl border-2 border-amber-200 text-lg" />
                         </button>
                         <div className="text-xs text-gray-500 mt-1">待确认</div>
                       </div>
@@ -1224,6 +1266,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                           src={item.suggested_person.cover_url}
                           name={item.suggested_person.name}
                           alt=""
+                          retryKey={avatarRetryKey}
                           loading="lazy"
                           decoding="async"
                           className="w-20 h-20 rounded-xl object-cover border-2 border-blue-200"
@@ -1295,6 +1338,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                         <AvatarImg
                           src={grp.person.cover_url}
                           name={grp.person.name}
+                          retryKey={avatarRetryKey}
                           className="w-9 h-9 rounded-full object-cover border border-blue-200"
                           fallbackClassName="w-9 h-9 rounded-full border border-blue-200 text-sm"
                         />
@@ -1357,6 +1401,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                     src={p.cover_url}
                     name={p.name}
                     alt={p.name}
+                    retryKey={avatarRetryKey}
                     loading="lazy"
                     decoding="async"
                     className="w-11 h-11 rounded-full object-cover shrink-0"
@@ -1387,6 +1432,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                       src={selectedPerson.cover_url}
                       name={selectedPerson.name}
                       alt=""
+                      retryKey={avatarRetryKey}
                       loading="lazy"
                       decoding="async"
                       className="w-14 h-14 rounded-full object-cover border-2 border-blue-200 shrink-0"
@@ -1625,7 +1671,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                           </div>
                           <div className="relative aspect-square bg-gray-100">
                             <button aria-label="预览原片" className="w-full h-full" onClick={() => onPreviewPhotoId(f.photo_id)}>
-                              <AvatarImg src={f.crop_url} name={selectedPerson.name} loading="lazy" decoding="async" alt="" className="w-full h-full object-cover" fallbackClassName="w-full h-full text-xl" />
+                              <AvatarImg src={f.crop_url} name={selectedPerson.name} retryKey={avatarRetryKey} loading="lazy" decoding="async" alt="" className="w-full h-full object-cover" fallbackClassName="w-full h-full text-xl" />
                             </button>
                             <span
                               className={`absolute top-1 left-1 px-1.5 py-0.5 rounded text-xs font-medium ${
@@ -1636,7 +1682,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                             >
                               {f.assignment_source === 'manual' ? '人工确认' : `匹配 ${Math.round(f.confidence * 100)}%`}
                             </span>
-                            <div className="absolute inset-x-1 bottom-1 flex gap-1 opacity-0 group-hover:opacity-100 transition">
+                            <div className="absolute inset-x-1 bottom-1 flex gap-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition">
                               {onRevealPhoto && (
                                 <button
                                   type="button"
@@ -1725,7 +1771,7 @@ export const PeopleStudio: React.FC<PeopleStudioProps> = ({
                 <div key={f.id} className={`bg-white border rounded-xl overflow-hidden flex flex-col ${checkedBg.includes(f.id) ? 'border-blue-500 ring-2 ring-blue-100' : 'border-gray-200'}`}>
                   <div className="relative aspect-square bg-gray-100 overflow-hidden">
                     <button type="button" onClick={() => onPreviewPhotoId(f.photo_id)} aria-label="预览原片" className="w-full h-full block">
-                      <AvatarImg src={f.crop_url} alt="" loading="lazy" decoding="async" fetchPriority="low" className="w-full h-full object-cover" fallbackClassName="w-full h-full text-sm" />
+                      <AvatarImg src={f.crop_url} alt="" retryKey={avatarRetryKey} loading="lazy" decoding="async" fetchPriority="low" className="w-full h-full object-cover" fallbackClassName="w-full h-full text-sm" />
                     </button>
                     <input
                       type="checkbox"

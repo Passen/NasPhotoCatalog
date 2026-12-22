@@ -213,7 +213,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
       faceInputRefs.current[focusedFaceId]?.focus()
     })
     return () => cancelAnimationFrame(frame)
-  }, [focusedFaceId, showFaces])
+  }, [focusedFaceId, showFaces, onlyPendingFaces])
 
   const [advancing, setAdvancing] = useState(false)
   const pendingStepRef = React.useRef<number | null>(null)
@@ -310,12 +310,19 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
 
   const refreshCurrent = async () => {
     const photoId = photo.id
-    const wantBg = publisher && currentView.current.id === photoId && currentView.current.showBgFaces
-    const seq = ++bgReqSeqRef.current
-    const updated = await api.getPhoto(photoId, wantBg)
-    if (currentView.current.id === photoId && seq === bgReqSeqRef.current) {
-      setLoadedFaces({ photoId, includeBg: wantBg, faces: updated.faces ?? [] })
-      setLoadingBg(false)
+    const isCurrent = currentView.current.id === photoId
+    const wantBg = publisher && isCurrent && currentView.current.showBgFaces
+    const seq = isCurrent ? ++bgReqSeqRef.current : -1
+    let updated: PhotoSummary
+    try {
+      updated = await api.getPhoto(photoId, wantBg)
+      if (seq !== -1 && currentView.current.id === photoId && seq === bgReqSeqRef.current) {
+        setLoadedFaces({ photoId, includeBg: wantBg, faces: updated.faces ?? [] })
+      }
+    } finally {
+      if (seq !== -1 && currentView.current.id === photoId && seq === bgReqSeqRef.current) {
+        setLoadingBg(false)
+      }
     }
     onPhotoUpdated({ ...updated, faces: (updated.faces ?? []).filter((f) => !f.is_background) })
     await onRefreshPeople()
@@ -567,6 +574,9 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
                   onClick={(e) => {
                     e.stopPropagation()
                     setShowFaces(true)
+                    if (onlyPendingFaces && f.assignment_source !== 'unassigned' && f.assignment_source !== 'suggested') {
+                      setOnlyPendingFaces(false)
+                    }
                     setHover(f.id)
                     setFocusedFaceId(f.id)
                   }}
@@ -696,6 +706,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
                           <AvatarImg
                             src={f.crop_url}
                             name={f.person_name || f.suggested_person_name || ''}
+                            retryKey={retry}
                             className="w-12 h-12 rounded-full object-cover shrink-0 bg-gray-100"
                             fallbackClassName="w-12 h-12 rounded-full shrink-0 text-base"
                           />
@@ -781,6 +792,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
                       >
                         <AvatarImg
                           src={f.crop_url}
+                          retryKey={retry}
                           className="w-10 h-10 rounded-full object-cover shrink-0 bg-gray-100 opacity-80"
                           fallbackClassName="w-10 h-10 rounded-full shrink-0 text-xs"
                         />

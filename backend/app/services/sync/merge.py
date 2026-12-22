@@ -51,6 +51,40 @@ def _valid_face_crop_rel(rel: Any) -> str:
     return p.as_posix()
 
 
+def _unique_person_name_in(
+    conn: sqlite3.Connection,
+    base_name: str,
+    pid: str,
+    *,
+    exclude_id: str = "",
+    taken_names: dict[str, str] | None = None,
+) -> str:
+    """Return a guaranteed UNIQUE person name via base -> '(NAS pid)' -> '(NAS pid #n)'."""
+    clean = (base_name or "").strip() or f"已恢复人物 ({pid[:6]})"
+    owner_id = exclude_id or pid
+
+    def _taken(cand: str) -> bool:
+        if taken_names is not None:
+            owner = taken_names.get(cand)
+            if owner is not None and owner != owner_id:
+                return True
+        if exclude_id:
+            return conn.execute("SELECT 1 FROM persons WHERE name=? AND id!=?", (cand, exclude_id)).fetchone() is not None
+        return conn.execute("SELECT 1 FROM persons WHERE name=?", (cand,)).fetchone() is not None
+
+    if not _taken(clean):
+        return clean
+    first = f"{clean} (NAS {pid})"
+    if not _taken(first):
+        return first
+    n = 2
+    while True:
+        cand = f"{clean} (NAS {pid} #{n})"
+        if not _taken(cand):
+            return cand
+        n += 1
+
+
 def _ensure_person(
     conn: sqlite3.Connection,
     person_id: str | None,
@@ -64,17 +98,18 @@ def _ensure_person(
     if resolved and conn.execute("SELECT 1 FROM tombstones WHERE entity_type='person' AND entity_id=?", (resolved,)).fetchone():
         return None
     clean_name = (name or "").strip()
-    if clean_name:
+    if not clean_name:
+        return None
+    if not resolved:
         by_name = conn.execute("SELECT id FROM persons WHERE name=?", (clean_name,)).fetchone()
-        if by_name:
-            return str(by_name[0])
-    if resolved and clean_name:
-        conn.execute(
-            "INSERT OR IGNORE INTO persons(id, name, role_tag, created_at) VALUES (?,?,?,?)",
-            (resolved, clean_name, (role_tag or "").strip(), created_at or now_iso()),
-        )
-        if conn.execute("SELECT 1 FROM persons WHERE id=?", (resolved,)).fetchone():
-            return resolved
+        return str(by_name[0]) if by_name else None
+    insert_name = _unique_person_name_in(conn, clean_name, resolved, exclude_id=resolved)
+    conn.execute(
+        "INSERT OR IGNORE INTO persons(id, name, role_tag, created_at) VALUES (?,?,?,?)",
+        (resolved, insert_name, (role_tag or "").strip(), created_at or now_iso()),
+    )
+    if conn.execute("SELECT 1 FROM persons WHERE id=?", (resolved,)).fetchone():
+        return resolved
     return None
 
 
@@ -105,7 +140,16 @@ def _bbox_iou(a, b) -> float:
     return area / union if union > 0 else 0.0
 
 
-def _import_faces(conn, db, faces, feedback, affected, *, alias_map: dict[str, str] | None = None):
+def _import_faces(
+    conn,
+    db,
+    faces,
+    feedback,
+    affected,
+    *,
+    alias_map: dict[str, str] | None = None,
+    has_pending_face_op=None,
+):
     inserted = set()
     for f in faces:
         fid = _resolve_face_alias(conn, f["id"])
@@ -130,6 +174,10 @@ def _import_faces(conn, db, faces, feedback, affected, *, alias_map: dict[str, s
         manual = pid and f.get("assignment_source") == "manual"
         if existing:
             if not manual or existing["assignment_source"] == "manual" or existing["is_background"]:
+                continue
+            if has_pending_face_op is not None and (
+                has_pending_face_op(fid) or (f["id"] != fid and has_pending_face_op(f["id"]))
+            ):
                 continue
             if existing["person_id"]:
                 affected.add(existing["person_id"])
@@ -158,6 +206,10 @@ def _import_faces(conn, db, faces, feedback, affected, *, alias_map: dict[str, s
             db.add_feedback_in(conn, fid, pid, "confirmed")
     for item in feedback:
         fid = _resolve_face_alias(conn, item["face_id"])
+        if has_pending_face_op is not None and (
+            has_pending_face_op(fid) or (item["face_id"] != fid and has_pending_face_op(item["face_id"]))
+        ):
+            continue
         pid = _resolve_merged_person(conn, item["person_id"])
         if not pid or not conn.execute("SELECT 1 FROM persons WHERE id=?", (pid,)).fetchone():
             continue
@@ -174,6 +226,7 @@ def _apply_single_op_in(
     *,
     affected_persons: set[str],
     discard=None,
+    has_pending_face_op=None,
 ) -> None:
     """Apply ONE operation directly via targeted delta SQL (zero full-table rebuild!)."""
     etype = str(op.get("entity_type") or "")
@@ -187,6 +240,77 @@ def _apply_single_op_in(
         if operation in {"face.assign", "face.reject", "face.set_background", "face.restore"}:
             review_actions.invalidate_undo_in(conn, eid)
     if etype == "person":
+        if operation == "person.restore":
+            restore_pid = str(payload.get("person_id") or eid or "").strip()
+            if not restore_pid:
+                return
+            unmerge_from = str(payload.get("unmerge_from") or "").strip()
+            conn.execute("DELETE FROM tombstones WHERE entity_type='person' AND entity_id=?", (restore_pid,))
+            conn.execute("DELETE FROM person_merges WHERE source_person_id=?", (restore_pid,))
+            pref_name = str(payload.get("name") or "").strip()
+            role_tag = str(payload.get("role_tag") or "").strip()
+            _recreate_person_in(
+                conn,
+                restore_pid,
+                preferred_name=pref_name,
+                role_tag=role_tag,
+                created_at=created_at,
+                drop_tombstone=True,
+            )
+            updates: dict[str, Any] = {}
+            if pref_name:
+                updates["name"] = _unique_person_name_in(conn, pref_name, restore_pid, exclude_id=restore_pid)
+            if "role_tag" in payload and payload["role_tag"] is not None:
+                updates["role_tag"] = role_tag
+            if "threshold_override" in payload:
+                updates["threshold_override"] = payload["threshold_override"]
+            if "manual_cover_face_id" in payload:
+                mcov = _resolve_face_alias(conn, payload.get("manual_cover_face_id"))
+                updates["manual_cover_face_id"] = mcov or None
+            if "cover_face_id" in payload:
+                cov = _resolve_face_alias(conn, payload.get("cover_face_id"))
+                if cov:
+                    updates["cover_face_id"] = cov
+            if updates:
+                sets = ",".join(f"{k}=?" for k in updates)
+                conn.execute(f"UPDATE persons SET {sets} WHERE id=?", (*updates.values(), restore_pid))
+            resolved_unmerge = _resolve_merged_person(conn, unmerge_from) if unmerge_from else None
+            for raw_fid in payload.get("face_ids") or []:
+                fid = _resolve_face_alias(conn, str(raw_fid))
+                if has_pending_face_op is not None and (
+                    has_pending_face_op(fid) or (str(raw_fid) != fid and has_pending_face_op(str(raw_fid)))
+                ):
+                    continue
+                frow = conn.execute("SELECT person_id FROM faces WHERE id=?", (fid,)).fetchone()
+                if not frow:
+                    continue
+                old_pid = frow["person_id"]
+                conn.execute(
+                    """UPDATE faces
+                       SET person_id=?, suggested_person_id=NULL, cluster_id=NULL,
+                           assignment_source='manual', confidence=1.0, is_background=0, hidden_at=''
+                       WHERE id=?""",
+                    (restore_pid, fid),
+                )
+                if unmerge_from and unmerge_from != restore_pid:
+                    conn.execute(
+                        "DELETE FROM face_feedback WHERE face_id=? AND person_id=? AND feedback_type='confirmed'",
+                        (fid, unmerge_from),
+                    )
+                if resolved_unmerge and resolved_unmerge not in (restore_pid, unmerge_from):
+                    conn.execute(
+                        "DELETE FROM face_feedback WHERE face_id=? AND person_id=? AND feedback_type='confirmed'",
+                        (fid, resolved_unmerge),
+                    )
+                db.add_feedback_in(conn, fid, restore_pid, "confirmed")
+                if old_pid and old_pid != restore_pid:
+                    affected_persons.add(old_pid)
+            affected_persons.add(restore_pid)
+            if unmerge_from and conn.execute("SELECT 1 FROM persons WHERE id=?", (unmerge_from,)).fetchone():
+                affected_persons.add(unmerge_from)
+            if resolved_unmerge and conn.execute("SELECT 1 FROM persons WHERE id=?", (resolved_unmerge,)).fetchone():
+                affected_persons.add(resolved_unmerge)
+            return
         pid = _resolve_merged_person(conn, eid) or eid
         if operation == "person.create":
             name = str(payload.get("name") or "").strip()
@@ -199,12 +323,10 @@ def _apply_single_op_in(
                 if payload.get("name"):
                     _ensure_person(conn, pid, str(payload["name"]), str(payload.get("role_tag") or ""), created_at)
                 return
-            updates: dict[str, Any] = {}
+            updates = {}
             if "name" in payload and str(payload["name"]).strip():
                 new_name = str(payload["name"]).strip()
-                clash = conn.execute("SELECT id FROM persons WHERE name=? AND id!=?", (new_name, pid)).fetchone()
-                if not clash:
-                    updates["name"] = new_name
+                updates["name"] = _unique_person_name_in(conn, new_name, pid, exclude_id=pid)
             if "role_tag" in payload and payload["role_tag"] is not None:
                 updates["role_tag"] = str(payload["role_tag"]).strip()
             if "threshold_override" in payload:
@@ -232,16 +354,14 @@ def _apply_single_op_in(
                 ).fetchone()
             ):
                 conn.execute("DELETE FROM person_merges WHERE source_person_id=? AND target_person_id=?", (tgt, src))
-                conn.execute("DELETE FROM tombstones WHERE entity_type='person' AND entity_id=?", (tgt,))
-                tname = str(payload.get("target_name") or "").strip() or f"合并人物 ({tgt[:6]})"
-                clash = conn.execute("SELECT id FROM persons WHERE name=? AND id!=?", (tname, tgt)).fetchone()
-                if clash and str(clash[0]) == src:
-                    conn.execute("UPDATE persons SET name=? WHERE id=?", (f"__merge_tmp_{src}", src))
-                elif clash:
-                    tname = f"{tname} (NAS {tgt})"
-                conn.execute(
-                    "INSERT OR IGNORE INTO persons(id, name, role_tag, created_at) VALUES (?,?,?,?)",
-                    (tgt, tname, str(payload.get("target_role_tag") or "").strip(), created_at),
+                _recreate_person_in(
+                    conn,
+                    tgt,
+                    preferred_name=str(payload.get("target_name") or "").strip() or f"合并人物 ({tgt[:6]})",
+                    role_tag=str(payload.get("target_role_tag") or "").strip(),
+                    created_at=created_at,
+                    drop_tombstone=True,
+                    clash_temp_rename_id=src,
                 )
             src_id = _resolve_merged_person(conn, src) or src
             tgt_id = _resolve_merged_person(conn, tgt) or tgt
@@ -361,6 +481,7 @@ def _apply_single_op_in(
                             "payload": {
                                 "person_id": item.get("person_id"),
                                 "person_name": item.get("person_name"),
+                                "role_tag": item.get("role_tag", ""),
                                 "crop_rel_path": item.get("crop_rel_path"),
                             },
                             "created_at": created_at,
@@ -446,12 +567,21 @@ def _apply_single_op_in(
                 continue
             if conn.execute("SELECT 1 FROM tombstones WHERE entity_type='person' AND entity_id=?", (pid,)).fetchone():
                 continue
-            conn.execute("""INSERT OR IGNORE INTO persons(id,name,role_tag,created_at)
-                            VALUES (?,?,?,?)""", (pid, name, person["role_tag"], person["created_at"]))
-            if not conn.execute("SELECT 1 FROM persons WHERE id=?", (pid,)).fetchone():
-                conn.execute("INSERT INTO persons(id,name,created_at) VALUES (?,?,?)",
-                             (pid, f"{name} (NAS {pid})", person["created_at"]))
-        _import_faces(conn, db, payload.get("faces") or [], payload.get("face_feedback") or [], affected_persons)
+            if conn.execute("SELECT 1 FROM persons WHERE id=?", (pid,)).fetchone():
+                continue
+            unique_name = _unique_person_name_in(conn, name, pid, exclude_id=pid)
+            conn.execute(
+                "INSERT OR IGNORE INTO persons(id,name,role_tag,created_at) VALUES (?,?,?,?)",
+                (pid, unique_name, person.get("role_tag") or "", person["created_at"]),
+            )
+        _import_faces(
+            conn,
+            db,
+            payload.get("faces") or [],
+            payload.get("face_feedback") or [],
+            affected_persons,
+            has_pending_face_op=has_pending_face_op,
+        )
 
 
 def _split(op):
@@ -502,6 +632,8 @@ _PERSON_FIELD_LABELS: dict[str, str] = {
     "__delete__": "删除人物",
     "__merge__": "合并人物",
     "__merge_target__": "合并人物",
+    "__restore__": "恢复人物",
+    "__unmerge__": "撤销合并",
 }
 
 
@@ -528,24 +660,40 @@ def _describe(conn, etype, eid, op, value, field: str = ""):
         person = conn.execute("SELECT name FROM persons WHERE id=?", (eid,)).fetchone()
         before = _loads(op.get("before_json") if "before_json" in op else op.get("before"))
         payload = _loads(op.get("payload_json") if "payload_json" in op else op.get("payload"))
+        operation = str(op.get("operation") or "")
+        is_merge_target = (
+            operation == "person.merge"
+            and (
+                field == "__merge_target__"
+                or (field != "__merge__" and str(payload.get("target_person_id") or "") == eid)
+            )
+        )
         person_name = (
             (str(person[0]) if person and person[0] else "")
-            or str(before.get("name") or "")
-            or str(payload.get("target_name") or "")
+            or (
+                str(payload.get("target_name") or "")
+                if is_merge_target
+                else str(before.get("name") or "")
+            )
             or str(payload.get("name") or "")
             or "未命名人物"
         )
-        operation = str(op.get("operation") or "")
         effective_field = field
         if not effective_field:
             if operation == "person.delete":
                 effective_field = "__delete__"
             elif operation == "person.merge":
                 effective_field = "__merge__"
+            elif operation == "person.restore":
+                effective_field = "__restore__"
             elif operation == "person.set_cover":
                 effective_field = "manual_cover_face_id"
         if effective_field == "__delete__":
             label = f"删除人物「{person_name}」"
+        elif effective_field == "__restore__":
+            label = f"恢复人物「{person_name}」"
+        elif effective_field == "__unmerge__":
+            label = f"从「{person_name}」拆回人物"
         elif effective_field in ("__merge__", "__merge_target__"):
             tgt_id = str(payload.get("target_person_id") or value or "")
             tgt_row = conn.execute("SELECT name FROM persons WHERE id=?", (tgt_id,)).fetchone() if tgt_id else None
@@ -592,6 +740,13 @@ def _op_targets(op: dict[str, Any], conn=None) -> list[tuple[str, str, str, Any]
             src = str(payload.get("source_person_id") or "")
             target = str(payload.get("target_person_id") or eid)
             return [("person", src, "__merge__", target), ("person", target, "__merge_target__", src)]
+        if operation == "person.restore":
+            restore_pid = str(payload.get("person_id") or eid)
+            atoms = [("person", restore_pid, "__restore__", True)]
+            unmerge_from = str(payload.get("unmerge_from") or "")
+            if unmerge_from:
+                atoms.append(("person", unmerge_from, "__unmerge__", restore_pid))
+            return atoms
 
     def state(fid, action, value):
         return ("face", _resolve_face_alias(conn, fid), "face_state", (action, value))
@@ -642,7 +797,7 @@ def _conflict_summary(
         flabel = _PERSON_FIELD_LABELS.get(field, field)
         l_txt = local_label or (str(local_val) if local_val not in (None, "") else "空")
         r_txt = remote_label or (str(remote_val) if remote_val not in (None, "") else "空")
-        if field in ("__delete__", "__merge__", "__merge_target__"):
+        if field in ("__delete__", "__merge__", "__merge_target__", "__restore__", "__unmerge__"):
             return f"人物「{pname}」存在操作冲突：本机「{l_txt}」，NAS「{r_txt}」"
         return f"人物「{pname}」的{flabel}存在冲突：本机「{l_txt}」，NAS「{r_txt}」"
     if etype == "face":
@@ -700,6 +855,20 @@ def _local_assign_refs(conn, index, pid):
                     yield op, entity, field, value
 
 
+def _pending_face_ids_in(conn: sqlite3.Connection, *, exclude_op_ids: Iterable[str] = ()) -> set[str]:
+    """Collect canonical face IDs targeted by currently pending local sync_ops."""
+    excluded = set(exclude_op_ids)
+    fids: set[str] = set()
+    for row in conn.execute("SELECT * FROM sync_ops WHERE status='pending'"):
+        if str(row["op_id"]) in excluded:
+            continue
+        op = dict(row)
+        for kind, eid, _, _ in _op_targets(op, conn):
+            if kind == "face" and eid:
+                fids.add(eid)
+    return fids
+
+
 def _recreate_person_in(
     conn: sqlite3.Connection,
     pid: str,
@@ -714,13 +883,14 @@ def _recreate_person_in(
         conn.execute("DELETE FROM tombstones WHERE entity_type='person' AND entity_id=?", (pid,))
     if conn.execute("SELECT 1 FROM persons WHERE id=?", (pid,)).fetchone():
         return
-    name = (preferred_name or "").strip() or f"已恢复人物 ({pid[:6]})"
-    clash = conn.execute("SELECT id FROM persons WHERE name=? AND id!=?", (name, pid)).fetchone()
-    if clash:
-        if clash_temp_rename_id and str(clash[0]) == clash_temp_rename_id:
-            conn.execute("UPDATE persons SET name=? WHERE id=?", (f"__merge_tmp_{clash_temp_rename_id}", clash_temp_rename_id))
-        else:
-            name = f"{name} (NAS {pid})"
+    base_name = (preferred_name or "").strip() or f"已恢复人物 ({pid[:6]})"
+    clash = conn.execute("SELECT id FROM persons WHERE name=? AND id!=?", (base_name, pid)).fetchone()
+    if clash and clash_temp_rename_id and str(clash[0]) == clash_temp_rename_id:
+        tmp_name = _unique_person_name_in(
+            conn, f"__merge_tmp_{clash_temp_rename_id}", clash_temp_rename_id, exclude_id=clash_temp_rename_id
+        )
+        conn.execute("UPDATE persons SET name=? WHERE id=?", (tmp_name, clash_temp_rename_id))
+    name = _unique_person_name_in(conn, base_name, pid, exclude_id=pid)
     conn.execute(
         "INSERT OR IGNORE INTO persons(id, name, role_tag, created_at) VALUES (?,?,?,?)",
         (pid, name, (role_tag or "").strip(), created_at or now_iso()),
@@ -756,6 +926,12 @@ def merge_and_apply_remote_ops(
             return conn.execute("SELECT 1 FROM sync_applied WHERE op_id=?", (op_id,)).fetchone()
 
         has_pending = _index_pending(conn, index, check_cancel)
+
+        def _has_pending_face_op(fid: str) -> bool:
+            return bool(
+                has_pending
+                and index.execute("SELECT 1 FROM targets WHERE kind='face' AND entity=? LIMIT 1", (fid,)).fetchone()
+            )
 
         conflicted_local_ids: set[str] = set()
         deduped_local_ids: set[str] = set()
@@ -980,7 +1156,14 @@ def merge_and_apply_remote_ops(
             if not has_conflict:
                 if rop.get("entity_type") == "folder" and rop.get("operation") == "folder.scope":
                     scope_changed = True
-                _apply_single_op_in(conn, db, rop, affected_persons=affected_persons, discard=discard)
+                _apply_single_op_in(
+                    conn,
+                    db,
+                    rop,
+                    affected_persons=affected_persons,
+                    discard=discard,
+                    has_pending_face_op=_has_pending_face_op if has_pending else None,
+                )
                 conn.execute(
                     "INSERT OR IGNORE INTO sync_applied(op_id, commit_id, revision, applied_at) VALUES (?,?,?,?)",
                     (rop_id, rop.get("commit_id", commit_id), rop.get("revision", revision), now_iso()),
@@ -1062,10 +1245,13 @@ def _resolve_conflict_row_in(
             if l_operation == "person.delete":
                 del_pid = str(local_op.get("entity_id") or l_payload.get("person_id") or "")
                 if del_pid:
+                    r_operation = str((remote_op or {}).get("operation") or "")
+                    r_tgt = str(r_payload.get("target_person_id") or (remote_op or {}).get("entity_id") or "")
+                    use_r_target_name = r_operation == "person.merge" and r_tgt == del_pid
                     preferred_name = (
                         str(r_payload.get("person_name") or "")
                         or str(r_payload.get("name") or "")
-                        or str(r_payload.get("target_name") or "")
+                        or (str(r_payload.get("target_name") or "") if use_r_target_name else "")
                         or str(base_info.get("name") or "")
                         or str(local_info.get("person_name") or "")
                     )
@@ -1073,13 +1259,31 @@ def _resolve_conflict_row_in(
                         conn,
                         del_pid,
                         preferred_name=preferred_name,
-                        role_tag=str(r_payload.get("role_tag") or r_payload.get("target_role_tag") or base_info.get("role_tag") or ""),
+                        role_tag=str(
+                            r_payload.get("role_tag")
+                            or (r_payload.get("target_role_tag") if use_r_target_name else "")
+                            or base_info.get("role_tag")
+                            or ""
+                        ),
                         created_at=str((remote_op or {}).get("created_at") or now_iso()),
                     )
+                    if base_info.get("threshold_override") is not None:
+                        conn.execute(
+                            "UPDATE persons SET threshold_override=? WHERE id=? AND threshold_override IS NULL",
+                            (base_info["threshold_override"], del_pid),
+                        )
+                    if base_info.get("manual_cover_face_id"):
+                        mcov = _resolve_face_alias(conn, str(base_info["manual_cover_face_id"]))
+                        conn.execute(
+                            "UPDATE persons SET manual_cover_face_id=? WHERE id=? AND manual_cover_face_id IS NULL",
+                            (mcov, del_pid),
+                        )
                     for restored_fid in base_info.get("face_ids") or []:
                         rfid = _resolve_face_alias(conn, str(restored_fid))
                         conn.execute(
-                            """UPDATE faces SET person_id=?, assignment_source='manual', confidence=1.0
+                            """UPDATE faces
+                               SET person_id=?, suggested_person_id=NULL, cluster_id=NULL,
+                                   assignment_source='manual', confidence=1.0, hidden_at=''
                                WHERE id=? AND person_id IS NULL AND is_background=0""",
                             (del_pid, rfid),
                         )
@@ -1098,24 +1302,66 @@ def _resolve_conflict_row_in(
                     r_src = str(r_payload.get("source_person_id") or "")
                     r_tgt = str(r_payload.get("target_person_id") or (remote_op or {}).get("entity_id") or "")
                     is_cross_merge = r_operation == "person.merge" and r_src == l_tgt and r_tgt == l_src
-                    if is_cross_merge or str((remote_op or {}).get("entity_id") or "") == l_src:
-                        preferred_name = (
-                            str(r_payload.get("target_name") or "")
-                            or str(r_payload.get("name") or "")
-                            or str(r_payload.get("person_name") or "")
-                            or str(base_info.get("name") or "")
-                            or str(local_info.get("person_name") or "")
+                    remote_targets_l_src = str((remote_op or {}).get("entity_id") or "") == l_src
+                    preferred_name = (
+                        (str(r_payload.get("target_name") or "") if is_cross_merge else "")
+                        or (str(r_payload.get("name") or "") if remote_targets_l_src else "")
+                        or (str(r_payload.get("person_name") or "") if remote_targets_l_src else "")
+                        or str(base_info.get("name") or "")
+                        or str(local_info.get("person_name") or "")
+                    )
+                    role_tag = str(
+                        (r_payload.get("target_role_tag") if is_cross_merge else "")
+                        or (r_payload.get("role_tag") if remote_targets_l_src else "")
+                        or base_info.get("role_tag")
+                        or ""
+                    )
+                    _recreate_person_in(
+                        conn,
+                        l_src,
+                        preferred_name=preferred_name,
+                        role_tag=role_tag,
+                        created_at=str((remote_op or {}).get("created_at") or now_iso()),
+                        clash_temp_rename_id=l_tgt if is_cross_merge else "",
+                    )
+                    if base_info.get("threshold_override") is not None:
+                        conn.execute(
+                            "UPDATE persons SET threshold_override=? WHERE id=? AND threshold_override IS NULL",
+                            (base_info["threshold_override"], l_src),
                         )
-                        _recreate_person_in(
-                            conn,
-                            l_src,
-                            preferred_name=preferred_name,
-                            role_tag=str(r_payload.get("target_role_tag") or r_payload.get("role_tag") or ""),
-                            created_at=str((remote_op or {}).get("created_at") or now_iso()),
-                            clash_temp_rename_id=l_tgt if is_cross_merge else "",
+                    if base_info.get("manual_cover_face_id"):
+                        mcov = _resolve_face_alias(conn, str(base_info["manual_cover_face_id"]))
+                        conn.execute(
+                            "UPDATE persons SET manual_cover_face_id=? WHERE id=? AND manual_cover_face_id IS NULL",
+                            (mcov, l_src),
                         )
+                    if not is_cross_merge:
+                        for restored_fid in base_info.get("face_ids") or []:
+                            rfid = _resolve_face_alias(conn, str(restored_fid))
+                            conn.execute(
+                                """UPDATE faces
+                                   SET person_id=?, suggested_person_id=NULL, cluster_id=NULL,
+                                       assignment_source='manual', confidence=1.0, hidden_at=''
+                                   WHERE id=? AND (person_id=? OR person_id IS NULL) AND is_background=0""",
+                                (l_src, rfid, l_tgt),
+                            )
+                            if conn.execute("SELECT 1 FROM faces WHERE id=? AND person_id=?", (rfid, l_src)).fetchone():
+                                conn.execute(
+                                    "DELETE FROM face_feedback WHERE face_id=? AND person_id=? AND feedback_type='confirmed'",
+                                    (rfid, l_tgt),
+                                )
+                                db.add_feedback_in(conn, rfid, l_src, "confirmed")
+                    affected.add(l_src)
+                    affected.add(l_tgt)
         if remote_op:
-            _apply_single_op_in(conn, db, remote_op, affected_persons=affected)
+            pending_fids = _pending_face_ids_in(conn, exclude_op_ids=related_ids)
+            _apply_single_op_in(
+                conn,
+                db,
+                remote_op,
+                affected_persons=affected,
+                has_pending_face_op=pending_fids.__contains__ if pending_fids else None,
+            )
             rop_id = str(remote_op.get("op_id") or row["remote_op_id"])
             if rop_id:
                 conn.execute(
@@ -1178,6 +1424,133 @@ def _resolve_conflict_row_in(
             conn.execute("UPDATE sync_ops SET status='pending' WHERE op_id=?", (local_op_id,))
         for lid in dropped_ids:
             conn.execute("UPDATE sync_ops SET status='dropped' WHERE op_id=? AND status='conflict'", (lid,))
+
+        # When keeping local changes against a remote person.delete or person.merge, emit a
+        # person.restore op ordered strictly BEFORE all re-queued pending ops so peers clear
+        # tombstones/person_merges and recreate the person + faces before replaying local ops!
+        r_operation = str((remote_op or {}).get("operation") or "") if isinstance(remote_op, dict) else ""
+        r_payload = (
+            _loads(remote_op.get("payload_json") if "payload_json" in remote_op else remote_op.get("payload"))
+            if isinstance(remote_op, dict)
+            else {}
+        )
+        restore_pid = ""
+        unmerge_from = ""
+        if r_operation == "person.delete":
+            restore_pid = str(r_payload.get("person_id") or (remote_op or {}).get("entity_id") or "").strip()
+        elif r_operation == "person.merge":
+            restore_pid = str(r_payload.get("source_person_id") or "").strip()
+            unmerge_from = str(r_payload.get("target_person_id") or (remote_op or {}).get("entity_id") or "").strip()
+        if restore_pid:
+            live_person = conn.execute("SELECT * FROM persons WHERE id=?", (restore_pid,)).fetchone()
+            restore_payload: dict[str, Any] | None = None
+            if live_person:
+                live_face_ids = [
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT id FROM faces WHERE person_id=? AND is_background=0 ORDER BY id",
+                        (restore_pid,),
+                    )
+                ]
+                restore_payload = {
+                    "person_id": restore_pid,
+                    "name": live_person["name"],
+                    "role_tag": live_person["role_tag"] or "",
+                    "threshold_override": live_person["threshold_override"],
+                    "cover_face_id": live_person["cover_face_id"],
+                    "manual_cover_face_id": live_person["manual_cover_face_id"],
+                    "face_ids": live_face_ids,
+                    "unmerge_from": unmerge_from,
+                }
+            elif restore_pid in destructive_person_ids or base_info or unmerge_from:
+                # Local op itself deleted/merged `restore_pid`; synthesize `person.restore` from its
+                # captured `before` snapshot so peers unmerge/clear tombstones & restore `restore_pid`'s
+                # faces BEFORE replaying the local `person.delete` / `person.merge` cleanly.
+                local_op_before = (
+                    _loads(
+                        local_op_obj.get("before_json")
+                        if "before_json" in local_op_obj
+                        else local_op_obj.get("before")
+                    )
+                    if isinstance(local_op_obj, dict)
+                    else {}
+                )
+                snap = {**local_op_before, **base_info}
+                snap_face_ids = [str(fid) for fid in (snap.get("face_ids") or []) if fid]
+                restore_payload = {
+                    "person_id": restore_pid,
+                    "name": str(snap.get("name") or local_info.get("person_name") or f"已恢复人物 ({restore_pid[:6]})"),
+                    "role_tag": str(snap.get("role_tag") or ""),
+                    "threshold_override": snap.get("threshold_override"),
+                    "cover_face_id": snap.get("cover_face_id"),
+                    "manual_cover_face_id": snap.get("manual_cover_face_id"),
+                    "face_ids": snap_face_ids,
+                    "unmerge_from": unmerge_from,
+                }
+            if restore_payload is not None:
+                restore_json = json.dumps(restore_payload, ensure_ascii=False, separators=(",", ":"))
+                existing_restore = conn.execute(
+                    "SELECT op_id, local_seq FROM sync_ops WHERE status='pending' AND operation='person.restore' AND entity_id=? LIMIT 1",
+                    (restore_pid,),
+                ).fetchone()
+                if existing_restore:
+                    er_id = str(existing_restore["op_id"])
+                    er_seq = int(existing_restore["local_seq"])
+                    min_other_row = conn.execute(
+                        "SELECT MIN(local_seq) FROM sync_ops WHERE status IN ('pending', 'conflict') AND op_id!=?",
+                        (er_id,),
+                    ).fetchone()
+                    if min_other_row and min_other_row[0] is not None and er_seq >= int(min_other_row[0]):
+                        target_seq = max(1, int(min_other_row[0]))
+                        conn.execute(
+                            "UPDATE sync_ops SET local_seq = local_seq + 1 WHERE status IN ('pending', 'conflict') AND op_id!=? AND local_seq >= ?",
+                            (er_id, target_seq),
+                        )
+                        conn.execute(
+                            "UPDATE sync_ops SET local_seq=?, payload_json=?, created_at=? WHERE op_id=?",
+                            (target_seq, restore_json, now_iso(), er_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE sync_ops SET payload_json=?, created_at=? WHERE op_id=?",
+                            (restore_json, now_iso(), er_id),
+                        )
+                else:
+                    min_seq_row = conn.execute(
+                        "SELECT MIN(local_seq) FROM sync_ops WHERE status IN ('pending', 'conflict')"
+                    ).fetchone()
+                    if min_seq_row and min_seq_row[0] is not None:
+                        restore_seq = max(1, int(min_seq_row[0]))
+                        conn.execute(
+                            "UPDATE sync_ops SET local_seq = local_seq + 1 WHERE status IN ('pending', 'conflict') AND local_seq >= ?",
+                            (restore_seq,),
+                        )
+                    else:
+                        max_seq_row = conn.execute("SELECT COALESCE(MAX(local_seq), 0) + 1 FROM sync_ops").fetchone()
+                        restore_seq = int(max_seq_row[0]) if max_seq_row else 1
+                    device_id = str(
+                        (local_op_obj.get("device_id") if isinstance(local_op_obj, dict) else "")
+                        or (local_op.get("device_id") if isinstance(local_op, dict) else "")
+                        or "local"
+                    )
+                    conn.execute(
+                        """INSERT INTO sync_ops
+                           (op_id, device_id, local_seq, base_revision, entity_type, entity_id,
+                            operation, before_json, payload_json, created_at, status)
+                           VALUES (?,?,?,?,?,?,?,?,?,?, 'pending')""",
+                        (
+                            uuid.uuid4().hex,
+                            device_id,
+                            restore_seq,
+                            db.sync_base_revision_in(conn),
+                            "person",
+                            restore_pid,
+                            "person.restore",
+                            "{}",
+                            restore_json,
+                            now_iso(),
+                        ),
+                    )
         rop_id = str((remote_op or {}).get("op_id") or row["remote_op_id"])
         if rop_id:
             conn.execute(

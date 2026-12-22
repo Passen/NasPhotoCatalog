@@ -51,13 +51,30 @@ const RAIL_WIDTH_KEY = 'npc_rail_width'
 const RAIL_COLLAPSED_KEY = 'npc_rail_collapsed'
 
 function maxAllowedRailWidth(viewportWidth: number): number {
-  return Math.max(RAIL_MIN, Math.min(RAIL_MAX, viewportWidth - 680))
+  return Math.max(RAIL_MIN, Math.min(RAIL_MAX, viewportWidth - 780))
+}
+
+function defaultRailWidth(viewportWidth: number): number {
+  return viewportWidth <= 1100 ? 220 : viewportWidth <= 1350 ? 240 : RAIL_DEFAULT
 }
 
 function clampRailWidth(width: number, viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1440): number {
   const maxW = maxAllowedRailWidth(viewportWidth)
-  const safe = Number.isFinite(width) ? Math.round(width) : RAIL_DEFAULT
+  const safe = Number.isFinite(width) ? Math.round(width) : defaultRailWidth(viewportWidth)
   return Math.max(RAIL_MIN, Math.min(maxW, safe))
+}
+
+function readSavedRailWidth(): number | null {
+  try {
+    const raw = localStorage.getItem(RAIL_WIDTH_KEY)
+    if (raw !== null && raw.trim() !== '') {
+      const saved = Number(raw)
+      if (Number.isFinite(saved) && saved > 0) {
+        return Math.max(RAIL_MIN, Math.min(RAIL_MAX, Math.round(saved)))
+      }
+    }
+  } catch { /* ignore */ }
+  return null
 }
 
 const EMPTY_STATS: PeopleStats = {
@@ -156,18 +173,8 @@ export default function App() {
   const [includeSubfolders, setIncludeSubfolders] = useState(false)
   const [folders, setFolders] = useState<Awaited<ReturnType<typeof api.listFolders>>>([])
   const folderTree = useMemo(() => buildFolderTree(folders), [folders])
-  const [railWidth, setRailWidth] = useState<number>(() => {
-    try {
-      const raw = localStorage.getItem(RAIL_WIDTH_KEY)
-      if (raw !== null && raw.trim() !== '') {
-        const saved = Number(raw)
-        if (Number.isFinite(saved) && saved > 0) {
-          return Math.max(RAIL_MIN, Math.min(RAIL_MAX, Math.round(saved)))
-        }
-      }
-    } catch { /* ignore */ }
-    return RAIL_DEFAULT
-  })
+  const [customRailWidth, setCustomRailWidth] = useState<number | null>(() => readSavedRailWidth())
+  const hasCustomRailWidth = customRailWidth !== null
   const [viewportWidth, setViewportWidth] = useState<number>(() => (typeof window !== 'undefined' ? window.innerWidth : 1440))
   const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
     try { return localStorage.getItem(RAIL_COLLAPSED_KEY) === '1' } catch { return false }
@@ -177,13 +184,17 @@ export default function App() {
     startX: number
     startW: number
     currentW: number
+    moved: boolean
     target: HTMLDivElement | null
     pointerId: number
     onMove: (ev: PointerEvent) => void
     onUp: (ev: PointerEvent) => void
     onCancel: (ev: PointerEvent) => void
   } | null>(null)
-  const clampedRailWidth = clampRailWidth(railWidth, viewportWidth)
+  const clampedRailWidth = clampRailWidth(
+    hasCustomRailWidth ? customRailWidth : defaultRailWidth(viewportWidth),
+    viewportWidth,
+  )
 
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth)
@@ -217,45 +228,51 @@ export default function App() {
     const target = e.currentTarget
     const pointerId = e.pointerId
     try { target.setPointerCapture(pointerId) } catch { /* ignore */ }
-    const startW = clampRailWidth(railWidth, window.innerWidth)
+    const startW = clampRailWidth(customRailWidth ?? defaultRailWidth(window.innerWidth), window.innerWidth)
     const onMove = (ev: PointerEvent) => {
       const drag = railDragRef.current
       if (!drag) return
+      if (Math.abs(ev.clientX - drag.startX) < 1 && !drag.moved) return
+      drag.moved = true
       const nextW = clampRailWidth(drag.startW + (ev.clientX - drag.startX), window.innerWidth)
       drag.currentW = nextW
-      setRailWidth(nextW)
+      setCustomRailWidth(nextW)
     }
     const onUp = () => {
       const drag = railDragRef.current
       if (!drag) return
       const finalW = drag.currentW
+      const didMove = drag.moved
       cleanupRailDrag()
-      try { localStorage.setItem(RAIL_WIDTH_KEY, String(finalW)) } catch { /* ignore */ }
+      if (didMove) {
+        try { localStorage.setItem(RAIL_WIDTH_KEY, String(finalW)) } catch { /* ignore */ }
+      }
     }
     const onCancel = () => {
       cleanupRailDrag()
     }
-    railDragRef.current = { startX: e.clientX, startW, currentW: startW, target, pointerId, onMove, onUp, onCancel }
+    railDragRef.current = { startX: e.clientX, startW, currentW: startW, moved: false, target, pointerId, onMove, onUp, onCancel }
     document.body.style.userSelect = 'none'
     document.body.style.cursor = 'col-resize'
     setResizingRail(true)
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
     window.addEventListener('pointercancel', onCancel)
-  }, [railWidth, cleanupRailDrag])
+  }, [customRailWidth, cleanupRailDrag])
 
   const resetRailWidth = useCallback(() => {
     cleanupRailDrag()
-    setRailWidth(RAIL_DEFAULT)
-    try { localStorage.setItem(RAIL_WIDTH_KEY, String(RAIL_DEFAULT)) } catch { /* ignore */ }
+    setCustomRailWidth(null)
+    try { localStorage.removeItem(RAIL_WIDTH_KEY) } catch { /* ignore */ }
   }, [cleanupRailDrag])
 
   const handleRailKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
       e.preventDefault()
       const delta = e.key === 'ArrowRight' ? 16 : -16
-      setRailWidth((prev) => {
-        const next = clampRailWidth(clampRailWidth(prev, window.innerWidth) + delta, window.innerWidth)
+      setCustomRailWidth((prev) => {
+        const base = clampRailWidth(prev ?? defaultRailWidth(window.innerWidth), window.innerWidth)
+        const next = clampRailWidth(base + delta, window.innerWidth)
         try { localStorage.setItem(RAIL_WIDTH_KEY, String(next)) } catch { /* ignore */ }
         return next
       })
@@ -401,7 +418,12 @@ export default function App() {
     const dirs = await api.listFolders()
     if (seq !== foldersSeq.current) return
     setFolders(dirs)
-    setActiveFolder((path) => (path && !dirs.some((d) => d.path === path) ? '' : path))
+    setActiveFolder((path) => {
+      if (!path) return path
+      const lower = path.toLowerCase()
+      const matched = dirs.find((d) => d.path.toLowerCase() === lower)
+      return matched ? matched.path : ''
+    })
   }, [])
   const loadSystem = useCallback(async (includeFolders = false) => {
     const seq = ++infoSeq.current
@@ -557,6 +579,8 @@ export default function App() {
       setLoadingPhotos(true)
       listAbort.current?.abort()
       listAbort.current = new AbortController()
+    } else if (!listAbort.current || listAbort.current.signal.aborted) {
+      listAbort.current = new AbortController()
     }
     const signal = listAbort.current?.signal
     try {
@@ -610,8 +634,9 @@ export default function App() {
 
   useEffect(() => {
     if (!role || view !== 'library') return
-    if (lastFetchedSig.current === fetchSig) return
-    loadPhotos(0, fetchSig).catch((e) => showToast(e.message))
+    if (lastFetchedSig.current !== fetchSig) {
+      loadPhotos(0, fetchSig).catch((e) => showToast(e.message))
+    }
     return () => {
       listVersion.current++
       listAbort.current?.abort()
@@ -640,8 +665,14 @@ export default function App() {
     try {
       const result = await api.removeFolder(removeFolder)
       setFolderQuery('')
-      if (activeFolder === removeFolder || activeFolder.startsWith(removeFolder + '/')) setActiveFolder('')
+      if (
+        activeFolder.toLowerCase() === removeFolder.toLowerCase()
+        || activeFolder.toLowerCase().startsWith(removeFolder.toLowerCase() + '/')
+      ) {
+        setActiveFolder('')
+      }
       visualExit()
+      setCheckedPhotoIds([])
       setSelectedPersonIds([])
       setSelectedRoleTag('')
       refreshView()
@@ -718,6 +749,7 @@ export default function App() {
           showToast(`索引已是最新 · ${result.photos} 张 · ${result.persons} 人`)
           return
         }
+        setCheckedPhotoIds([])
         refreshView()
         visualExit()
         await Promise.all([loadSystem(true), loadPeople()])
@@ -754,6 +786,7 @@ export default function App() {
     let stopped = false
     let failures = 0
     let refreshEmpty = sysInfo?.library_stats.photo_count === 0
+    const jobKind = activeJob.kind
     lastLiveRefresh.current = Date.now()
     const timer = window.setInterval(async () => {
       if (pending) return
@@ -790,6 +823,9 @@ export default function App() {
           }
         }
         if (latest.status === 'cancelled') {
+          if (latest.kind === 'import' && Number(latest.result?.archived || 0) > 0) {
+            setCheckedPhotoIds([])
+          }
           if (publisher && ['import', 'analyze', 'retry_issues'].includes(latest.kind)) {
             refreshView()
             await Promise.all([loadPeople(), loadSystem(latest.kind === 'import' || latest.kind === 'retry_issues')])
@@ -808,6 +844,9 @@ export default function App() {
           }
           setActiveJob(null)
         } else if (latest.status === 'done') {
+          if (latest.kind === 'import' && Number(latest.result?.archived || 0) > 0) {
+            setCheckedPhotoIds([])
+          }
           if (latest.kind !== 'export') {
             refreshView()
             await Promise.all([loadPeople(), loadSystem(['import', 'retry_issues', 'audit_issues'].includes(latest.kind))])
@@ -834,14 +873,25 @@ export default function App() {
           }
           if (['import', 'analyze'].includes(latest.kind)) setActiveJob(null)
         } else if (latest.status === 'failed') {
+          if (latest.kind === 'import') {
+            setCheckedPhotoIds([])
+          }
           if (publisher) {
             refreshView()
             await Promise.all([loadSystem(['import', 'retry_issues'].includes(latest.kind)), loadPeople()])
           }
           showToast(`任务失败：${latest.error || latest.message}`)
         }
-      } catch {
-        if (!stopped && ++failures === 3) showToast('后台任务连接中断，正在重试，请检查本机服务')
+      } catch (e: any) {
+        if (stopped) return
+        if (e?.status === 404) {
+          if (jobKind === 'import') setCheckedPhotoIds([])
+          setActiveJob(null)
+          void Promise.all([loadSystem(true), loadPeople()]).catch(() => {})
+          showToast('后台任务已结束或服务已重启，已刷新状态')
+          return
+        }
+        if (++failures === 3) showToast('后台任务连接中断，正在重试，请检查本机服务')
       } finally {
         pending = false
       }
@@ -872,7 +922,7 @@ export default function App() {
 
   const selectFolder = useCallback((path: string) => {
     visualExit()
-    if (path !== activeFolderRef.current) setIncludeSubfolders(false)
+    if (path.toLowerCase() !== activeFolderRef.current.toLowerCase()) setIncludeSubfolders(false)
     setActiveFolder(path)
     setView('library')
   }, [visualExit])
@@ -886,9 +936,10 @@ export default function App() {
   }, [])
 
   const selectPerson = useCallback((id: string) => {
+    const wasVisual = Boolean(visualResultRef.current)
     visualExit()
     setSelectedRoleTag('')
-    setSelectedPersonIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]))
+    setSelectedPersonIds((prev) => (wasVisual ? [id] : (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id])))
   }, [visualExit])
 
   const clearAllLibraryFilters = useCallback(() => {
@@ -977,6 +1028,12 @@ export default function App() {
       const result = await api.syncRun()
       setStatus(undefined)
       if (result.status === 'conflicts') setConflicts(true)
+      if (
+        !result.unchanged
+        && (result.bootstrapped_local || result.pulled_ops > 0 || result.auto_merged > 0 || result.status === 'synced')
+      ) {
+        setCheckedPhotoIds([])
+      }
       refreshView()
       visualExit()
       await Promise.all([loadSystem(true), loadPeople()])
@@ -1133,6 +1190,7 @@ export default function App() {
                 people={persons}
                 selected={visual.result ? EMPTY_IDS : selectedPersonIds}
                 selectedRoleTag={visual.result ? '' : selectedRoleTag}
+                retryKey={`${revision}:${peopleDataRev}`}
                 editable={publisher && !blockReview}
                 readOnly={reader}
                 updated={onPeopleUpdated}
@@ -1168,7 +1226,8 @@ export default function App() {
       </aside>
 
       <div className="workspace">
-        <header className="studio-toolbar">
+        <div className="toolbar-shell">
+          <header className="studio-toolbar">
           {railCollapsed && (
             <button
               type="button"
@@ -1239,7 +1298,9 @@ export default function App() {
             <button
               disabled={jobBusy || transfer || visual.result?.total === 0 || peopleExportBlocked}
               title={peopleExportBlocked
-                ? '请先在人物墙点选某人或在「核对与纠错」中选中人物后再导出'
+                ? (reader
+                  ? '请直接点击人物卡片左上角的导出按钮，或先点选人物进入图库后再导出'
+                  : '请先在人物墙点选某人或在「核对与纠错」中选中人物后再导出')
                 : (view === 'people' && peopleActivePersonId
                   ? `导出「${persons.find(p => p.id === peopleActivePersonId)?.name ?? ''}」的原片`
                   : undefined)}
@@ -1276,7 +1337,8 @@ export default function App() {
               <Settings size={19} />
             </button>
           </div>
-        </header>
+          </header>
+        </div>
         {idle && status && notice && notice !== dismissed && (
           <div role="status" className="flex items-center gap-4 bg-blue-50 text-blue-900 px-5 py-2 text-sm">
             {status.open_conflicts ? '有 ' + status.open_conflicts + ' 项修改需要确认' : 'NAS 索引已更新至 R' + status.remote_revision}
@@ -1395,6 +1457,7 @@ export default function App() {
               }}
               onPeopleUpdated={onPeopleUpdated}
               readerOnly={reader}
+              exportDisabled={jobBusy || transfer}
               blockReview={blockReview}
               blockStructural={blockStructural}
               persons={persons}
@@ -1565,22 +1628,28 @@ export default function App() {
           onConfirm={() => void transferIndex(true)}
         />
       )}
-      {showExport && (
-        <ExportModal
-          photoIds={exportPersonOverride || exportFolderOverride ? undefined : photoIds}
-          {...(view === 'library' && !exportPersonOverride && !exportFolderOverride ? { dateFrom, dateTo, personMode, onlyRaw } : {})}
-          folder={exportFolderOverride || (view === 'library' && !visual.result && !exportPersonOverride ? activeFolder : '')}
-          single={exportPersonOverride || exportFolderOverride ? null : exportTarget}
-          resultIds={exportPersonOverride || exportFolderOverride ? undefined : visualResultIds}
-          query={view === 'library' && !visual.result && !exportPersonOverride && !exportFolderOverride ? searchQuery : ''}
-          roleTag={view === 'library' && !visual.result && !exportPersonOverride && !exportFolderOverride ? selectedRoleTag : ''}
-          selectedPersonIds={exportSelectedPersonIds}
-          persons={persons}
-          libraryTotal={sysInfo?.library_stats.photo_count}
-          onClose={() => { setPhotoIds(undefined); setExportPersonOverride(''); setExportFolderOverride(''); setShowExport(false); setExportTarget(null) }}
-          onJobStarted={trackJob}
-        />
-      )}
+      {showExport && (() => {
+        const exportModalFolder = exportFolderOverride || (view === 'library' && !visual.result && !exportPersonOverride ? activeFolder : '')
+        const exportTargetFolderNode = exportModalFolder ? folderTree.nodes.get(exportModalFolder.toLowerCase()) : undefined
+        return (
+          <ExportModal
+            photoIds={exportPersonOverride || exportFolderOverride ? undefined : photoIds}
+            {...(view === 'library' && !exportPersonOverride && !exportFolderOverride ? { dateFrom, dateTo, personMode, onlyRaw } : {})}
+            folder={exportModalFolder}
+            initialDirectOnly={Boolean(!exportFolderOverride && view === 'library' && !visual.result && !exportPersonOverride && effectiveDirectOnly)}
+            folderHasSubfolders={Boolean(exportTargetFolderNode?.children.length)}
+            single={exportPersonOverride || exportFolderOverride ? null : exportTarget}
+            resultIds={exportPersonOverride || exportFolderOverride ? undefined : visualResultIds}
+            query={view === 'library' && !visual.result && !exportPersonOverride && !exportFolderOverride ? searchQuery : ''}
+            roleTag={view === 'library' && !visual.result && !exportPersonOverride && !exportFolderOverride ? selectedRoleTag : ''}
+            selectedPersonIds={exportSelectedPersonIds}
+            persons={persons}
+            libraryTotal={sysInfo?.library_stats.photo_count}
+            onClose={() => { setPhotoIds(undefined); setExportPersonOverride(''); setExportFolderOverride(''); setShowExport(false); setExportTarget(null) }}
+            onJobStarted={trackJob}
+          />
+        )
+      })()}
       {exportErrors && (
         <ExportErrorsModal errors={exportErrors} onClose={() => setExportErrors(null)} />
       )}

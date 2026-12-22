@@ -19,13 +19,14 @@ export const FolderTree = React.memo(function FolderTree({ folders, tree: provid
   const builtTree = useMemo(() => (providedTree ? null : buildFolderTree(folders)), [providedTree, folders])
   const tree = providedTree ?? builtTree!
   const [manual, setManual] = useState<Set<string>>(new Set())
+  const activeLower = active.toLowerCase()
   const prevActiveRef = React.useRef('')
   useEffect(() => {
     if (tree.nodes.size === 0) return
-    if (active === prevActiveRef.current) return
-    prevActiveRef.current = active
-    if (!active) return
-    const node = tree.nodes.get(active.toLowerCase())
+    if (activeLower === prevActiveRef.current) return
+    prevActiveRef.current = activeLower
+    if (!activeLower) return
+    const node = tree.nodes.get(activeLower)
     if (!node?.parent) return
     setManual((prev) => {
       const next = new Set(prev)
@@ -87,7 +88,8 @@ export const FolderTree = React.memo(function FolderTree({ folders, tree: provid
       const open = term
         ? expanded.has(path) !== (changes.term === term && changes.toggled.has(path))
         : manual.has(path)
-      const Icon = open || active === path ? FolderOpen : Folder
+      const isActive = Boolean(activeLower) && activeLower === path.toLowerCase()
+      const Icon = open || isActive ? FolderOpen : Folder
       const Chevron = open ? ChevronDown : ChevronRight
       return (
         <li key={path}>
@@ -98,7 +100,7 @@ export const FolderTree = React.memo(function FolderTree({ folders, tree: provid
                 onClick={() => toggle(path)}><Chevron /></button>
             ) : <i className="tree-gap" aria-hidden />}
             <button className="tree-name" title={path} aria-label={'查看目录 ' + path}
-              aria-pressed={active === path} onClick={() => select(path)}
+              aria-pressed={isActive} onClick={() => select(path)}
               onDoubleClick={() => children.length && toggle(path)}>
               <Icon /><span>{label}</span><small>{count}</small>
             </button>

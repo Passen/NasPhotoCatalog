@@ -73,6 +73,8 @@ interface ExportModalProps {
   single?: PhotoSummary | null
   resultIds?: string[]
   folder?: string
+  initialDirectOnly?: boolean
+  folderHasSubfolders?: boolean
   query?: string
   roleTag?: string
   selectedPersonIds: string[]
@@ -86,6 +88,8 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   single, photoIds,dateFrom,dateTo,onlyRaw,personMode,
   resultIds: visualIds,
   folder = '',
+  initialDirectOnly = false,
+  folderHasSubfolders = false,
   query = '',
   roleTag = '',
   selectedPersonIds,
@@ -98,6 +102,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const activePhotoIds = useCheckedOnly && photoIds?.length ? photoIds : undefined
   const resultIds = activePhotoIds ?? visualIds
   const explicit = Boolean(single || resultIds)
+  const [exportDirectOnly, setExportDirectOnly] = useState(Boolean(initialDirectOnly && folder && folderHasSubfolders))
+  const canToggleDirectOnly = !explicit && Boolean(folder && folderHasSubfolders)
+  const effectiveDirectOnly = canToggleDirectOnly && exportDirectOnly
   const [format,setFormat] = useState<'both'|'jpg'|'raw'>('both')
   const [structure,setStructure] = useState(false)
   const [outputDir, setOutputDir] = useState(()=>{
@@ -118,9 +125,14 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [submitting, setSubmitting] = useState(false)
   const picker = useFolderPicker('选择原片导出目录', setOutputDir, setErr)
   const roleLabel = roleTag === '__uncategorized__' ? '未分类' : roleTag
+  const folderScopeLabel = folder
+    ? (folderHasSubfolders
+      ? `目录「${folder}」（${effectiveDirectOnly ? '仅当前层直属' : '含全部子目录'}）`
+      : `目录「${folder}」`)
+    : ''
   const scope = [
     dateFrom && dateFrom+' 起', dateTo && '至 '+dateTo, onlyRaw && '仅 RAW',
-    folder && `目录「${folder}」`,
+    folderScopeLabel,
     roleTag && `分类「${roleLabel}」`,
     selectedPersonIds.length > 0 && `人物：${persons.filter((p) => selectedPersonIds.includes(p.id)).map((p) => p.name).join(personMode==='any'?' 或 ':' + ')}`,
     query && `搜索「${query}」`,
@@ -142,6 +154,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       api.estimateExport({
         output_dir: debouncedOutputDir.trim(),
         folder: isExplicit ? '' : folder,
+        direct_only: isExplicit ? false : effectiveDirectOnly,
         q: isExplicit ? '' : query,
         photo_ids: photoIdList,
         person_ids: personIdList,
@@ -158,7 +171,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
     }, 150)
     return () => { window.clearTimeout(timer); ctrl.abort() }
   }, [
-    debouncedOutputDir, singleId, hasResultIds, resultIdsKey, folder, query,
+    debouncedOutputDir, singleId, hasResultIds, resultIdsKey, folder, effectiveDirectOnly, query,
     personIdsKey, roleTag, groupByPerson, groupByAllPersons, hasPersonFilter, structure, format, effectiveHardlinks,
     dateFrom, dateTo, personMode, onlyRaw,
   ])
@@ -175,6 +188,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       const job = await api.startExport({
         output_dir: outputDir.trim(),
         folder: explicit ? '' : folder,
+        direct_only: explicit ? false : effectiveDirectOnly,
         q: explicit ? '' : query,
         photo_ids: single ? [single.id] : resultIds ?? [],
         person_ids: explicit ? [] : selectedPersonIds,
@@ -225,6 +239,16 @@ export const ExportModal: React.FC<ExportModalProps> = ({
               <label className="flex items-center gap-2 text-blue-800 font-medium">
                 <input type="checkbox" checked={useCheckedOnly} onChange={(e) => setUseCheckedOnly(e.target.checked)} />
                 仅导出已勾选的 {photoIds.length} 张照片（取消勾选则导出当前筛选全部）
+              </label>
+            )}
+            {canToggleDirectOnly && (
+              <label className="flex items-center gap-2 text-blue-800 font-medium">
+                <input
+                  type="checkbox"
+                  checked={exportDirectOnly}
+                  onChange={(e) => setExportDirectOnly(e.target.checked)}
+                />
+                仅导出当前层直属照片（不含子文件夹）
               </label>
             )}
             {est && (
@@ -384,7 +408,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
   const deferred = engines.face_engine.deferred
 
   useEffect(() => {
-    if (!deferred) return
+    if (!deferred || sysInfo.reader_only) return
     let closed = false
     api.getSystemInfo(true).then((info) => {
       if (!closed) setEngines(info)
@@ -392,7 +416,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
       if (!closed) setEngineError(true)
     })
     return () => { closed = true }
-  }, [deferred])
+  }, [deferred, sysInfo.reader_only])
 
   const save = async () => {
     if (busy || saving || anyPicking) return
@@ -446,8 +470,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
           <div className="engine-note">
             <Cpu size={19} />
             <div>
-              <strong>本机人脸识别引擎</strong>
-              <p>{engineError ? '暂时无法读取引擎状态' : deferred ? '正在检查本机引擎…'
+              <strong>{sysInfo.reader_only ? '运行模式' : '本机人脸识别引擎'}</strong>
+              <p>{sysInfo.reader_only
+                ? '只读查阅模式：支持同步索引、检索、以图搜图与原片导出'
+                : engineError ? '暂时无法读取引擎状态' : deferred ? '正在检查本机引擎…'
                 : engines.ai_available ? 'InsightFace 就绪' : '无模型模式：可查图、改名与导入，AI 识别将由装有模型的电脑接力'}</p>
             </div>
           </div>
@@ -679,7 +705,7 @@ export function AddSourceFolder({ root, onSubmit, onClose, setup = false }: {
         {!setup && <p>添加后只扫描这个文件夹，保留图库中的其他照片。</p>}
         {error && <p role="alert" className="text-red-700">{error}</p>}
         <footer className="flex justify-end gap-2">
-          <button type="button" disabled={sending || picker.picking} onClick={onClose}>取消</button>
+          <button type="button" className="control secondary" disabled={sending || picker.picking} onClick={onClose}>取消</button>
           <button className="control primary" disabled={sending || picker.picking || !value.trim()}>
             {sending ? '正在检查…' : setup ? '加入列表' : '添加并扫描'}
           </button>
@@ -958,10 +984,10 @@ export function NasSetup({ settings, busy, onSaved, onJobStarted, onSyncExisting
           </section>
           {err && <p role="alert">{err}</p>}
           <button
-            type={probe?.exists ? 'button' : 'submit'}
+            type="button"
             className="control secondary"
             disabled={!root.trim() || !share.trim()}
-            onClick={probe?.exists ? () => void startFirstScan() : undefined}
+            onClick={() => void startFirstScan()}
           >
             {busy ? '正在建立索引…' : saving ? '正在连接…' : '首次建库：保存路径并扫描原片与人脸'}
           </button>
@@ -1090,18 +1116,29 @@ export function IssuesModal({root,readonly,busy:externalBusy=false,job,track,ref
   const [q,setQ]=useState('')
   const [offset,setOffset]=useState(0)
   const [data,setData]=useState<IssuePage>()
+  const [loadedFilter,setLoadedFilter]=useState<{status:IssueStatus;category:string;q:string}|null>(null)
   const [msg,setMsg]=useState('')
   const [acting,setActing]=useState(false)
   const actingRef=useRef(false)
   const [tick,reload]=React.useReducer(n=>n+1,0)
   const jobRunning=job?.status==='queued'||job?.status==='running'
   const writeBusy=externalBusy||jobRunning||acting
+  const filterSynced=Boolean(
+    loadedFilter
+    && loadedFilter.status===status
+    && loadedFilter.category===category
+    && loadedFilter.q===q
+  )
   useEffect(()=>{
     const controller=new AbortController()
+    const reqFilter={status,category,q}
     const timer=setTimeout(()=>api.issues(status,category,q,offset,controller.signal).then(page=>{
       if (controller.signal.aborted) return
       if (offset && !page.items.length) setOffset(0)
-      else setData(page)
+      else {
+        setData(page)
+        setLoadedFilter(reqFilter)
+      }
     }).catch(e=>{if (!controller.signal.aborted) setMsg(e.message)}),150)
     return ()=>{clearTimeout(timer);controller.abort()}
   },[status,category,q,offset,tick,jobRunning])
@@ -1126,11 +1163,13 @@ export function IssuesModal({root,readonly,busy:externalBusy=false,job,track,ref
           {status === 'open' && (data?.total ?? 0) > 0 && (
             <button
               className="control secondary"
-              disabled={writeBusy}
+              disabled={writeBusy || !filterSynced}
               onClick={() => {
+                if (!loadedFilter || !filterSynced) return
+                const target = loadedFilter
                 if (!window.confirm(`确认批量忽略当前筛选下的 ${data?.total ?? 0} 条待处理问题记录？`)) return
                 void act(async () => {
-                  const res = await api.ignoreFilteredIssues(category, q)
+                  const res = await api.ignoreFilteredIssues(target.category, target.q)
                   setMsg(`已批量忽略 ${res.ignored} 条记录`)
                   reload()
                   await refresh()

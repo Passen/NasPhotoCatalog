@@ -88,6 +88,7 @@ class ImportRequest(BaseModel):
 
 class ExportRequest(BaseModel):
     folder: str = ""
+    direct_only: bool = False
     q: str = ""
     date_from: str = ""
     date_to: str = ""

@@ -260,6 +260,23 @@ def update_person(person_id: str, body: PersonPatch) -> dict[str, Any]:
 def delete_person(person_id: str, async_retrain: bool = False) -> dict[str, Any]:
     db = runtime.db
     with db.transaction() as conn:
+        row = conn.execute("SELECT * FROM persons WHERE id=?", (person_id,)).fetchone()
+        before: dict[str, Any] | None = None
+        if row:
+            before = {
+                "name": row["name"],
+                "role_tag": row["role_tag"] or "",
+                "threshold_override": row["threshold_override"],
+                "cover_face_id": row["cover_face_id"],
+                "manual_cover_face_id": row["manual_cover_face_id"],
+                "face_ids": [
+                    r[0]
+                    for r in conn.execute(
+                        "SELECT id FROM faces WHERE person_id=? AND is_background=0",
+                        (person_id,),
+                    )
+                ],
+            }
         conn.execute(
             "UPDATE faces SET person_id=NULL, suggested_person_id=NULL, assignment_source='unassigned', confidence=0 WHERE person_id=? OR suggested_person_id=?",
             (person_id, person_id),
@@ -267,7 +284,7 @@ def delete_person(person_id: str, async_retrain: bool = False) -> dict[str, Any]
         conn.execute("DELETE FROM persons WHERE id=?", (person_id,))
         conn.execute("INSERT OR REPLACE INTO tombstones(entity_type,entity_id,deleted_at) VALUES ('person',?,?)",
                      (person_id, now_iso()))
-        _record(db, conn, "person.delete", person_id, {"person_id": person_id})
+        _record(db, conn, "person.delete", person_id, {"person_id": person_id}, before=before)
     stats = trigger_learning(db, config_manager.settings, retrain=True, async_retrain=async_retrain)
     return {"deleted": person_id, "learning": stats}
 
@@ -390,8 +407,24 @@ def merge_persons(target_person_id: str, req: MergeRequest) -> dict[str, Any]:
         target_row = conn.execute("SELECT id, name, role_tag FROM persons WHERE id=?", (target_person_id,)).fetchone()
         if not target_row:
             raise HTTPException(404, "目标人物不存在")
-        if not conn.execute("SELECT 1 FROM persons WHERE id=?", (req.source_person_id,)).fetchone():
+        src_row = conn.execute("SELECT * FROM persons WHERE id=?", (req.source_person_id,)).fetchone()
+        if not src_row:
             raise HTTPException(404, "源人物不存在")
+        src_face_ids = [
+            r[0]
+            for r in conn.execute(
+                "SELECT id FROM faces WHERE person_id=? AND is_background=0",
+                (req.source_person_id,),
+            )
+        ]
+        before = {
+            "name": src_row["name"],
+            "role_tag": src_row["role_tag"] or "",
+            "threshold_override": src_row["threshold_override"],
+            "cover_face_id": src_row["cover_face_id"],
+            "manual_cover_face_id": src_row["manual_cover_face_id"],
+            "face_ids": src_face_ids,
+        }
         conn.execute(
             "UPDATE faces SET person_id=? WHERE person_id=?",
             (target_person_id, req.source_person_id),
@@ -406,8 +439,14 @@ def merge_persons(target_person_id: str, req: MergeRequest) -> dict[str, Any]:
             """DELETE FROM face_feedback
                WHERE person_id=? AND feedback_type='rejected'
                  AND (
-                     face_id IN (SELECT face_id FROM face_feedback WHERE person_id=? AND feedback_type='confirmed')
-                     OR face_id IN (SELECT id FROM faces WHERE person_id=? AND assignment_source='manual')
+                     EXISTS (
+                         SELECT 1 FROM face_feedback c
+                         WHERE c.face_id=face_feedback.face_id AND c.person_id=? AND c.feedback_type='confirmed'
+                     )
+                     OR EXISTS (
+                         SELECT 1 FROM faces f
+                         WHERE f.id=face_feedback.face_id AND f.person_id=? AND f.assignment_source='manual'
+                     )
                  )""",
             (target_person_id, target_person_id, target_person_id),
         )
@@ -417,12 +456,19 @@ def merge_persons(target_person_id: str, req: MergeRequest) -> dict[str, Any]:
         db.refresh_person_cover_in(conn, target_person_id)
         conn.execute("INSERT OR REPLACE INTO person_merges VALUES (?,?,?)",
                      (req.source_person_id, target_person_id, now_iso()))
-        _record(db, conn, "person.merge", target_person_id, {
-            "source_person_id": req.source_person_id,
-            "target_person_id": target_person_id,
-            "target_name": target_row["name"],
-            "target_role_tag": target_row["role_tag"] or "",
-        })
+        _record(
+            db,
+            conn,
+            "person.merge",
+            target_person_id,
+            {
+                "source_person_id": req.source_person_id,
+                "target_person_id": target_person_id,
+                "target_name": target_row["name"],
+                "target_role_tag": target_row["role_tag"] or "",
+            },
+            before=before,
+        )
     stats = trigger_learning(db, config_manager.settings, retrain=True, async_retrain=req.async_retrain)
     return {"merged_into": target_person_id, "learning": stats}
 

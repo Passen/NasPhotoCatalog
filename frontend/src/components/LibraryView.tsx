@@ -186,7 +186,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     if (banner || !hasPhotos) { setTimeline([]); return }
     const ctrl = new AbortController()
     const personIdList = selectedPersonIdsKey ? selectedPersonIdsKey.split(',') : []
-    api.getTimeline(activeFolder, personIdList, f.personMode, ctrl.signal, selectedRoleTag, searchQuery, f.onlyRaw)
+    api.getTimeline(activeFolder, personIdList, f.personMode, ctrl.signal, selectedRoleTag, searchQuery, f.onlyRaw, effectiveDirectOnly)
       .then(res => {
         if (ctrl.signal.aborted) return
         setTimeline(res.years)
@@ -198,7 +198,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       })
       .catch(() => {})
     return () => ctrl.abort()
-  }, [banner, hasPhotos, activeFolder, selectedPersonIdsKey, selectedRoleTag, f.personMode, searchQuery, f.onlyRaw, revision])
+  }, [banner, hasPhotos, activeFolder, effectiveDirectOnly, selectedPersonIdsKey, selectedRoleTag, f.personMode, searchQuery, f.onlyRaw, revision])
 
   React.useEffect(() => {
     if (!canClear || (!selected.size && !selectMode)) return
@@ -470,6 +470,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       {showExplorer && (
         <FolderExplorer
           active={active}
+          revision={revision}
           folderTree={folderTree}
           activeFolder={activeFolder}
           hasCrossFilter={hasCrossFilter}

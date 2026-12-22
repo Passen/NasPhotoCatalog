@@ -31,7 +31,7 @@ from ...config import AppSettings, config_manager
 from ...database import Database, compute_rel_dir, now_iso
 from .. import catalog as legacy_catalog, media_store
 from ..media_store import MediaStore
-from ..nas_folders import cleanup_cache, read_scope, sync_settings_scope
+from ..nas_folders import cleanup_cache, read_scope, save_scope, sync_settings_scope
 from .locking import smb_commit_lock
 from .recovery import backup_local, needs_recovery, reset_branch, restore_local_analysis
 from .merge import (
@@ -39,8 +39,10 @@ from .merge import (
     _SIG_SQL,
     _import_faces,
     _op_targets,
+    _pending_face_ids_in,
     _record_pushed_photo_sigs,
     _resolve_face_alias,
+    _unique_person_name_in,
     _valid_face_crop_rel,
     list_conflicts,
     merge_and_apply_remote_ops,
@@ -458,6 +460,15 @@ def _write_snapshot(
                 ]
                 capture["photo_sigs"] = []
             with gzip.GzipFile(tmp_path, "wb", compresslevel=5, mtime=0) as gz:
+                scope_row = conn.execute("SELECT value FROM nas_state WHERE key='source_scope'").fetchone()
+                if scope_row and scope_row[0]:
+                    try:
+                        scope_val = json.loads(scope_row[0])
+                    except (TypeError, ValueError):
+                        scope_val = None
+                    if isinstance(scope_val, dict):
+                        meta_rec = {"t": "meta", "k": "source_scope", "d": scope_val}
+                        gz.write((json.dumps(meta_rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
                 for table in _SNAP_TABLES:
                     cols = _SNAP_COLS[table]
                     cur = conn.execute(f"SELECT {','.join(cols)} FROM {table}")
@@ -496,6 +507,7 @@ def _apply_snapshot_bootstrap(
     snap_sha: str,
     *,
     min_free_bytes: int = DEFAULT_MIN_FREE_BYTES,
+    meta_out: dict[str, Any] | None = None,
 ) -> dict[str, int]:
     """Stream-bootstrap a workstation from a verified immutable v3 snapshot in bounded 2,000-row batches."""
     if "/" in snap_name or "\\" in snap_name or ".." in snap_name:
@@ -521,6 +533,8 @@ def _apply_snapshot_bootstrap(
         existing_face_photos = {r[0] for r in conn.execute("SELECT DISTINCT photo_id FROM faces")}
         merge_map = {r[0]: r[1] for r in conn.execute("SELECT source_person_id, target_person_id FROM person_merges")}
         alias_map = {r[0]: r[1] for r in conn.execute("SELECT alias_face_id, canonical_face_id FROM face_id_aliases")}
+        pending_face_ids = _pending_face_ids_in(conn)
+        has_pending_face_op = pending_face_ids.__contains__ if pending_face_ids else None
         affected: set[str] = set()
         buf_table: str | None = None
         buf_rows: list[dict[str, Any]] = []
@@ -555,11 +569,17 @@ def _apply_snapshot_bootstrap(
                     pid = person["id"]
                     if pid in deleted_persons or resolve_pid(pid) != pid:
                         continue
-                    name = person["name"]
-                    if name in names and names[name] != pid:
-                        person["name"] = f"{name} (NAS {pid})"
-                    names[person["name"]] = pid
-                    live_persons.add(pid)
+                    if pid in live_persons:
+                        continue
+                    cand = _unique_person_name_in(
+                        conn,
+                        str(person.get("name") or ""),
+                        pid,
+                        exclude_id=pid,
+                        taken_names=names,
+                    )
+                    person["name"] = cand
+                    names[cand] = pid
                     kept_persons.append(person)
                     if person.get("cover_face_id") or person.get("manual_cover_face_id"):
                         person_covers.append((pid, person.get("cover_face_id"), person.get("manual_cover_face_id")))
@@ -569,6 +589,13 @@ def _apply_snapshot_bootstrap(
                         f"INSERT OR IGNORE INTO persons ({','.join(cols)}) VALUES ({ph})",
                         [[r.get(c) for c in cols] for r in kept_persons],
                     )
+                    kept_ids = [r["id"] for r in kept_persons]
+                    for start in range(0, len(kept_ids), 500):
+                        chunk = kept_ids[start : start + 500]
+                        cph = ",".join("?" for _ in chunk)
+                        live_persons.update(
+                            str(r[0]) for r in conn.execute(f"SELECT id FROM persons WHERE id IN ({cph})", tuple(chunk))
+                        )
             elif t == "photos":
                 saw_data_tables = True
                 kept = [r for r in rows if r["id"] not in deleted] if deleted else rows
@@ -647,12 +674,24 @@ def _apply_snapshot_bootstrap(
                                 [(uuid.uuid4().hex[:16], fid, pid, "confirmed", ts) for fid, pid in fast_manual],
                             )
                     if merge_rows:
-                        _import_faces(conn, db, merge_rows, [], affected, alias_map=alias_map)
+                        _import_faces(
+                            conn,
+                            db,
+                            merge_rows,
+                            [],
+                            affected,
+                            alias_map=alias_map,
+                            has_pending_face_op=has_pending_face_op,
+                        )
             elif t == "face_feedback":
                 parsed: dict[tuple[str, str], str] = {}
                 for fb in rows:
                     raw_fid = fb.get("face_id")
                     fid = alias_map.get(raw_fid, raw_fid) if raw_fid else None
+                    if has_pending_face_op is not None and (
+                        (fid and has_pending_face_op(fid)) or (raw_fid and raw_fid != fid and has_pending_face_op(raw_fid))
+                    ):
+                        continue
                     pid = resolve_pid(fb.get("person_id"))
                     ftype = fb.get("feedback_type")
                     if fid and pid and ftype in ("confirmed", "rejected"):
@@ -725,6 +764,29 @@ def _apply_snapshot_bootstrap(
                 rec = json.loads(line.decode("utf-8"))
                 t = rec.get("t")
                 d = rec.get("d")
+                if t == "meta":
+                    if rec.get("k") == "source_scope" and isinstance(d, dict) and ("selected" in d or "excluded" in d):
+                        has_pending_scope = conn.execute(
+                            "SELECT 1 FROM sync_ops WHERE status='pending' AND operation='folder.scope' LIMIT 1"
+                        ).fetchone()
+                        if not has_pending_scope:
+                            raw_sel = d.get("selected")
+                            raw_excl = d.get("excluded") or []
+                            if (raw_sel is None or isinstance(raw_sel, list)) and isinstance(raw_excl, list):
+                                def _norm_scope_path(value: Any) -> str:
+                                    if not isinstance(value, str) or "\x00" in value:
+                                        raise ValueError("同步目录必须是安全的相对路径")
+                                    raw_p = value.replace("\\", "/")
+                                    if raw_p.startswith("/") or ":" in raw_p or ".." in raw_p.split("/") or not raw_p.strip("/."):
+                                        raise ValueError("同步目录必须是安全的相对路径")
+                                    return raw_p.strip("/")
+
+                                sel = None if raw_sel is None else [_norm_scope_path(v) for v in raw_sel]
+                                excl = [_norm_scope_path(v) for v in raw_excl]
+                                save_scope(conn, sel, excl)
+                                if meta_out is not None:
+                                    meta_out["scope_changed"] = True
+                    continue
                 if t not in counts or not isinstance(d, dict):
                     continue
                 counts[t] += 1
@@ -896,12 +958,17 @@ def _record_pushed_embeddings_in(
         db.set_state_in(conn, "sync_v3_indexed_emb_shards", json.dumps(sorted(existing)))
 
 
+def _embedding_model_fp(dim: int, backend_name: str | None = None) -> str:
+    inferred = backend_name if backend_name else ("opencv_yunet_sface" if int(dim) == 128 else "insightface_buffalo_l")
+    return model_fingerprint(inferred, dim)
+
+
 def _export_missing_embeddings(
     db: Database,
     v3: Path,
     existing_shards: list[dict[str, Any]],
     *,
-    backend_name: str = "insightface_buffalo_l",
+    backend_name: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[str, str, str]]]:
     """Incrementally export ONLY foreground embeddings not yet recorded in `sync_pushed_embeddings`.
 
@@ -911,20 +978,40 @@ def _export_missing_embeddings(
     emb_root = v3 / "embeddings"
     added: list[dict[str, Any]] = []
     exported_records: list[tuple[str, str, str]] = []
+    clean_override = (
+        "".join(c if c.isalnum() or c in "-_" else "_" for c in backend_name)
+        if backend_name
+        else ""
+    )
 
     def _collect_and_write(conn) -> None:
         cur = conn.execute(
             """SELECT f.id, f.embedding, f.embedding_dim
                FROM faces f
                JOIN photos p ON p.id=f.photo_id AND p.archived=0
-               LEFT JOIN sync_pushed_embeddings s ON s.face_id=f.id
+               LEFT JOIN sync_pushed_embeddings s
+                      ON s.face_id=f.id
+                     AND s.model_fp=(
+                         CASE WHEN ? != '' THEN ? || '_d' || f.embedding_dim
+                              WHEN f.embedding_dim = 128 THEN 'opencv_yunet_sface_d128'
+                              ELSE 'insightface_buffalo_l_d' || f.embedding_dim
+                         END
+                     )
                WHERE f.is_background=0 AND f.embedding IS NOT NULL AND f.embedding_dim > 0
                  AND s.face_id IS NULL
                  AND NOT EXISTS (
                      SELECT 1 FROM face_id_aliases a
-                     JOIN sync_remote_emb_index r ON r.face_id=a.alias_face_id
+                     JOIN sync_remote_emb_index r
+                       ON r.face_id=a.alias_face_id
+                      AND r.model_fp=(
+                          CASE WHEN ? != '' THEN ? || '_d' || f.embedding_dim
+                               WHEN f.embedding_dim = 128 THEN 'opencv_yunet_sface_d128'
+                               ELSE 'insightface_buffalo_l_d' || f.embedding_dim
+                          END
+                      )
                      WHERE a.canonical_face_id=f.id
-                 )"""
+                 )""",
+            (clean_override, clean_override, clean_override, clean_override),
         )
         buffers: dict[int, list[tuple[str, bytes]]] = {}
 
@@ -932,7 +1019,7 @@ def _export_missing_embeddings(
             pairs = buffers.get(dim)
             if not pairs:
                 return
-            fp = model_fingerprint(backend_name, dim)
+            fp = _embedding_model_fp(dim, backend_name)
             meta = write_embeddings_shard(emb_root, fp, dim, pairs)
             if meta:
                 added.append(meta)
@@ -1740,6 +1827,21 @@ def _pending_ops(db, conn, *, scope_only: bool | None = None):
                 if matches:
                     aliases[fid] = [r["alias_face_id"] for r in matches]
         payload = _enrich_face_crop_payload(conn, op, json.loads(op["payload_json"] or "{}"))
+        if op["operation"] == "person.restore":
+            extra_fids = [
+                str(fid)
+                for fid in [
+                    *(payload.get("face_ids") or []),
+                    payload.get("cover_face_id"),
+                    payload.get("manual_cover_face_id"),
+                ]
+                if fid
+            ]
+            for fid in dict.fromkeys(extra_fids):
+                if fid not in aliases:
+                    matches = db.fetchall("SELECT alias_face_id FROM face_id_aliases WHERE canonical_face_id=?", (fid,))
+                    if matches:
+                        aliases[fid] = [r["alias_face_id"] for r in matches]
         yield {
             "face_aliases": aliases,
             "op_id": op["op_id"],
@@ -1967,9 +2069,15 @@ def _sync_attempt(db, settings, mf, checkpoint, logs, packs, stage, discard, syn
                 snap_info = checkpoint.get("snapshot")
                 if not snap_info:
                     raise ValueError("NAS 缺少初始快照，已停止同步")
-                counts = _apply_snapshot_bootstrap(db, stage, snap_info["file"], snap_info["sha256"], min_free_bytes=min_free_bytes)
+                snap_meta_out: dict[str, Any] = {}
+                counts = _apply_snapshot_bootstrap(
+                    db, stage, snap_info["file"], snap_info["sha256"],
+                    min_free_bytes=min_free_bytes, meta_out=snap_meta_out,
+                )
                 if any(counts.get(t) != n for t, n in (snap_info.get("counts") or {}).items()):
                     raise ValueError("NAS 快照行数校验失败")
+                if snap_meta_out.get("scope_changed"):
+                    scope_changed = True
                 local_rev = int(checkpoint["revision"])
                 bootstrapped = True
                 pull_had_changes = True

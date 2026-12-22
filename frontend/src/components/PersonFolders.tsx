@@ -14,6 +14,7 @@ type Props = {
   people: PersonOut[]
   selected: string[]
   selectedRoleTag?: string
+  retryKey?: number | string
   editable: boolean
   readOnly: boolean
   select: (id: string) => void
@@ -24,7 +25,7 @@ type Props = {
 }
 
 export const PersonFolders = React.memo(function PersonFolders({
-  people, selected, selectedRoleTag = '', editable, readOnly, select, selectCategory, onCategoryRenamed, updated, notify,
+  people, selected, selectedRoleTag = '', retryKey, editable, readOnly, select, selectCategory, onCategoryRenamed, updated, notify,
 }: Props) {
   const [query, search] = useState('')
   const term = useDeferredValue(query.trim().toLowerCase())
@@ -173,7 +174,7 @@ export const PersonFolders = React.memo(function PersonFolders({
             }}
             onDragEnd={() => { setDraggingId(''); setTarget('') }}
             onClick={() => select(p.id)}>
-            <AvatarImg src={p.cover_url} name={p.name} inlineIcon loading="lazy" decoding="async" draggable={false} alt="" />
+            <AvatarImg src={p.cover_url} name={p.name} retryKey={retryKey} inlineIcon loading="lazy" decoding="async" draggable={false} alt="" />
             <span>{p.name}</span><small>{p.photo_count}</small>
           </button>
           {editable && <button type="button" disabled={saving} className="person-move"

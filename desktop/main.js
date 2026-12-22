@@ -17,6 +17,7 @@ const stateFile = path.join(home, 'window-state.json')
 const logFile = path.join(home, 'desktop.log')
 const logBackupFile = logFile + '.1'
 const MAX_LOG_BYTES = 2 * 1024 * 1024
+const WAIT_TIMEOUT = Symbol('wait-timeout')
 let logBytes = -1
 let logPending = []
 let logPendingBytes = 0
@@ -117,12 +118,13 @@ async function fail(error) {
   else console.error(error, logFile)
   try { host?.stdin.end() } catch {}
   if (smoke) {
-    if (exited) await Promise.race([exited, delay(2000, -1)])
-    try { if (host && host.exitCode === null) host.kill() } catch {}
+    if (exited) await waitExited(2000)
+    killBackend()
     try { if (win && !win.isDestroyed()) win.destroy() } catch {}
     try { if (splash && !splash.isDestroyed()) splash.destroy() } catch {}
     cleanupSmokeDir()
   }
+  try { tray?.destroy() } catch {}
   app.exit(1)
 }
 
@@ -167,17 +169,15 @@ function launch() {
   host.stdin.on('error', log)
   exited = new Promise(resolve => {
     host.once('error', () => resolve(-1))
-    host.once('exit', code => {
+    host.once('exit', (code, signal) => {
       resolve(code)
       if (shutdownRequested && code === 0 && !quitting && !closing) {
-        quitting = true
-        tray?.destroy()
-        flushLogSync()
-        cleanupSmokeDir()
-        app.exit(0)
+        finishCleanExit()
         return
       }
-      if (started && !quitting && !closing) void fail(Error('本地引擎已退出 (' + code + ')'))
+      if (started && !quitting && !closing) {
+        void fail(Error('本地引擎已退出 (' + (code ?? signal ?? 'unknown') + ')'))
+      }
     })
   })
   return new Promise((resolve, reject) => {
@@ -240,7 +240,9 @@ async function request(endpoint, method = 'GET', timeoutMs = 8000) {
       const body = await response.json()
       if (body && body.detail) detail = String(body.detail)
     } catch {}
-    throw Error(detail || ('本地引擎请求失败 ' + response.status))
+    const err = new Error(detail || ('本地引擎请求失败 ' + response.status))
+    err.status = response.status
+    throw err
   }
   return response.json()
 }
@@ -259,15 +261,116 @@ async function showCloseDialog(options) {
   return parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options)
 }
 
+function killBackend() {
+  try { host?.stdin.end() } catch {}
+  try { if (host && host.exitCode === null && host.signalCode === null) host.kill() } catch {}
+}
+
+function finishCleanExit() {
+  if (quitting) return
+  quitting = true
+  if (smoke) {
+    try { if (win && !win.isDestroyed()) win.destroy() } catch {}
+    try { if (splash && !splash.isDestroyed()) splash.destroy() } catch {}
+  }
+  try { tray?.destroy() } catch {}
+  flushLogSync()
+  cleanupSmokeDir()
+  app.exit(0)
+}
+
+function forceExitNow() {
+  saveWindowState()
+  if (quitting) return
+  quitting = true
+  killBackend()
+  if (smoke) {
+    try { if (win && !win.isDestroyed()) win.destroy() } catch {}
+    try { if (splash && !splash.isDestroyed()) splash.destroy() } catch {}
+  }
+  try { tray?.destroy() } catch {}
+  flushLogSync()
+  cleanupSmokeDir()
+  app.exit(0)
+}
+
+function isHostExited() {
+  return !host || host.exitCode !== null || host.signalCode !== null
+}
+
+async function handleHostAlreadyExited(fallbackError) {
+  if (!isHostExited()) return false
+  if (host && host.exitCode === 0 && (!smoke || shutdownRequested)) {
+    finishCleanExit()
+    return true
+  }
+  if (shutdownRequested && !smoke) {
+    log('本地引擎在关停期间退出 (' + (host?.exitCode ?? host?.signalCode ?? 'unknown') + ')')
+    finishCleanExit()
+    return true
+  }
+  await fail(fallbackError || Error('本地引擎已退出 (' + (host?.exitCode ?? host?.signalCode ?? 'unknown') + ')'))
+  return true
+}
+
+async function waitExited(timeoutMs) {
+  if (!exited) return -1
+  const ac = new AbortController()
+  try {
+    return await Promise.race([
+      exited,
+      delay(timeoutMs, WAIT_TIMEOUT, { signal: ac.signal }).catch(() => WAIT_TIMEOUT),
+    ])
+  } finally {
+    ac.abort()
+  }
+}
+
+async function waitForShutdownOrPrompt() {
+  while (true) {
+    if (await handleHostAlreadyExited()) return
+    const code = await waitExited(10000)
+    if (code !== WAIT_TIMEOUT) {
+      if (code !== 0 && smoke) {
+        await fail(Error('引擎退出失败 ' + code))
+        return
+      }
+      if (code !== 0) log('本地引擎在关停期间退出 (' + code + ')')
+      finishCleanExit()
+      return
+    }
+    if (await handleHostAlreadyExited()) return
+    if (smoke) {
+      await fail(Error('本地引擎停止超时'))
+      return
+    }
+    log('本地引擎停止超时，等待用户决定继续等待或强制停止')
+    show()
+    const { response } = await showCloseDialog({
+      type: 'warning',
+      message: '本地引擎正在安全停止，尚未完全退出',
+      detail: '后台可能正在完成数据库写入或清理任务。停止指令已发出，无法取消退出；您可以继续等待 10 秒，或选择强制停止并退出。',
+      buttons: ['继续等待安全停止', '强制停止并退出'],
+      defaultId: 0,
+      cancelId: 0,
+    })
+    if (await handleHostAlreadyExited()) return
+    if (response === 1) {
+      forceExitNow()
+      return
+    }
+  }
+}
+
 async function abortStartup() {
   if (quitting || closing) return
   quitting = true
   closing = true
   try { host?.stdin.end() } catch {}
-  if (exited) await Promise.race([exited, delay(5000, -1)])
-  try { if (host && host.exitCode === null) host.kill() } catch {}
+  if (exited) await waitExited(5000)
+  killBackend()
   try { if (splash && !splash.isDestroyed()) splash.destroy() } catch {}
-  tray?.destroy()
+  try { tray?.destroy() } catch {}
   flushLogSync()
   cleanupSmokeDir()
   app.exit(0)
@@ -277,13 +380,13 @@ async function forceQuit() {
   saveWindowState()
   quitting = true
   try { host?.stdin.end() } catch {}
-  if (exited) await Promise.race([exited, delay(3000, -1)])
-  try { if (host && host.exitCode === null) host.kill() } catch {}
+  if (exited) await waitExited(3000)
+  killBackend()
   if (smoke) {
     try { if (win && !win.isDestroyed()) win.destroy() } catch {}
     try { if (splash && !splash.isDestroyed()) splash.destroy() } catch {}
   }
-  tray?.destroy()
+  try { tray?.destroy() } catch {}
   flushLogSync()
   cleanupSmokeDir()
   app.exit(0)
@@ -293,11 +396,17 @@ async function close() {
   if (closing || quitting) return
   closing = true
   try {
+    if (shutdownRequested) {
+      await waitForShutdownOrPrompt()
+      return
+    }
+    if (await handleHostAlreadyExited()) return
     let status
     try {
       status = await request('status', 'GET', 8000)
     } catch (error) {
-      if (smoke || !host || host.exitCode !== null) return fail(error)
+      if (await handleHostAlreadyExited(error)) return
+      if (smoke) return await fail(error)
       log(error)
       show()
       const { response } = await showCloseDialog({
@@ -308,10 +417,19 @@ async function close() {
         defaultId: 0,
         cancelId: 2,
       })
+      if (isHostExited()) {
+        if (response === 1 && !smoke) {
+          forceExitNow()
+          return
+        }
+        await handleHostAlreadyExited()
+        return
+      }
       if (response === 0 && win && !win.isDestroyed()) win.hide()
       if (response === 1) await forceQuit()
       return
     }
+    if (await handleHostAlreadyExited()) return
     if (!smoke && (status.busy || status.transfer?.active || status.learning?.running || status.learning?.queued)) {
       show()
       const { response } = await showCloseDialog({
@@ -321,28 +439,33 @@ async function close() {
         defaultId: 0,
         cancelId: 2,
       })
+      if (await handleHostAlreadyExited()) return
       if (response === 0 && win && !win.isDestroyed()) win.hide()
       if (response !== 1) return
     }
     saveWindowState()
-    await request('shutdown', 'POST', 8000)
-    shutdownRequested = true
-    try { host.stdin.end() } catch {}
-    const code = await Promise.race([exited, delay(10000, -1)])
-    if (code === -1) throw Error('本地引擎停止超时')
-    if (code !== 0 && smoke) throw Error('引擎退出失败 ' + code)
-    quitting = true
-    if (smoke) {
-      try { if (win && !win.isDestroyed()) win.destroy() } catch {}
-      try { if (splash && !splash.isDestroyed()) splash.destroy() } catch {}
+    if (await handleHostAlreadyExited()) return
+    try {
+      await request('shutdown', 'POST', 8000)
+    } catch (error) {
+      if (await handleHostAlreadyExited(error)) return
+      if (smoke) return await fail(error)
+      if (error?.status === 409 || (typeof error?.status === 'number' && error.status >= 400 && error.status < 500)) {
+        throw error
+      }
+      log(error)
     }
-    tray?.destroy()
-    flushLogSync()
-    cleanupSmokeDir()
-    app.exit(0)
+    shutdownRequested = true
+    try { host?.stdin.end() } catch {}
+    await waitForShutdownOrPrompt()
   } catch (error) {
-    if (smoke || !host || host.exitCode !== null) return fail(error)
+    if (await handleHostAlreadyExited(error)) return
+    if (smoke) return await fail(error)
     log(error)
+    if (shutdownRequested) {
+      forceExitNow()
+      return
+    }
     show()
     const { response } = await showCloseDialog({
       type: 'warning',
@@ -352,6 +475,14 @@ async function close() {
       defaultId: 0,
       cancelId: 2,
     })
+    if (isHostExited()) {
+      if (response === 1 && !smoke) {
+        forceExitNow()
+        return
+      }
+      await handleHostAlreadyExited()
+      return
+    }
     if (response === 0 && win && !win.isDestroyed()) win.hide()
     if (response === 1) await forceQuit()
   } finally {
@@ -373,11 +504,13 @@ async function start() {
   origin = await launch()
   started = true
   if (quitting) return
-  if (host && host.exitCode !== null && !closing) {
-    throw Error('本地引擎已退出 (' + host.exitCode + ')')
+  if (isHostExited() && !closing) {
+    throw Error('本地引擎已退出 (' + (host?.exitCode ?? host?.signalCode ?? 'unknown') + ')')
   }
   session.defaultSession.webRequest.onBeforeSendHeaders({ urls: [origin + '/*'] }, (details, done) => {
-    if (new URL(details.url).origin === origin) details.requestHeaders['X-Desktop-Token'] = token
+    try {
+      if (new URL(details.url).origin === origin) details.requestHeaders['X-Desktop-Token'] = token
+    } catch {}
     done({ requestHeaders: details.requestHeaders })
   })
   const { bounds, maximized } = restoreBounds()
@@ -387,7 +520,12 @@ async function start() {
   const contents = win.webContents
   for (const event of ['will-navigate', 'will-redirect', 'will-frame-navigate']) {
     contents.on(event, (e, url) => {
-      if (new URL(typeof url === 'string' ? url : e.url).origin !== origin) e.preventDefault()
+      const target = typeof url === 'string' ? url : e.url
+      try {
+        if (new URL(target).origin !== origin) e.preventDefault()
+      } catch {
+        e.preventDefault()
+      }
     })
   }
   contents.setWindowOpenHandler(({ url }) => {
@@ -453,6 +591,8 @@ async function start() {
       defaultId: 0,
       cancelId: 1,
     })
+    if (quitting || closing) return
+    if (await handleHostAlreadyExited()) return
     if (response === 0 && win && !win.isDestroyed()) {
       win.loadURL(origin).catch(fail)
     } else {

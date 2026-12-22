@@ -459,6 +459,7 @@ def _apply_role_tag_filter(role_tag: str | None, conds: list[str], params: list[
 @router.get("/timeline")
 def photo_timeline(
     folder: str = "",
+    direct_only: bool = False,
     person_ids: str = "",
     person_mode: Literal["all", "any"] = "all",
     role_tag: str | None = None,
@@ -471,9 +472,9 @@ def photo_timeline(
     params: list[Any] = []
     if only_raw:
         conds.append("p.raw_rel_path != ''")
-    if folder:
+    if folder or direct_only:
         try:
-            nas_folders.folder_filter(folder, conds, params)
+            nas_folders.folder_filter(folder, conds, params, direct_only=direct_only)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
     _apply_role_tag_filter(role_tag, conds, params)
@@ -1218,5 +1219,15 @@ def start_export(req: ExportPhotoRequest) -> dict[str, Any]:
 
 @router.delete("/{photo_id}")
 def delete_photo(photo_id: str) -> dict[str, Any]:
-    runtime.db.delete_photo(photo_id)
+    if config_manager.settings.is_readonly:
+        raise HTTPException(403, "只读模式无法删除照片索引")
+    if not face_learner_scheduler.stop_for(runtime.library_dir, timeout=10.0):
+        raise HTTPException(409, "后台人脸学习尚未停止，请稍后再删除照片")
+    db = runtime.db
+    discard: set[Path] = set()
+    with db.transaction() as conn:
+        if conn.execute("SELECT 1 FROM photos WHERE id=?", (photo_id,)).fetchone():
+            nas_folders.purge_photos(conn, db, [(photo_id,)], discard, now_iso())
+    nas_folders.cleanup_cache(db, discard)
+    preview_cache.clear()
     return {"deleted": photo_id}

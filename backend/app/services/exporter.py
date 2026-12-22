@@ -230,7 +230,8 @@ def _query_export_rows(
     conds = ["1=1"]
     params: list[Any] = []
     add_search_filter(req.q, conds, params)
-    folder_filter(req.folder, conds, params)
+    if req.folder or req.direct_only:
+        folder_filter(req.folder, conds, params, direct_only=bool(req.direct_only))
     date_from = validate_export_date(req.date_from)
     date_to = validate_export_date(req.date_to)
     if date_from:
