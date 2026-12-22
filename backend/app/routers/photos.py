@@ -552,6 +552,7 @@ def list_photos(
     person_mode: Literal["all", "any"] = "all",
     role_tag: str | None = None,
     folder: str = "",
+    direct_only: bool = False,
     q: str = "",
     date_from: str = "",
     date_to: str = "",
@@ -581,9 +582,9 @@ def list_photos(
         params.append(date_to)
     if only_raw:
         conds.append("p.raw_rel_path != ''")
-    if folder:
+    if folder or direct_only:
         try:
-            nas_folders.folder_filter(folder, conds, params)
+            nas_folders.folder_filter(folder, conds, params, direct_only=direct_only)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 

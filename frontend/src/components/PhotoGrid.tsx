@@ -52,9 +52,15 @@ export function PhotoGrid({ selected, pick, selectMode = false, fillCrop = false
     const observer=new ResizeObserver(schedule)
     observer.observe(el)
     observer.observe(root)
-    root.addEventListener('scroll',schedule)
+    root.addEventListener('scroll', schedule, { passive: true })
+    root.addEventListener('npc-grid-recalc', schedule)
     update()
-    return ()=>{observer.disconnect();root.removeEventListener('scroll',schedule);cancelAnimationFrame(frame)}
+    return () => {
+      observer.disconnect()
+      root.removeEventListener('scroll', schedule)
+      root.removeEventListener('npc-grid-recalc', schedule)
+      cancelAnimationFrame(frame)
+    }
   },[virtual,photos.length,dense])
   const {start,end,top,bottom}=windowRows
   const gridClass = ['photo-grid', selectMode ? 'select-mode' : '', dense ? 'dense' : ''].filter(Boolean).join(' ')

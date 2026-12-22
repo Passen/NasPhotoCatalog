@@ -90,6 +90,13 @@ export interface PendingItem {
   suggested_person: PersonOut
 }
 
+export interface FolderInfo {
+  path: string
+  count: number
+  direct_count?: number
+  cover_thumb_url?: string
+}
+
 export interface BatchInfo {
   batch_name: string
   count: number

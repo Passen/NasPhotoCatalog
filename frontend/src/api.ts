@@ -1,6 +1,7 @@
 import type {
   BackgroundFacesPage,
   ExportEstimate,
+  FolderInfo,
   PhotoPage,
   SyncCheckStatus, SyncConflict, SyncProbeStatus, SyncProgress, SyncRevision, SyncRunResult,
   TimelineYear,
@@ -154,7 +155,7 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(patch),
     }),
-  listFolders: () => request<{ path: string; count: number }[]>('/api/system/folders?nested=true'),
+  listFolders: () => request<FolderInfo[]>('/api/system/folders?nested=true'),
   scanFolder: (path = '', add = false) => request<JobState>('/api/system/folders/' + (add ? 'add' : 'scan'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -204,6 +205,7 @@ export const api = {
     personMode?: 'all' | 'any'
     batch?: string
     folder?: string
+    directOnly?: boolean
     personIds?: string[]
     role_tag?: string
     q?: string
@@ -220,6 +222,7 @@ export const api = {
     if (params.onlyRaw) sp.set('only_raw', 'true')
     if (params.personMode) sp.set('person_mode', params.personMode)
     if (params.folder) sp.set('folder', params.folder)
+    if (params.directOnly === true) sp.set('direct_only', 'true')
     if (params.batch) sp.set('batch', params.batch)
     if (params.personIds?.length) sp.set('person_ids', params.personIds.join(','))
     if (params.role_tag) sp.set('role_tag', params.role_tag)

@@ -148,16 +148,20 @@ def test_directory_counts_cache(client):
     conn.set_trace_callback(trace.append)
     try:
         directory_counts(db, settings)[0]["count"] = 99
-        assert directory_counts(db, settings) == [{"path": "A", "count": 0}]
-        assert sum("FROM visible_photos" in sql for sql in trace) == 1
+        assert directory_counts(db, settings) == [{"path": "A", "count": 0, "direct_count": 0, "cover_thumb_url": ""}]
+        assert sum("GROUP BY rel_dir" in sql for sql in trace) == 1
         db.upsert_photo(dict(id="p", file_name="p.jpg", jpg_rel_path="A/B/p.jpg", created_at=now_iso()))
-        assert directory_counts(db, settings) == [{"path": "A", "count": 1}]
-        assert directory_counts(db, settings, nested=True)[1] == {"path": "A/B", "count": 1}
+        assert directory_counts(db, settings) == [
+            {"path": "A", "count": 1, "direct_count": 0, "cover_thumb_url": "/api/photos/p/thumb"}
+        ]
+        assert directory_counts(db, settings, nested=True)[1] == {
+            "path": "A/B", "count": 1, "direct_count": 1, "cover_thumb_url": "/api/photos/p/thumb"
+        }
         settings.nas_source_folders = ["C"]
-        assert directory_counts(db, settings) == [{"path": "C", "count": 0}]
+        assert directory_counts(db, settings) == [{"path": "C", "count": 0, "direct_count": 0, "cover_thumb_url": ""}]
         settings.nas_source_folders = ["A"]
         db.update_photo_fields("p", {"archived": 1})
-        assert directory_counts(db, settings) == [{"path": "A", "count": 0}]
+        assert directory_counts(db, settings) == [{"path": "A", "count": 0, "direct_count": 0, "cover_thumb_url": ""}]
     finally:
         conn.set_trace_callback(None)
 

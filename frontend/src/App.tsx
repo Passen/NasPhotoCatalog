@@ -6,6 +6,8 @@ import {
   Images,
   Loader2,
   Minimize2,
+  PanelLeftClose,
+  PanelLeftOpen,
   RefreshCw,
   Search,
   Server,
@@ -15,6 +17,7 @@ import {
   X,
 } from 'lucide-react'
 import { api } from './api'
+import { buildFolderTree } from './utils/folderTree'
 import { PersonFolders } from './components/PersonFolders'
 import { FolderTree } from './components/FolderTree'
 import { ReferenceDialog, VisualBanner, useVisualSearch } from './components/VisualSearch'
@@ -41,6 +44,22 @@ import type {
 } from './types'
 
 const EMPTY_IDS: string[] = []
+const RAIL_DEFAULT = 272
+const RAIL_MIN = 220
+const RAIL_MAX = 560
+const RAIL_WIDTH_KEY = 'npc_rail_width'
+const RAIL_COLLAPSED_KEY = 'npc_rail_collapsed'
+
+function maxAllowedRailWidth(viewportWidth: number): number {
+  return Math.max(RAIL_MIN, Math.min(RAIL_MAX, viewportWidth - 680))
+}
+
+function clampRailWidth(width: number, viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1440): number {
+  const maxW = maxAllowedRailWidth(viewportWidth)
+  const safe = Number.isFinite(width) ? Math.round(width) : RAIL_DEFAULT
+  return Math.max(RAIL_MIN, Math.min(maxW, safe))
+}
+
 const EMPTY_STATS: PeopleStats = {
   total_persons: 0,
   fg_faces: 0,
@@ -132,7 +151,125 @@ export default function App() {
   const [peopleStats, setPeopleStats] = useState<PeopleStats>(EMPTY_STATS)
 
   const [activeFolder, setActiveFolder] = useState('')
+  const activeFolderRef = React.useRef(activeFolder)
+  activeFolderRef.current = activeFolder
+  const [includeSubfolders, setIncludeSubfolders] = useState(false)
   const [folders, setFolders] = useState<Awaited<ReturnType<typeof api.listFolders>>>([])
+  const folderTree = useMemo(() => buildFolderTree(folders), [folders])
+  const [railWidth, setRailWidth] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem(RAIL_WIDTH_KEY)
+      if (raw !== null && raw.trim() !== '') {
+        const saved = Number(raw)
+        if (Number.isFinite(saved) && saved > 0) {
+          return Math.max(RAIL_MIN, Math.min(RAIL_MAX, Math.round(saved)))
+        }
+      }
+    } catch { /* ignore */ }
+    return RAIL_DEFAULT
+  })
+  const [viewportWidth, setViewportWidth] = useState<number>(() => (typeof window !== 'undefined' ? window.innerWidth : 1440))
+  const [railCollapsed, setRailCollapsed] = useState<boolean>(() => {
+    try { return localStorage.getItem(RAIL_COLLAPSED_KEY) === '1' } catch { return false }
+  })
+  const [resizingRail, setResizingRail] = useState(false)
+  const railDragRef = React.useRef<{
+    startX: number
+    startW: number
+    currentW: number
+    target: HTMLDivElement | null
+    pointerId: number
+    onMove: (ev: PointerEvent) => void
+    onUp: (ev: PointerEvent) => void
+    onCancel: (ev: PointerEvent) => void
+  } | null>(null)
+  const clampedRailWidth = clampRailWidth(railWidth, viewportWidth)
+
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  const cleanupRailDrag = useCallback(() => {
+    const drag = railDragRef.current
+    if (!drag) return
+    railDragRef.current = null
+    window.removeEventListener('pointermove', drag.onMove)
+    window.removeEventListener('pointerup', drag.onUp)
+    window.removeEventListener('pointercancel', drag.onCancel)
+    try {
+      if (drag.target?.hasPointerCapture(drag.pointerId)) {
+        drag.target.releasePointerCapture(drag.pointerId)
+      }
+    } catch { /* ignore */ }
+    document.body.style.userSelect = ''
+    document.body.style.cursor = ''
+    setResizingRail(false)
+  }, [])
+
+  useEffect(() => cleanupRailDrag, [cleanupRailDrag])
+
+  const handleRailPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return
+    e.preventDefault()
+    cleanupRailDrag()
+    const target = e.currentTarget
+    const pointerId = e.pointerId
+    try { target.setPointerCapture(pointerId) } catch { /* ignore */ }
+    const startW = clampRailWidth(railWidth, window.innerWidth)
+    const onMove = (ev: PointerEvent) => {
+      const drag = railDragRef.current
+      if (!drag) return
+      const nextW = clampRailWidth(drag.startW + (ev.clientX - drag.startX), window.innerWidth)
+      drag.currentW = nextW
+      setRailWidth(nextW)
+    }
+    const onUp = () => {
+      const drag = railDragRef.current
+      if (!drag) return
+      const finalW = drag.currentW
+      cleanupRailDrag()
+      try { localStorage.setItem(RAIL_WIDTH_KEY, String(finalW)) } catch { /* ignore */ }
+    }
+    const onCancel = () => {
+      cleanupRailDrag()
+    }
+    railDragRef.current = { startX: e.clientX, startW, currentW: startW, target, pointerId, onMove, onUp, onCancel }
+    document.body.style.userSelect = 'none'
+    document.body.style.cursor = 'col-resize'
+    setResizingRail(true)
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onCancel)
+  }, [railWidth, cleanupRailDrag])
+
+  const resetRailWidth = useCallback(() => {
+    cleanupRailDrag()
+    setRailWidth(RAIL_DEFAULT)
+    try { localStorage.setItem(RAIL_WIDTH_KEY, String(RAIL_DEFAULT)) } catch { /* ignore */ }
+  }, [cleanupRailDrag])
+
+  const handleRailKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault()
+      const delta = e.key === 'ArrowRight' ? 16 : -16
+      setRailWidth((prev) => {
+        const next = clampRailWidth(clampRailWidth(prev, window.innerWidth) + delta, window.innerWidth)
+        try { localStorage.setItem(RAIL_WIDTH_KEY, String(next)) } catch { /* ignore */ }
+        return next
+      })
+    } else if (e.key === 'Home') {
+      e.preventDefault()
+      resetRailWidth()
+    }
+  }, [resetRailWidth])
+
+  const toggleRailCollapsed = useCallback((next: boolean) => {
+    cleanupRailDrag()
+    setRailCollapsed(next)
+    try { localStorage.setItem(RAIL_COLLAPSED_KEY, next ? '1' : '0') } catch { /* ignore */ }
+  }, [cleanupRailDrag])
   const [addFolder, setAddFolder] = useState(false)
   const [removeFolder, setRemoveFolder] = useState('')
   const [selectedPersonIds, setSelectedPersonIds] = useState<string[]>([])
@@ -169,6 +306,7 @@ export default function App() {
   const [exportErrors, setExportErrors] = useState<string[] | null>(null)
   const [peopleActivePersonId, setPeopleActivePersonId] = useState('')
   const [exportPersonOverride, setExportPersonOverride] = useState('')
+  const [exportFolderOverride, setExportFolderOverride] = useState('')
   const jobBusy = activeJob?.status === 'running' || activeJob?.status === 'queued'
   const jobWriting = jobBusy && !['export', 'audit_issues'].includes(activeJob?.kind ?? '')
   const blockReview = reader || transfer || (jobBusy && !['export', 'audit_issues', 'import', 'analyze'].includes(activeJob?.kind ?? ''))
@@ -338,9 +476,30 @@ export default function App() {
   const nextCursor = React.useRef<string | null>(null)
   const hasMoreRef = React.useRef(false)
   const loadedLimit = React.useRef(120)
-  const selectionResetSig = JSON.stringify([activeFolder, selectedPersonIds, selectedRoleTag, searchQuery, dateFrom, dateTo, onlyRaw, personMode])
+  const prevActiveFolderRef = React.useRef(activeFolder)
+  React.useLayoutEffect(() => {
+    if (prevActiveFolderRef.current !== activeFolder) {
+      prevActiveFolderRef.current = activeFolder
+      setIncludeSubfolders(false)
+    }
+  }, [activeFolder])
+
+  const activeFolderNode = activeFolder ? folderTree.nodes.get(activeFolder.toLowerCase()) : undefined
+  const activeHasSubfolders = Boolean(activeFolderNode && activeFolderNode.children.length > 0)
+  const hasPhotoCrossFilter = Boolean(
+    selectedPersonIds.length > 0
+    || selectedRoleTag
+    || searchQuery.trim()
+    || dateFrom
+    || dateTo
+    || onlyRaw
+  )
+  const hasCrossFilter = hasPhotoCrossFilter || Boolean(visual.result)
+  const effectiveDirectOnly = Boolean(activeFolder && activeHasSubfolders && !hasPhotoCrossFilter && !includeSubfolders)
+
+  const selectionResetSig = JSON.stringify([activeFolder, selectedPersonIds, selectedRoleTag, searchQuery, dateFrom, dateTo, onlyRaw, personMode, effectiveDirectOnly])
   const prevSelectionResetSig = React.useRef(selectionResetSig)
-  const filterSig = JSON.stringify([activeFolder, selectedPersonIds, selectedRoleTag, searchQuery, sortOrder, dateFrom, dateTo, onlyRaw, personMode])
+  const filterSig = JSON.stringify([activeFolder, selectedPersonIds, selectedRoleTag, searchQuery, sortOrder, dateFrom, dateTo, onlyRaw, personMode, effectiveDirectOnly])
   const fetchSig = filterSig + '|' + revision
 
   const handleToastAction = async () => {
@@ -404,6 +563,7 @@ export default function App() {
       const fetchPage = (offset: number, limit: number, cursor?: string | null) => api.listPhotos(
         {
           folder: activeFolder,
+          directOnly: effectiveDirectOnly,
           personIds: selectedPersonIds,
           role_tag: selectedRoleTag || undefined,
           q: searchQuery,
@@ -442,7 +602,7 @@ export default function App() {
       if (!offset && version === listVersion.current) setLoadingPhotos(false)
       throw err
     }
-  }, [activeFolder, selectedPersonIds, selectedRoleTag, searchQuery, sortOrder, dateFrom, dateTo, onlyRaw, personMode])
+  }, [activeFolder, effectiveDirectOnly, selectedPersonIds, selectedRoleTag, searchQuery, sortOrder, dateFrom, dateTo, onlyRaw, personMode])
 
   useEffect(() => {
     Promise.all([loadSystem(true), loadPeople()]).catch((e) => showToast(e.message))
@@ -712,9 +872,18 @@ export default function App() {
 
   const selectFolder = useCallback((path: string) => {
     visualExit()
+    if (path !== activeFolderRef.current) setIncludeSubfolders(false)
     setActiveFolder(path)
     setView('library')
   }, [visualExit])
+
+  const handleExportFolder = useCallback((folderPath: string) => {
+    setExportTarget(null)
+    setPhotoIds(undefined)
+    setExportPersonOverride('')
+    setExportFolderOverride(folderPath)
+    setShowExport(true)
+  }, [])
 
   const selectPerson = useCallback((id: string) => {
     visualExit()
@@ -724,6 +893,7 @@ export default function App() {
 
   const clearAllLibraryFilters = useCallback(() => {
     visualExit()
+    setIncludeSubfolders(false)
     setActiveFolder('')
     setSelectedPersonIds([])
     setSelectedRoleTag('')
@@ -760,12 +930,14 @@ export default function App() {
     [visual.result],
   )
   const exportSelectedPersonIds = useMemo(
-    () => (exportPersonOverride
-      ? [exportPersonOverride]
-      : (view === 'library' && !visual.result
-        ? selectedPersonIds
-        : (view === 'people' && peopleActivePersonId ? [peopleActivePersonId] : []))),
-    [exportPersonOverride, view, visual.result, selectedPersonIds, peopleActivePersonId],
+    () => (exportFolderOverride
+      ? []
+      : exportPersonOverride
+        ? [exportPersonOverride]
+        : (view === 'library' && !visual.result
+          ? selectedPersonIds
+          : (view === 'people' && peopleActivePersonId ? [peopleActivePersonId] : []))),
+    [exportFolderOverride, exportPersonOverride, view, visual.result, selectedPersonIds, peopleActivePersonId],
   )
   const peopleExportBlocked = view === 'people' && !peopleActivePersonId
   const selectedPersonsList = useMemo(
@@ -849,12 +1021,21 @@ export default function App() {
         <path d="M19 24.5 25 19 30 24.5Z" fill="#a5e4fd" />
       </svg>
       <span>{productName}</span>
+      <button
+        type="button"
+        className="rail-toggle-btn"
+        title="收起左侧栏"
+        aria-label="收起左侧栏"
+        onClick={() => toggleRailCollapsed(true)}
+      >
+        <PanelLeftClose size={17} />
+      </button>
     </div>
   )
 
   return (
-    <div className="studio">
-      <aside className="sidebar">
+    <div className="studio" style={{ '--rail': `${clampedRailWidth}px` } as React.CSSProperties}>
+      <aside className={railCollapsed ? 'sidebar collapsed' : 'sidebar'}>
         {brand}
         <nav aria-label="工作区">
           <button aria-current={view === 'library' ? 'page' : undefined} onClick={() => { visual.exit(); setView('library') }}>
@@ -899,13 +1080,20 @@ export default function App() {
                   onChange={(e) => setFolderQuery(e.target.value)}
                 />
               )}
-              <div className="rail-list">
-                <button aria-pressed={!(visual.result?.folder ?? activeFolder) && view === 'library'} onClick={() => selectFolder('')}>
+              <div className="all-folders-pin">
+                <button
+                  type="button"
+                  aria-pressed={!(visual.result?.folder ?? activeFolder) && view === 'library'}
+                  onClick={() => selectFolder('')}
+                >
                   <Images /><span>全部文件夹</span><small>{sysInfo?.library_stats.photo_count ?? 0}</small>
                 </button>
+              </div>
+              <div className="rail-list">
                 <FolderTree
                   key={sysInfo?.library_stats.library_dir}
                   folders={folders}
+                  tree={folderTree}
                   query={folderQuery}
                   active={view === 'library' ? visual.result?.folder ?? activeFolder : ''}
                   busy={jobBusy || deleting || transfer}
@@ -961,10 +1149,37 @@ export default function App() {
           <span>{reader ? 'NAS 工作站（只读）' : 'NAS 工作站'}</span>
           <small>{sysInfo?.library_stats.photo_count ?? 0} 张</small>
         </div>
+        {!railCollapsed && (
+          <div
+            className={resizingRail ? 'sidebar-resizer dragging' : 'sidebar-resizer'}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="调整左侧栏宽度"
+            aria-valuemin={RAIL_MIN}
+            aria-valuemax={maxAllowedRailWidth(viewportWidth)}
+            aria-valuenow={clampedRailWidth}
+            tabIndex={0}
+            title="拖动调整左侧栏宽度，双击还原默认"
+            onPointerDown={handleRailPointerDown}
+            onDoubleClick={resetRailWidth}
+            onKeyDown={handleRailKeyDown}
+          />
+        )}
       </aside>
 
       <div className="workspace">
         <header className="studio-toolbar">
+          {railCollapsed && (
+            <button
+              type="button"
+              className="icon-control"
+              title="展开左侧栏"
+              aria-label="展开左侧栏"
+              onClick={() => toggleRailCollapsed(false)}
+            >
+              <PanelLeftOpen size={18} />
+            </button>
+          )}
           <form
             onSubmit={(e) => {
               e.preventDefault()
@@ -1031,6 +1246,7 @@ export default function App() {
               onClick={() => {
                 setExportTarget(null)
                 setExportPersonOverride('')
+                setExportFolderOverride('')
                 if (view === 'library' && !visual.result && checkedPhotoIds.length > 0) {
                   setPhotoIds(checkedPhotoIds)
                 }
@@ -1091,12 +1307,12 @@ export default function App() {
             <LibraryView
               active={view === 'library'}
               revision={revision}
-              selectionKey={JSON.stringify([activeFolder,selectedPersonIds,selectedRoleTag,searchQuery,dateFrom,dateTo,onlyRaw,personMode,visualResultIds])}
+              selectionKey={JSON.stringify([activeFolder,selectedPersonIds,selectedRoleTag,searchQuery,dateFrom,dateTo,onlyRaw,personMode,effectiveDirectOnly,visualResultIds])}
               searchQuery={visual.result ? '' : searchQuery}
               canClear={allowPaste && !visual.open}
               selectedIds={checkedPhotoIds}
               onSelectionChange={setCheckedPhotoIds}
-              onExportIds={ids=>{setPhotoIds(ids);setShowExport(true)}}
+              onExportIds={ids=>{setExportFolderOverride('');setExportPersonOverride('');setPhotoIds(ids);setShowExport(true)}}
               scrollTopRef={libraryScrollRef}
               filters={{sortOrder,setSortOrder,dateFrom,setDateFrom,dateTo,setDateTo,onlyRaw,setOnlyRaw,personMode,setPersonMode}}
               publisher={publisher}
@@ -1120,6 +1336,14 @@ export default function App() {
               hasPhotos={Boolean(sysInfo?.library_stats.photo_count)}
               banner={visual.result && <VisualBanner search={visual} folder={activeFolder} />}
               activeFolder={activeFolder}
+              folderTree={folderTree}
+              hasCrossFilter={hasCrossFilter}
+              includeSubfolders={includeSubfolders}
+              effectiveDirectOnly={effectiveDirectOnly && !visual.result}
+              onSetIncludeSubfolders={setIncludeSubfolders}
+              onSelectFolder={selectFolder}
+              onScanFolder={scanFolderCb}
+              onExportFolder={handleExportFolder}
               selectedPersons={selectedPersonsList}
               selectedRoleTag={visual.result ? '' : selectedRoleTag}
               pendingAnalysisCount={sysInfo?.library_stats.pending_analysis_count ?? 0}
@@ -1128,7 +1352,7 @@ export default function App() {
               onRemovePerson={(id) => setSelectedPersonIds((prev) => prev.filter((item) => item !== id))}
               onClearRoleTag={() => setSelectedRoleTag('')}
               onClearSearch={() => { setSearchInput(''); setSearchQuery('') }}
-              onClearFolder={() => setActiveFolder('')}
+              onClearFolder={() => { setIncludeSubfolders(false); setActiveFolder('') }}
               onClearAllFilters={clearAllLibraryFilters}
               onAnalyzePending={handleAnalyzePending}
               onReveal={(photo) => void handleRevealPhoto(photo.id, photo.file_name)}
@@ -1152,6 +1376,7 @@ export default function App() {
               onExportPerson={(pid) => {
                 setExportTarget(null)
                 setPhotoIds(undefined)
+                setExportFolderOverride('')
                 setExportPersonOverride(pid)
                 setShowExport(true)
               }}
@@ -1164,6 +1389,7 @@ export default function App() {
                 setDateFrom('')
                 setDateTo('')
                 setOnlyRaw(false)
+                setIncludeSubfolders(false)
                 setActiveFolder(folder)
                 setView('library')
               }}
@@ -1222,7 +1448,7 @@ export default function App() {
             onChangeIndex={changeViewer}
             onClose={() => setViewerId('')}
             onReveal={(photo) => void handleRevealPhoto(photo.id, photo.file_name)}
-            onExport={(photo) => { setExportTarget(photo); setShowExport(true) }}
+            onExport={(photo) => { setExportFolderOverride(''); setExportPersonOverride(''); setExportTarget(photo); setShowExport(true) }}
             onFindSimilar={(photo) => void findSimilarFromPhoto(photo)}
             onSelectPerson={(pid) => {
               setViewerId('')
@@ -1278,7 +1504,7 @@ export default function App() {
                   <button
                     disabled={jobBusy || transfer}
                     className="underline text-amber-800"
-                    onClick={() => { setPhotoIds(activeJob.result.failed_photo_ids); setShowExport(true) }}
+                    onClick={() => { setExportFolderOverride(''); setExportPersonOverride(''); setPhotoIds(activeJob.result.failed_photo_ids); setShowExport(true) }}
                   >
                     重试失败 ({activeJob.result.failed})
                   </button>
@@ -1341,17 +1567,17 @@ export default function App() {
       )}
       {showExport && (
         <ExportModal
-          photoIds={exportPersonOverride ? undefined : photoIds}
-          {...(view === 'library' && !exportPersonOverride ? { dateFrom, dateTo, personMode, onlyRaw } : {})}
-          folder={view === 'library' && !visual.result && !exportPersonOverride ? activeFolder : ''}
-          single={exportPersonOverride ? null : exportTarget}
-          resultIds={exportPersonOverride ? undefined : visualResultIds}
-          query={view === 'library' && !visual.result && !exportPersonOverride ? searchQuery : ''}
-          roleTag={view === 'library' && !visual.result && !exportPersonOverride ? selectedRoleTag : ''}
+          photoIds={exportPersonOverride || exportFolderOverride ? undefined : photoIds}
+          {...(view === 'library' && !exportPersonOverride && !exportFolderOverride ? { dateFrom, dateTo, personMode, onlyRaw } : {})}
+          folder={exportFolderOverride || (view === 'library' && !visual.result && !exportPersonOverride ? activeFolder : '')}
+          single={exportPersonOverride || exportFolderOverride ? null : exportTarget}
+          resultIds={exportPersonOverride || exportFolderOverride ? undefined : visualResultIds}
+          query={view === 'library' && !visual.result && !exportPersonOverride && !exportFolderOverride ? searchQuery : ''}
+          roleTag={view === 'library' && !visual.result && !exportPersonOverride && !exportFolderOverride ? selectedRoleTag : ''}
           selectedPersonIds={exportSelectedPersonIds}
           persons={persons}
           libraryTotal={sysInfo?.library_stats.photo_count}
-          onClose={() => { setPhotoIds(undefined); setExportPersonOverride(''); setShowExport(false); setExportTarget(null) }}
+          onClose={() => { setPhotoIds(undefined); setExportPersonOverride(''); setExportFolderOverride(''); setShowExport(false); setExportTarget(null) }}
           onJobStarted={trackJob}
         />
       )}

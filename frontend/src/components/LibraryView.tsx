@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react'
-import { Calendar, CheckSquare, FolderPlus, Loader2, Sparkles, X } from 'lucide-react'
+import { Calendar, CheckSquare, FolderOpen, FolderPlus, Loader2, Sparkles, X } from 'lucide-react'
 import { api } from '../api'
+import { FolderExplorer } from './FolderExplorer'
 import { EmptyAlbum, PhotoGrid } from './PhotoGrid'
 import type { PersonOut, PhotoSummary, TimelineYear } from '../types'
+import type { FolderTreeData } from '../utils/folderTree'
 
 interface LibraryViewProps {
   active?: boolean
@@ -31,6 +33,14 @@ interface LibraryViewProps {
   hasPhotos: boolean
   banner?: React.ReactNode
   activeFolder: string
+  folderTree: FolderTreeData
+  hasCrossFilter: boolean
+  includeSubfolders: boolean
+  effectiveDirectOnly: boolean
+  onSetIncludeSubfolders: (v: boolean) => void
+  onSelectFolder: (path: string) => void
+  onScanFolder: (path: string) => void
+  onExportFolder: (path: string) => void
   selectedPersons?: PersonOut[]
   selectedRoleTag?: string
   pendingAnalysisCount?: number
@@ -67,6 +77,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   hasPhotos,
   banner,
   activeFolder,
+  folderTree,
+  hasCrossFilter,
+  includeSubfolders,
+  effectiveDirectOnly,
+  onSetIncludeSubfolders,
+  onSelectFolder,
+  onScanFolder,
+  onExportFolder,
   selectedPersons = [],
   selectedRoleTag = '',
   pendingAnalysisCount = 0,
@@ -247,6 +265,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const hasAnyFilter = Boolean(activeFolder || selectedPersons.length > 0 || selectedRoleTag || searchQuery.trim() || hasExtraFilters)
   const showTimeline = !banner && timeline.length >= 1 && (timeline.length > 1 || timeline[0].months.length > 1)
   const activeYearObj = timeline.find(y => y.year === expandedYear)
+  const activeFolderNode = activeFolder ? folderTree.nodes.get(activeFolder.toLowerCase()) : undefined
+  const subfolders = activeFolder ? (activeFolderNode?.children ?? []) : folderTree.roots
+  const activeFolderTotalCount = activeFolderNode?.count ?? 0
+  const showExplorer = !banner && folderTree.nodes.size > 0 && (Boolean(activeFolder) || !hasCrossFilter)
 
   return (
     <main ref={scrollRef} className={selected.size ? 'album-scroll pb-24' : 'album-scroll'} key={banner ? "visual" : JSON.stringify([activeFolder, selectedRoleTag, selectedPersonIdsKey])}>
@@ -254,7 +276,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         <div className="min-w-0">
           <h1 title={heading}>{heading}</h1>
           <div className="page-meta">
-            <span>{total.toLocaleString()} 张照片</span>
+            {effectiveDirectOnly && activeFolderTotalCount > total ? (
+              <span>{total.toLocaleString()} 张直属照片（含子目录共 {activeFolderTotalCount.toLocaleString()} 张）</span>
+            ) : (
+              <span>{total.toLocaleString()} 张照片</span>
+            )}
             <span>{reader ? 'NAS 工作站（只读）' : 'NAS 工作站'}</span>
             {publisher && pendingAnalysisCount > 0 && (
               <span className="text-blue-700">待后台识别 {pendingAnalysisCount} 张</span>
@@ -441,6 +467,22 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
       )}
 
+      {showExplorer && (
+        <FolderExplorer
+          active={active}
+          folderTree={folderTree}
+          activeFolder={activeFolder}
+          hasCrossFilter={hasCrossFilter}
+          includeSubfolders={includeSubfolders}
+          onSetIncludeSubfolders={onSetIncludeSubfolders}
+          publisher={publisher}
+          busy={jobBusy}
+          onSelectFolder={onSelectFolder}
+          onScanFolder={onScanFolder}
+          onExportFolder={onExportFolder}
+        />
+      )}
+
       {!!selected.size && <div className="c-tools selection-bar">
         <span>已选 {selected.size} 张</span>
         <button onClick={()=>updateSelected(new Set(photos.map(p=>p.id)))}>全选已加载</button>
@@ -452,6 +494,24 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       ) : loadingPhotos ? (
         <div className="people-notice" role="status">
           <Loader2 size={16} className="animate-spin mr-1.5" /> 正在加载照片…
+        </div>
+      ) : effectiveDirectOnly ? (
+        <div className="explorer-direct-empty" role="status">
+          <div className="explorer-direct-empty-text">
+            <FolderOpen size={18} className="shrink-0 text-blue-600" aria-hidden />
+            <span>
+              当前文件夹无直属照片 · 下属 {subfolders.length} 个子文件夹共有 {activeFolderTotalCount} 张照片
+            </span>
+          </div>
+          {activeFolderTotalCount > 0 && (
+            <button
+              type="button"
+              className="control primary"
+              onClick={() => onSetIncludeSubfolders(true)}
+            >
+              显示全部子目录照片 ({activeFolderTotalCount} 张)
+            </button>
+          )}
         </div>
       ) : (
         <EmptyAlbum
@@ -475,6 +535,17 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </EmptyAlbum>
       ) : (
         <>
+          {showExplorer && subfolders.length > 0 && !hasCrossFilter && (
+            <div className="explorer-photos-heading">
+              <span>
+                {effectiveDirectOnly
+                  ? `本层直属照片 (${total})`
+                  : activeFolder
+                    ? `全部照片 · 含子目录 (${total})`
+                    : `全部照片 (${total})`}
+              </span>
+            </div>
+          )}
           <PhotoGrid selected={selected} pick={pick} selectMode={selectMode} fillCrop={fillCrop} dense={denseGrid} revision={revision} photos={photos} onOpen={onOpenReview} onReveal={onReveal} />
           {hasMore && (
             <button onClick={onMore} disabled={loadingMore} className="control more">

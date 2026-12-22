@@ -1,10 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import { ChevronDown, ChevronRight, Folder, FolderOpen, RefreshCw, X } from 'lucide-react'
+import type { FolderInfo } from '../types'
+import { buildFolderTree, type Branch, type FolderTreeData } from '../utils/folderTree'
 
-type FolderInfo = { path: string; count: number }
-type Branch = FolderInfo & { label: string; children: Branch[]; parent?: Branch }
 type Props = {
   folders: FolderInfo[]
+  tree?: FolderTreeData
   active: string
   query: string
   publisher: boolean
@@ -14,43 +15,9 @@ type Props = {
   remove: (path: string) => void
 }
 
-const names = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
-
-const YEAR_RE = /^(19|20)\d{2}$/
-const compareBranch = (a: Branch, b: Branch) => {
-  const ay = YEAR_RE.test(a.label)
-  const by = YEAR_RE.test(b.label)
-  if (ay && by) return Number(b.label) - Number(a.label)
-  if (ay !== by) return ay ? -1 : 1
-  return names.compare(a.label, b.label) || a.path.localeCompare(b.path)
-}
-
-function buildTree(folders: FolderInfo[]) {
-  const roots: Branch[] = []
-  const nodes = new Map<string, Branch>()
-  for (const folder of folders) {
-    nodes.set(folder.path.toLowerCase(), { ...folder, label: folder.path, children: [] })
-  }
-  for (const node of nodes.values()) {
-    let end = node.path.lastIndexOf('/')
-    while (end > 0) {
-      const parent = nodes.get(node.path.slice(0, end).toLowerCase())
-      if (parent) {
-        node.parent = parent
-        node.label = node.path.slice(end + 1)
-        parent.children.push(node)
-        break
-      }
-      end = node.path.lastIndexOf('/', end - 1)
-    }
-    if (!node.parent) roots.push(node)
-  }
-  for (const node of nodes.values()) node.children.sort(compareBranch)
-  return { roots: roots.sort(compareBranch), nodes }
-}
-
-export const FolderTree = React.memo(function FolderTree({ folders, active, query, publisher, busy, select, scan, remove }: Props) {
-  const tree = useMemo(() => buildTree(folders), [folders])
+export const FolderTree = React.memo(function FolderTree({ folders, tree: providedTree, active, query, publisher, busy, select, scan, remove }: Props) {
+  const builtTree = useMemo(() => (providedTree ? null : buildFolderTree(folders)), [providedTree, folders])
+  const tree = providedTree ?? builtTree!
   const [manual, setManual] = useState<Set<string>>(new Set())
   const prevActiveRef = React.useRef('')
   useEffect(() => {

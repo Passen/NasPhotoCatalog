@@ -100,10 +100,16 @@ def scan_paths(settings, folder: Path, scope: dict | None = None) -> list[Path]:
     return paths
 
 
-def folder_filter(value: str, conds: list, params: list) -> None:
+def folder_filter(value: str, conds: list, params: list, *, direct_only: bool = False) -> None:
     if not value:
+        if direct_only:
+            conds.append("p.rel_dir = '' COLLATE NOCASE")
         return
     prefix = relative_folder(Path(), value) + "/"
+    if direct_only:
+        conds.append("p.rel_dir = ? COLLATE NOCASE")
+        params.append(prefix)
+        return
     # ASCII '/' is 0x2F and '0' is 0x30 -> single contiguous B-tree range scan on idx_photos_archived_reldir!
     upper = prefix[:-1] + "0"
     conds.append("(p.rel_dir >= ? COLLATE NOCASE AND p.rel_dir < ? COLLATE NOCASE)")
@@ -114,33 +120,61 @@ def directory_counts(db, settings, *, nested: bool = False) -> list[dict]:
     chosen = tuple(settings.nas_source_folders)
     cache_key = repr(("directory_counts", settings.catalog_role, chosen, nested))
 
-    def scan(conn) -> tuple[tuple[str, int], ...]:
+    def scan(conn) -> tuple[tuple[str, int, int, str], ...]:
         labels = {s.casefold(): s for s in chosen}
         counts = dict.fromkeys(labels, 0)
-        # Covering-index GROUP BY rel_dir aggregates 130k-500k rows down to only unique folders (~4.8k) in C.
+        direct_counts: dict[str, int] = {}
+        best_cover: dict[str, tuple[str, str]] = {}
+        # Covering-index GROUP BY rel_dir aggregates 130k-500k rows down to only unique folders (~4.8k) in C
+        # and picks the newest representative photo id per rel_dir with zero heap seeks.
         rows = conn.execute(
-            "SELECT rel_dir, COUNT(*) FROM visible_photos GROUP BY rel_dir COLLATE NOCASE"
+            """SELECT rel_dir, COUNT(*), MAX(captured_at), id
+               FROM photos INDEXED BY idx_photos_archived_reldir
+               WHERE archived=0
+               GROUP BY rel_dir COLLATE NOCASE"""
         )
         roots = set(labels)
-        for rel_dir, cnt in rows:
+        for rel_dir, cnt, cap_at, photo_id in rows:
             if not rel_dir:
                 continue
             parts = [p for p in str(rel_dir).strip("/").split("/") if p]
+            if not parts:
+                continue
+            cnt_i = int(cnt)
+            cap_s = str(cap_at or "")
+            pid_s = str(photo_id or "")
+            cand = (cap_s, pid_s)
             inside = not chosen
-            for i in range(1, len(parts) + 1):
+            n_parts = len(parts)
+            for i in range(1, n_parts + 1):
                 name = "/".join(parts[:i])
                 key = name.casefold()
                 inside = inside or key in roots
                 if inside:
                     labels.setdefault(key, name)
-                    counts[key] = counts.get(key, 0) + int(cnt)
+                    counts[key] = counts.get(key, 0) + cnt_i
+                    if i == n_parts:
+                        direct_counts[key] = direct_counts.get(key, 0) + cnt_i
+                    if pid_s and cand > best_cover.get(key, ("", "")):
+                        best_cover[key] = cand
                     if chosen and not nested:
                         break
         keys = counts if chosen and not nested else sorted(counts)
-        return tuple((labels[k], counts[k]) for k in keys)
+        return tuple(
+            (labels[k], counts[k], direct_counts.get(k, 0), best_cover[k][1] if k in best_cover else "")
+            for k in keys
+        )
 
     cached = db.cached_query(cache_key, scan, immutable=True)
-    return [{"path": p, "count": c} for p, c in cached]
+    return [
+        {
+            "path": p,
+            "count": c,
+            "direct_count": dc,
+            "cover_thumb_url": f"/api/photos/{cid}/thumb" if cid else "",
+        }
+        for p, c, dc, cid in cached
+    ]
 
 
 def archive_missing(db, paths: list[Path], root: Path, seen: set[str], cancel) -> int:
