@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react'
 import { api } from './api'
+import { PersonFolders } from './components/PersonFolders'
 import { FolderTree } from './components/FolderTree'
 import { ReferenceDialog, VisualBanner, useVisualSearch } from './components/VisualSearch'
 import { LibraryView } from './components/LibraryView'
@@ -36,8 +37,10 @@ import type {
   PersonOut,
   PhotoSummary,
   SystemInfo,
+  ToastAction,
 } from './types'
 
+const EMPTY_IDS: string[] = []
 const EMPTY_STATS: PeopleStats = {
   total_persons: 0,
   fg_faces: 0,
@@ -60,6 +63,59 @@ function fmtDuration(seconds: number): string {
   return remM ? `${h}小时${remM}分` : `${h}小时`
 }
 
+const JobStatusBar = React.memo(function JobStatusBar({
+  job,
+  startedAt,
+  connectionWarn,
+  onCancel,
+}: {
+  job: JobState
+  startedAt: number
+  connectionWarn: string
+  onCancel: (jobId: string) => void
+}) {
+  const [nowTick, setNowTick] = useState(() => Date.now())
+  useEffect(() => {
+    setNowTick(Date.now())
+    const timer = window.setInterval(() => setNowTick(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [job.id])
+
+  const elapsedSec = startedAt ? Math.max(0, Math.floor((nowTick - startedAt) / 1000)) : 0
+  const etaSec = job.current > 0 && job.total > job.current && elapsedSec >= 2
+    ? Math.max(1, Math.round((elapsedSec / job.current) * (job.total - job.current)))
+    : null
+
+  return (
+    <div className="flex min-w-0 items-center gap-2 text-blue-700">
+      <Loader2 size={12} className="animate-spin shrink-0" />
+      <span className="truncate">{connectionWarn || job.message}</span>
+      <div
+        role="progressbar"
+        aria-label="后台任务进度"
+        aria-valuenow={Math.round(job.progress * 100)}
+        className="w-40 shrink-0 h-1.5 bg-gray-200 rounded-full overflow-hidden"
+      >
+        <div className="h-full bg-blue-600 transition-all" style={{ width: `${Math.round(job.progress * 100)}%` }} />
+      </div>
+      {job.total > 0 && (
+        <span className="shrink-0 text-gray-500">{job.current}/{job.total}</span>
+      )}
+      {elapsedSec > 0 && (
+        <span className="shrink-0 text-gray-500">
+          已用 {fmtDuration(elapsedSec)}{etaSec != null ? ` · 约剩 ${fmtDuration(etaSec)}` : ''}
+        </span>
+      )}
+      <button
+        onClick={() => onCancel(job.id)}
+        className="shrink-0 text-red-700 hover:underline"
+      >
+        取消
+      </button>
+    </div>
+  )
+})
+
 export default function App() {
   const [sysInfo, setSysInfo] = useState<SystemInfo | null>(null)
   const [view, setView] = useState<'library' | 'people'>('library')
@@ -73,6 +129,7 @@ export default function App() {
   const [addFolder, setAddFolder] = useState(false)
   const [removeFolder, setRemoveFolder] = useState('')
   const [selectedPersonIds, setSelectedPersonIds] = useState<string[]>([])
+  const [selectedRoleTag, setSelectedRoleTag] = useState('')
   const [searchInput, setSearchInput] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
 
@@ -89,7 +146,8 @@ export default function App() {
   const [showIssues,setShowIssues] = useState(false)
   const [activeJob, setActiveJob] = useState<JobState | null>(null)
   const [toast, setToast] = useState('')
-  const [toastAction, setToastAction] = useState<{ label: string; onClick: () => void | Promise<void> } | null>(null)
+  const [toastAction, setToastAction] = useState<ToastAction | null>(null)
+  const [toastActionBusy, setToastActionBusy] = useState(false)
   const [syncMode, setSyncMode] = useState<'v3' | 'v2'>('v3')
 
   const role = sysInfo?.settings.catalog_role
@@ -105,8 +163,9 @@ export default function App() {
   const [peopleActivePersonId, setPeopleActivePersonId] = useState('')
   const jobBusy = activeJob?.status === 'running' || activeJob?.status === 'queued'
   const jobWriting = jobBusy && !['export', 'audit_issues'].includes(activeJob?.kind ?? '')
+  const blockReview = reader || transfer || (jobBusy && !['export', 'audit_issues', 'import', 'analyze'].includes(activeJob?.kind ?? ''))
+  const blockStructural = blockReview || jobWriting
   const [jobStartedAt, setJobStartedAt] = useState(0)
-  const [nowTick, setNowTick] = useState(() => Date.now())
   const jobStartedIdRef = React.useRef('')
   const sources = sysInfo?.settings.nas_source_folders ?? []
   const excluded = sysInfo?.library_stats.excluded_folders ?? []
@@ -114,6 +173,8 @@ export default function App() {
   const setup = publisher && !sources.length && !excluded.length && sysInfo?.library_stats.photo_count === 0
   const [allowEmptySave, setAllowEmptySave] = useState(false)
   const [total, setTotal] = useState(0)
+  const [hasMore, setHasMore] = useState(false)
+  const [loadingPhotos, setLoadingPhotos] = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
   const [viewerId, setViewerId] = useState('')
   const allowPaste = view === 'library' && !viewerId && !showExport && !showSettings && !addFolder
@@ -123,6 +184,9 @@ export default function App() {
     setViewerId('')
   }, [])
   const visual = useVisualSearch(allowPaste, showResults)
+  const visualResultRef = React.useRef(visual.result)
+  visualResultRef.current = visual.result
+  const visualExit = visual.exit
   const shown = visual.result?.items ?? photos
   const [snapshot,setSnapshot] = useState<PhotoSummary[]>([])
   const live = view === 'people' ? snapshot : shown
@@ -142,12 +206,11 @@ export default function App() {
   const libraryScrollRef = React.useRef(0)
   const moreInFlightRef = React.useRef(false)
 
-  const trackJob = (job: JobState) => {
+  const trackJob = useCallback((job: JobState) => {
     jobStartedIdRef.current = job.id
     setJobStartedAt(Date.now())
-    setNowTick(Date.now())
     setActiveJob({ ...job, status: 'queued' })
-  }
+  }, [])
 
   useEffect(() => {
     if (!activeJob || !jobBusy) {
@@ -157,59 +220,54 @@ export default function App() {
     if (jobStartedIdRef.current !== activeJob.id) {
       jobStartedIdRef.current = activeJob.id
       setJobStartedAt(Date.now())
-      setNowTick(Date.now())
     }
-    const timer = window.setInterval(() => setNowTick(Date.now()), 1000)
-    return () => window.clearInterval(timer)
   }, [activeJob?.id, jobBusy])
 
-  const showToast = useCallback((msg: string, action?: { label: string; onClick: () => void | Promise<void> }) => {
+  const toastTimer = React.useRef<number>()
+  const toastSeqRef = React.useRef(0)
+  const toastActionBusyRef = React.useRef(false)
+  const clearToast = useCallback(() => {
+    toastSeqRef.current++
+    window.clearTimeout(toastTimer.current)
+    setToast('')
+    setToastAction(null)
+  }, [])
+  useEffect(() => {
+    clearToast()
+    return () => window.clearTimeout(toastTimer.current)
+  }, [sysInfo?.library_stats.active_dir, clearToast])
+  const showToast = useCallback((msg: string, action?: ToastAction) => {
+    toastSeqRef.current++
+    window.clearTimeout(toastTimer.current)
     setToast(msg)
     setToastAction(action ?? null)
-    window.setTimeout(() => {
-      setToast((cur) => {
-        if (cur === msg) {
-          setToastAction(null)
-          return ''
-        }
-        return cur
-      })
-    }, action ? 8000 : 5000)
-  }, [])
+    toastTimer.current = window.setTimeout(clearToast, action?.undo ? 300000 : action ? 8000 : 5000)
+  }, [clearToast])
+
+  const handleCancelJob = useCallback((jobId: string) => {
+    void api.cancelJob(jobId).catch((e) => showToast(e.message))
+  }, [showToast])
 
   const infoSeq = React.useRef(0)
-  const loadSystem = useCallback(async () => {
+  const foldersSeq = React.useRef(0)
+  const loadFolders = useCallback(async () => {
+    const seq = ++foldersSeq.current
+    const dirs = await api.listFolders()
+    if (seq !== foldersSeq.current) return
+    setFolders(dirs)
+    setActiveFolder((path) => (path && !dirs.some((d) => d.path === path) ? '' : path))
+  }, [])
+  const loadSystem = useCallback(async (includeFolders = false) => {
     const seq = ++infoSeq.current
     const info = await api.getSystemInfo()
     if (seq !== infoSeq.current) return
     setSysInfo(info)
     setStatus(prev => prev && { ...prev, pending_ops: info.library_stats.pending_ops_count })
     setAllowEmptySave(Boolean(info.library_stats.empty_removal))
-    const dirs = await api.listFolders()
-    if (seq === infoSeq.current) {
-      setFolders(dirs)
-      setActiveFolder((path) => (path && !dirs.some((d) => d.path === path) ? '' : path))
-    }
-  }, [])
+    if (includeFolders) await loadFolders()
+  }, [loadFolders])
 
   const [learningStatus, setLearningStatus] = useState<SystemInfo['library_stats']['learning_status']>()
-  const [personFilter, setPersonFilter] = useState('')
-  const [debouncedPersonFilter, setDebouncedPersonFilter] = useState('')
-  useEffect(() => {
-    const trimmed = personFilter.trim().toLowerCase()
-    if (!trimmed) {
-      setDebouncedPersonFilter('')
-      return
-    }
-    const timer = window.setTimeout(() => setDebouncedPersonFilter(trimmed), 150)
-    return () => window.clearTimeout(timer)
-  }, [personFilter])
-  const filteredSidebarPersons = useMemo(
-    () => (persons.length <= 8 || !debouncedPersonFilter
-      ? persons
-      : persons.filter(p => (p.name + ' ' + p.role_tag).toLowerCase().includes(debouncedPersonFilter))),
-    [persons, debouncedPersonFilter],
-  )
   const toolbarSearchHints = useMemo(() => {
     const seen = new Set<string>()
     const hints: string[] = []
@@ -234,6 +292,11 @@ export default function App() {
     setPeopleStats(res.stats)
     const ids = new Set(res.persons.map((p) => p.id))
     setSelectedPersonIds((prev) => (prev.every((id) => ids.has(id)) ? prev : prev.filter((id) => ids.has(id))))
+    setSelectedRoleTag((prev) => (
+      !prev || prev === '__uncategorized__' || res.persons.some((p) => (p.role_tag?.trim() || '') === prev)
+        ? prev
+        : ''
+    ))
     setPeopleActivePersonId((prev) => (prev && !ids.has(prev) ? '' : prev))
   }, [])
 
@@ -242,14 +305,41 @@ export default function App() {
   viewRef.current = view
   const onPeopleUpdated = useCallback(async () => {
     if (viewRef.current === 'people') lastFetchedSig.current = ''
-    await Promise.all([loadPeople(), loadSystem()])
+    await Promise.all([loadPeople(), loadSystem(false)])
   }, [loadPeople, loadSystem])
   const [revision, refreshView] = React.useReducer((n: number) => n + 1, 0)
   const nextCursor = React.useRef<string | null>(null)
-  const hasMore = React.useRef(false)
+  const hasMoreRef = React.useRef(false)
   const loadedLimit = React.useRef(120)
-  const filterSig = JSON.stringify([activeFolder, selectedPersonIds, searchQuery, sortOrder, dateFrom, dateTo, onlyRaw, personMode])
+  const filterSig = JSON.stringify([activeFolder, selectedPersonIds, selectedRoleTag, searchQuery, sortOrder, dateFrom, dateTo, onlyRaw, personMode])
   const fetchSig = filterSig + '|' + revision
+
+  const handleToastAction = async () => {
+    if (!toastAction || toastActionBusyRef.current) return
+    const action = toastAction
+    const seq = toastSeqRef.current
+    window.clearTimeout(toastTimer.current)
+    toastActionBusyRef.current = true
+    setToastActionBusy(true)
+    try {
+      await action.onClick()
+      if (action.undo && viewRef.current === 'library') {
+        lastFetchedSig.current = ''
+        refreshView()
+      }
+      if (toastSeqRef.current === seq) {
+        if (action.undo) showToast('已撤销标注')
+        else clearToast()
+      }
+    } catch (error: any) {
+      if (toastSeqRef.current === seq) {
+        showToast(error.message || '操作失败，请刷新后重试')
+      }
+    } finally {
+      toastActionBusyRef.current = false
+      setToastActionBusy(false)
+    }
+  }
 
   React.useLayoutEffect(() => {
     listVersion.current++
@@ -257,18 +347,23 @@ export default function App() {
     loadedLimit.current = 120
     libraryScrollRef.current = 0
     lastFetchedSig.current = ''
+    hasMoreRef.current = false
+    setHasMore(false)
     setViewerId('')
     setPhotos([])
     setTotal(0)
     setCheckedPhotoIds([])
+    if (role) setLoadingPhotos(true)
   }, [filterSig])
 
   const loadPhotos = useCallback(async (offset = 0, sig = '') => {
-    if (offset && !hasMore.current) return
+    if (offset && !hasMoreRef.current) return
     const version = ++listVersion.current
     if (!offset) {
       nextCursor.current = null
-      hasMore.current = false
+      hasMoreRef.current = false
+      setHasMore(false)
+      setLoadingPhotos(true)
       listAbort.current?.abort()
       listAbort.current = new AbortController()
     }
@@ -278,6 +373,7 @@ export default function App() {
         {
           folder: activeFolder,
           personIds: selectedPersonIds,
+          role_tag: selectedRoleTag || undefined,
           q: searchQuery,
           sort: sortOrder, dateFrom, dateTo, onlyRaw, personMode, limit,
           offset: cursor ? undefined : offset,
@@ -296,10 +392,13 @@ export default function App() {
       }
       if (version !== listVersion.current) return
       nextCursor.current = p.next_cursor ?? null
-      hasMore.current = p.has_more ?? (offset + p.items.length < (p.total ?? Infinity))
+      const nextHasMore = p.has_more ?? (offset + p.items.length < (p.total ?? Infinity))
+      hasMoreRef.current = nextHasMore
+      setHasMore(nextHasMore)
       if (p.total != null) setTotal(p.total)
       loadedLimit.current = Math.min(600, Math.max(120, offset + p.items.length))
       if (!offset && sig) lastFetchedSig.current = sig
+      if (!offset) setLoadingPhotos(false)
       setPhotos((prev) => {
         if (!offset) return p.items
         const seen = new Set(prev.map((item) => item.id))
@@ -308,12 +407,13 @@ export default function App() {
       })
     } catch (err: any) {
       if (err?.name === 'AbortError') return
+      if (!offset && version === listVersion.current) setLoadingPhotos(false)
       throw err
     }
-  }, [activeFolder, selectedPersonIds, searchQuery, sortOrder, dateFrom, dateTo, onlyRaw, personMode])
+  }, [activeFolder, selectedPersonIds, selectedRoleTag, searchQuery, sortOrder, dateFrom, dateTo, onlyRaw, personMode])
 
   useEffect(() => {
-    Promise.all([loadSystem(), loadPeople()]).catch((e) => showToast(e.message))
+    Promise.all([loadSystem(true), loadPeople()]).catch((e) => showToast(e.message))
   }, [loadSystem, loadPeople, showToast])
 
   useEffect(() => {
@@ -326,17 +426,21 @@ export default function App() {
     }
   }, [loadPhotos, role, view, fetchSig, showToast])
 
-  const startScan = async (path = '', add = false) => {
+  const startScan = useCallback(async (path = '', add = false) => {
     const job = await api.scanFolder(path, add)
     trackJob(job)
     if (add) {
       setFolderQuery('')
       setActiveFolder('')
-      visual.exit()
+      visualExit()
       setView('library')
-      await loadSystem()
+      await loadSystem(true)
     }
-  }
+  }, [trackJob, visualExit, loadSystem])
+
+  const scanFolderCb = useCallback((path: string) => {
+    void startScan(path).catch((e) => showToast(e.message))
+  }, [startScan, showToast])
 
   const removeSource = async () => {
     if (!removeFolder || deleting) return
@@ -345,10 +449,11 @@ export default function App() {
       const result = await api.removeFolder(removeFolder)
       setFolderQuery('')
       if (activeFolder === removeFolder || activeFolder.startsWith(removeFolder + '/')) setActiveFolder('')
-      visual.exit()
+      visualExit()
       setSelectedPersonIds([])
+      setSelectedRoleTag('')
       refreshView()
-      await Promise.all([loadSystem(), loadPeople()])
+      await Promise.all([loadSystem(true), loadPeople()])
       showToast(`已移出 ${result.removed_photos} 张照片的索引。原片已保留，双向同步后其他工作站可见`)
     } catch (e: any) {
       showToast(e.message)
@@ -414,15 +519,15 @@ export default function App() {
         return
       }
       const result = pulling ? await api.transferCatalog('sync') : await api.publishCatalog(estimate?.plan_id)
-      if (!pulling) await loadSystem()
+      if (!pulling) await loadSystem(false)
       if (pulling) {
         if (result.unchanged) {
           showToast(`索引已是最新 · ${result.photos} 张 · ${result.persons} 人`)
           return
         }
         refreshView()
-        visual.exit()
-        await Promise.all([loadSystem(), loadPeople()])
+        visualExit()
+        await Promise.all([loadSystem(true), loadPeople()])
       }
       showToast(`已${pulling ? '同步' : '保存'}索引 · ${result.photos} 张 · ${result.persons} 人 · ${result.published_at.replace('T', ' ')}`)
     } catch (e: any) {
@@ -438,7 +543,10 @@ export default function App() {
     if (!role) return
     let closed = false
     api.listJobs().then((jobs) => {
-      const running = jobs.find((job) => ['import', 'analyze', 'export'].includes(job.kind) && ['queued', 'running'].includes(job.status))
+      const running = jobs.find((job) =>
+        ['import', 'analyze', 'export', 'audit_issues', 'retry_issues'].includes(job.kind)
+        && ['queued', 'running'].includes(job.status)
+      )
       if (running && !closed) setActiveJob((prev) => prev ?? running)
     }).catch(() => {})
     return () => { closed = true }
@@ -459,7 +567,18 @@ export default function App() {
         const latest = await api.getJob(activeJob.id)
         if (stopped) return
         failures = 0
-        setActiveJob(latest)
+        setActiveJob((prev) =>
+          prev
+          && prev.id === latest.id
+          && prev.status === latest.status
+          && prev.progress === latest.progress
+          && prev.current === latest.current
+          && prev.total === latest.total
+          && prev.message === latest.message
+          && prev.error === latest.error
+            ? prev
+            : latest
+        )
         if (
           publisher
           && ['import', 'analyze'].includes(latest.kind)
@@ -471,19 +590,32 @@ export default function App() {
             refreshEmpty = false
             lastLiveRefresh.current = now
             refreshView()
-            void Promise.all([loadSystem(), loadPeople()])
+            void Promise.all([loadSystem(latest.kind === 'import'), loadPeople()])
               .catch((e) => showToast(e.message))
           }
         }
-        if (latest.status === 'cancelled' && publisher && ['import', 'analyze'].includes(latest.kind)) {
-          refreshView()
-          await Promise.all([loadPeople(), loadSystem()])
-          showToast('已暂停后台任务，已导入的照片可直接浏览，稍后可继续识别剩余人脸')
+        if (latest.status === 'cancelled') {
+          if (publisher && ['import', 'analyze', 'retry_issues'].includes(latest.kind)) {
+            refreshView()
+            await Promise.all([loadPeople(), loadSystem(latest.kind === 'import' || latest.kind === 'retry_issues')])
+            showToast(
+              latest.kind === 'retry_issues'
+                ? '已取消问题原片重试'
+                : '已暂停后台任务，已导入的照片可直接浏览，稍后可继续识别剩余人脸',
+            )
+          } else if (latest.kind === 'export') {
+            showToast(latest.message || '已取消导出原片')
+          } else if (latest.kind === 'audit_issues') {
+            await loadSystem(false)
+            showToast(latest.message || '已取消排查问题原片')
+          } else {
+            showToast(latest.message || '后台任务已取消')
+          }
           setActiveJob(null)
         } else if (latest.status === 'done') {
           if (latest.kind !== 'export') {
             refreshView()
-            await Promise.all([loadPeople(), loadSystem()])
+            await Promise.all([loadPeople(), loadSystem(['import', 'retry_issues', 'audit_issues'].includes(latest.kind))])
           }
           const errList: string[] = latest.result?.all_errors?.length ? latest.result.all_errors : (latest.result?.errors ?? [])
           const errCount = errList.length || (latest.result?.failed ?? 0)
@@ -509,7 +641,7 @@ export default function App() {
         } else if (latest.status === 'failed') {
           if (publisher) {
             refreshView()
-            await Promise.all([loadSystem(), loadPeople()])
+            await Promise.all([loadSystem(['import', 'retry_issues'].includes(latest.kind)), loadPeople()])
           }
           showToast(`任务失败：${latest.error || latest.message}`)
         }
@@ -541,13 +673,42 @@ export default function App() {
     } catch (e: any) {
       showToast(e.message)
     }
-  }, [showToast])
+  }, [trackJob, showToast])
 
-  const selectFolder = (path: string) => {
-    visual.exit()
+  const selectFolder = useCallback((path: string) => {
+    visualExit()
     setActiveFolder(path)
     setView('library')
-  }
+  }, [visualExit])
+
+  const selectPerson = useCallback((id: string) => {
+    visualExit()
+    setSelectedRoleTag('')
+    setSelectedPersonIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]))
+  }, [visualExit])
+
+  const selectCategory = useCallback((roleTag: string) => {
+    const wasVisual = Boolean(visualResultRef.current)
+    visualExit()
+    setSelectedPersonIds([])
+    setSelectedRoleTag((prev) => (!wasVisual && prev === roleTag ? '' : roleTag))
+    setView('library')
+  }, [visualExit])
+
+  const visualResultIds = useMemo(
+    () => visual.result?.items.map((p) => p.id),
+    [visual.result],
+  )
+  const exportSelectedPersonIds = useMemo(
+    () => (view === 'library' && !visual.result
+      ? selectedPersonIds
+      : (view === 'people' && peopleActivePersonId ? [peopleActivePersonId] : [])),
+    [view, visual.result, selectedPersonIds, peopleActivePersonId],
+  )
+  const selectedPersonsList = useMemo(
+    () => persons.filter((p) => selectedPersonIds.includes(p.id)),
+    [persons, selectedPersonIds],
+  )
 
   const [dismissed, dismiss] = useState('')
   const [conflicts, setConflicts] = useState(false)
@@ -582,14 +743,34 @@ export default function App() {
       setStatus(undefined)
       if (result.status === 'conflicts') setConflicts(true)
       refreshView()
-      visual.exit()
-      await Promise.all([loadSystem(), loadPeople()])
+      visualExit()
+      await Promise.all([loadSystem(true), loadPeople()])
       const prefix = result.bootstrapped_remote ? '已发布初始快照 · ' : result.bootstrapped_local ? '已拉取快照 · ' : ''
       showToast(result.message || (result.unchanged ? '已是最新版本' :
         prefix + '拉取 ' + result.pulled_ops + ' 项 · 推送 ' + result.pushed_ops + ' 项 · 自动合并 ' + result.auto_merged + ' 项'))
     } catch (e: any) { showToast(e.message) }
     finally { setTransfer(false) }
   }
+
+  const floatingToast = viewerIndex >= 0 || jobBusy || transfer
+  const toastContent = (
+    <div className="flex items-center gap-2 min-w-0">
+      <span className="text-blue-700 truncate" title={toast}>{toast}</span>
+      {toastAction && (
+        <button
+          type="button"
+          className="shrink-0 underline font-medium text-blue-800"
+          disabled={toastActionBusy || (toastAction.undo && blockReview)}
+          onClick={handleToastAction}
+        >
+          {toastActionBusy && toastAction.undo ? '正在撤销…' : toastAction.label}
+        </button>
+      )}
+      {toastAction?.undo && (
+        <button type="button" disabled={toastActionBusy} aria-label="关闭撤销提示" onClick={clearToast}><X size={14} /></button>
+      )}
+    </div>
+  )
 
   const brand = (
     <div className="brand">
@@ -627,7 +808,7 @@ export default function App() {
               <h2>
                 文件夹
                 {publisher && (
-                  <button disabled={jobBusy || deleting} onClick={() => startScan().catch((e) => showToast(e.message))}>
+                  <button disabled={jobBusy || deleting || transfer} onClick={() => startScan().catch((e) => showToast(e.message))}>
                     全部扫描
                   </button>
                 )}
@@ -663,7 +844,7 @@ export default function App() {
                   busy={jobBusy || deleting || transfer}
                   publisher={publisher}
                   select={selectFolder}
-                  scan={path => startScan(path).catch(e => showToast(e.message))}
+                  scan={scanFolderCb}
                   remove={setRemoveFolder}
                 />
                 {publisher && !!excluded.length && (
@@ -689,29 +870,21 @@ export default function App() {
             <section className="rail-group rail-people">
               <h2>
                 按人物查找
-                {selectedPersonIds.length
-                  ? <button onClick={() => { visual.exit(); setSelectedPersonIds([]) }}>清除</button>
+                {(selectedPersonIds.length > 0 || selectedRoleTag)
+                  ? <button onClick={() => { visual.exit(); setSelectedPersonIds([]); setSelectedRoleTag('') }}>清除</button>
                   : <span>可多选</span>}
               </h2>
-              {persons.length > 8 && <input className="person-search" type="search" placeholder="筛选人物" aria-label="筛选人物"
-                value={personFilter} onChange={e => setPersonFilter(e.target.value)} />}
-              <div className="rail-list">
-                {filteredSidebarPersons.map((p) => (
-                  <button
-                    key={p.id}
-                    title={p.name + (p.role_tag ? ' · ' + p.role_tag : '')}
-                    aria-pressed={!visual.result && selectedPersonIds.includes(p.id)}
-                    onClick={() => {
-                      visual.exit()
-                      setSelectedPersonIds(prev => prev.includes(p.id) ? prev.filter(id => id !== p.id) : [...prev, p.id])
-                    }}
-                  >
-                    {p.cover_url ? <img src={p.cover_url} loading="lazy" alt="" /> : <i>{p.name[0]}</i>}
-                    <span>{p.name}</span><small>{p.photo_count}</small>
-                  </button>
-                ))}
-                {!persons.length && <p>{reader ? '同步后可按姓名查找。' : '在「人物」中为照片里的人命名。'}</p>}
-              </div>
+              <PersonFolders key={sysInfo?.library_stats.active_dir}
+                people={persons}
+                selected={visual.result ? EMPTY_IDS : selectedPersonIds}
+                selectedRoleTag={visual.result ? '' : selectedRoleTag}
+                editable={publisher && !blockReview}
+                readOnly={reader}
+                updated={onPeopleUpdated}
+                notify={showToast}
+                select={selectPerson}
+                selectCategory={selectCategory}
+              />
             </section>
           )}
         </div>
@@ -783,7 +956,7 @@ export default function App() {
               {publisher && pending > 0 && <span title="待同步操作" className="rounded-full bg-blue-100 text-blue-800 px-2 text-xs">{pending}</span>}
             </button>
             <button
-              disabled={visual.result?.total === 0}
+              disabled={jobBusy || transfer || visual.result?.total === 0}
               title={view === 'people' && peopleActivePersonId
                 ? `导出「${persons.find(p => p.id === peopleActivePersonId)?.name ?? ''}」的原片`
                 : undefined}
@@ -832,15 +1005,15 @@ export default function App() {
         {view === 'library' && setup && sysInfo && (
           <NasSetup
             settings={sysInfo.settings}
-            busy={jobBusy}
-            onSaved={async () => { await Promise.all([loadSystem(), loadPeople()]); refreshView() }}
+            busy={jobBusy || transfer}
+            onSaved={async () => { await Promise.all([loadSystem(true), loadPeople()]); refreshView() }}
             onJobStarted={trackJob}
             onSyncExisting={async () => { await syncNow() }}
           />
         )}
         {view === 'library' && !setup && (
           <LibraryView
-            selectionKey={JSON.stringify([activeFolder,selectedPersonIds,searchQuery,dateFrom,dateTo,onlyRaw,personMode,sortOrder,visual.result?.items.map(p=>p.id)])}
+            selectionKey={JSON.stringify([activeFolder,selectedPersonIds,selectedRoleTag,searchQuery,dateFrom,dateTo,onlyRaw,personMode,sortOrder,visualResultIds])}
             canClear={allowPaste && !visual.open}
             selectedIds={checkedPhotoIds}
             onSelectionChange={setCheckedPhotoIds}
@@ -850,6 +1023,8 @@ export default function App() {
             publisher={publisher}
             reader={reader}
             total={visual.result?.total ?? total}
+            hasMore={!visual.result && hasMore}
+            loadingPhotos={!visual.result && loadingPhotos}
             loadingMore={loadingMore}
             onMore={async () => {
               if (moreInFlightRef.current) return
@@ -866,10 +1041,12 @@ export default function App() {
             hasPhotos={Boolean(sysInfo?.library_stats.photo_count)}
             banner={visual.result && <VisualBanner search={visual} folder={activeFolder} />}
             activeFolder={activeFolder}
-            selectedPersons={persons.filter((p) => selectedPersonIds.includes(p.id))}
+            selectedPersons={selectedPersonsList}
+            selectedRoleTag={visual.result ? '' : selectedRoleTag}
             pendingAnalysisCount={sysInfo?.library_stats.pending_analysis_count ?? 0}
-            jobBusy={jobBusy}
+            jobBusy={jobBusy || transfer}
             onClearPersons={() => setSelectedPersonIds([])}
+            onClearRoleTag={() => setSelectedRoleTag('')}
             onAnalyzePending={handleAnalyzePending}
             onReveal={(photo) => void handleRevealPhoto(photo.id, photo.file_name)}
             onOpenReview={changeViewer}
@@ -878,21 +1055,24 @@ export default function App() {
         )}
 
         {view === 'people' && (
-          <PeopleStudio
+          <PeopleStudio key={sysInfo?.library_stats.active_dir} reviewRevision={revision}
             onPreviewPhotoId={id=>api.getPhoto(id).then(p=>{setSnapshot([p]);setViewerId(p.id)}).catch(e=>showToast(e.message))}
             learningStatus={learningStatus}
             onLearningStatusChange={setLearningStatus}
             onActivePersonChange={setPeopleActivePersonId}
             onPeopleUpdated={onPeopleUpdated}
-            reader={reader || jobWriting}
+            readerOnly={reader}
+            blockReview={blockReview}
+            blockStructural={blockStructural}
             persons={persons}
             stats={peopleStats}
-            onRefresh={async () => { await Promise.all([loadPeople(), loadSystem()]); refreshView() }}
+            onRefresh={async () => { await Promise.all([loadPeople(), loadSystem(false)]); refreshView() }}
             onViewPersonPhotos={(pid) => {
               setActiveFolder('')
               visual.exit()
               setSearchInput('')
               setSearchQuery('')
+              setSelectedRoleTag('')
               setSelectedPersonIds([pid])
               refreshView()
               setView('library')
@@ -904,12 +1084,22 @@ export default function App() {
 
         {viewerIndex >= 0 && (
           <NasPhotoViewer
-            readOnly={jobWriting}
+            readOnly={blockReview}
+            exportDisabled={jobBusy || transfer}
             photos={viewerPhotos}
             index={viewerIndex}
             total={view === 'library' && !visual.result ? total : viewerPhotos.length}
-            hasMore={view === 'library' && !visual.result && photos.length < total}
-            onLoadMore={async () => { await loadPhotos(photos.length) }}
+            hasMore={view === 'library' && !visual.result && hasMore}
+            onLoadMore={async () => {
+              if (moreInFlightRef.current) return
+              moreInFlightRef.current = true
+              setLoadingMore(true)
+              try { await loadPhotos(photos.length) }
+              finally {
+                moreInFlightRef.current = false
+                setLoadingMore(false)
+              }
+            }}
             publisher={publisher}
             persons={persons}
             suspended={showExport || showSettings}
@@ -922,6 +1112,10 @@ export default function App() {
             onReveal={(photo) => void handleRevealPhoto(photo.id, photo.file_name)}
             onExport={(photo) => { setExportTarget(photo); setShowExport(true) }}
             onPhotoUpdated={(updated) => {
+              if (viewRef.current === 'people') {
+                lastFetchedSig.current = ''
+                refreshView()
+              }
               setSnapshot(rows=>rows.map(p=>p.id===updated.id?updated:p))
               visual.update(updated)
               setPhotos((prev) => prev.map((p) => (p.id === updated.id ? updated : p)))
@@ -931,64 +1125,35 @@ export default function App() {
           />
         )}
 
+        {toast && floatingToast && (
+          <div
+            role="status"
+            className={`fixed z-50 ${checkedPhotoIds.length > 0 && viewerIndex < 0 ? 'bottom-24' : 'bottom-12'} left-1/2 -translate-x-1/2 max-w-[85vw] bg-white text-sm px-4 py-2 rounded-lg shadow-lg`}
+          >
+            {toastContent}
+          </div>
+        )}
         <footer className="status-bar" role="status">
           <div className="flex items-center gap-3 min-w-0">
-            {transferStatus || (activeJob && ['queued', 'running'].includes(activeJob.status) ? (() => {
-              const elapsedSec = jobStartedAt ? Math.max(0, Math.floor((nowTick - jobStartedAt) / 1000)) : 0
-              const etaSec = activeJob.current > 0 && activeJob.total > activeJob.current && elapsedSec >= 2
-                ? Math.max(1, Math.round((elapsedSec / activeJob.current) * (activeJob.total - activeJob.current)))
-                : null
-              return (
-                <div className="flex min-w-0 items-center gap-2 text-blue-700">
-                  <Loader2 size={12} className="animate-spin shrink-0" />
-                  <span className="truncate">{toast?.includes('连接中断') ? toast : activeJob.message}</span>
-                  <div
-                    role="progressbar"
-                    aria-label="后台任务进度"
-                    aria-valuenow={Math.round(activeJob.progress * 100)}
-                    className="w-40 shrink-0 h-1.5 bg-gray-200 rounded-full overflow-hidden"
-                  >
-                    <div className="h-full bg-blue-600 transition-all" style={{ width: `${Math.round(activeJob.progress * 100)}%` }} />
-                  </div>
-                  {activeJob.total > 0 && (
-                    <span className="shrink-0 text-gray-500">{activeJob.current}/{activeJob.total}</span>
-                  )}
-                  {elapsedSec > 0 && (
-                    <span className="shrink-0 text-gray-500">
-                      已用 {fmtDuration(elapsedSec)}{etaSec != null ? ` · 约剩 ${fmtDuration(etaSec)}` : ''}
-                    </span>
-                  )}
-                  <button
-                    onClick={() => api.cancelJob(activeJob.id).catch((e) => showToast(e.message))}
-                    className="shrink-0 text-red-700 hover:underline"
-                  >
-                    取消
-                  </button>
-                </div>
-              )
-            })() : toast ? (
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="text-blue-700 truncate" title={toast}>{toast}</span>
-                {toastAction && (
-                  <button
-                    type="button"
-                    className="shrink-0 underline font-medium text-blue-800"
-                    onClick={() => {
-                      const fn = toastAction.onClick
-                      setToastAction(null)
-                      void fn()
-                    }}
-                  >
-                    {toastAction.label}
-                  </button>
-                )}
-              </div>
+            {transferStatus || (activeJob && ['queued', 'running'].includes(activeJob.status) ? (
+              <JobStatusBar
+                job={activeJob}
+                startedAt={jobStartedAt}
+                connectionWarn={toast?.includes('连接中断') ? toast : ''}
+                onCancel={handleCancelJob}
+              />
+            ) : toast && !floatingToast ? (
+              toastContent
             ) : activeJob?.status === 'done' && activeJob.result?.output_dir ? (
               <div className="flex items-center gap-2 text-blue-700">
                 <CheckCircle2 size={12} />
                 <span>已导出 {activeJob.result.exported} 个原片文件</span>
                 {activeJob.result.failed > 0 && !!activeJob.result.failed_photo_ids?.length && (
-                  <button className="underline text-amber-800" onClick={() => { setPhotoIds(activeJob.result.failed_photo_ids); setShowExport(true) }}>
+                  <button
+                    disabled={jobBusy || transfer}
+                    className="underline text-amber-800"
+                    onClick={() => { setPhotoIds(activeJob.result.failed_photo_ids); setShowExport(true) }}
+                  >
                     重试失败 ({activeJob.result.failed})
                   </button>
                 )}
@@ -1002,7 +1167,7 @@ export default function App() {
                   </button>
                 )}
                 <button
-                  onClick={() => api.openFolder(activeJob.result.output_dir)}
+                  onClick={() => void api.openFolder(activeJob.result.output_dir).catch((e) => showToast(e.message))}
                   className="underline flex items-center gap-1 text-blue-700"
                 >
                   <FolderOpen size={11} /> 打开导出目录
@@ -1054,13 +1219,10 @@ export default function App() {
           {...(view === 'library' ? { dateFrom, dateTo, personMode, onlyRaw } : {})}
           folder={view === 'library' && !visual.result ? activeFolder : ''}
           single={exportTarget}
-          resultIds={visual.result?.items.map(p => p.id)}
+          resultIds={visualResultIds}
           query={view === 'library' && !visual.result ? searchQuery : ''}
-          selectedPersonIds={
-            view === 'library' && !visual.result
-              ? selectedPersonIds
-              : (view === 'people' && peopleActivePersonId ? [peopleActivePersonId] : [])
-          }
+          roleTag={view === 'library' && !visual.result ? selectedRoleTag : ''}
+          selectedPersonIds={exportSelectedPersonIds}
           persons={persons}
           libraryTotal={sysInfo?.library_stats.photo_count}
           onClose={() => { setPhotoIds(undefined); setShowExport(false); setExportTarget(null) }}
@@ -1074,21 +1236,23 @@ export default function App() {
         setConflicts(false)
         setStatus(undefined)
         refreshView()
-        void Promise.all([loadSystem(), loadPeople()])
+        void Promise.all([loadSystem(true), loadPeople()])
       }} onContinue={syncNow} />}
       {showIssues && sysInfo && <IssuesModal root={sysInfo.settings.photo_root} readonly={reader}
-        job={activeJob} track={trackJob} refresh={loadSystem} onClose={()=>setShowIssues(false)}/>}
+        busy={jobBusy || transfer}
+        job={activeJob} track={trackJob} refresh={() => loadSystem(false)} onClose={()=>setShowIssues(false)}/>}
       {showSettings && sysInfo && (
         <SettingsModal
           onIssues={()=>{setShowSettings(false);setShowIssues(true)}}
           canPublish={idle && (!setup || allowEmptySave)}
+          busy={jobBusy || transfer}
           onPublish={() => { setShowSettings(false); void transferIndex(false, false) }}
           sysInfo={sysInfo}
           onClose={() => setShowSettings(false)}
           onSaved={async () => {
             visual.exit()
             refreshView()
-            await Promise.all([loadSystem(), loadPeople()])
+            await Promise.all([loadSystem(true), loadPeople()])
             showToast('设置已保存')
           }}
         />

@@ -11,6 +11,7 @@ import numpy as np
 
 from ..config import AppSettings, is_reader_env
 from ..database import Database, now_iso
+from .incremental_groups import assign_groups
 
 # Preload scikit-learn / SciPy OpenBLAS on the main thread for publisher processes.
 # Lazy-importing scipy.special._ufuncs from a background worker thread while uvicorn/anyio
@@ -161,12 +162,16 @@ class ActiveFaceLearner:
                 dim_counts[int(r["embedding_dim"])] += 1
             return max(dim_counts, key=lambda d: dim_counts[d])
         join = "JOIN photos p INDEXED BY idx_visible_ids ON p.id=f.photo_id AND p.archived=0" if has_archived else ""
+        # Sampled fast path avoids scanning a 4.4 GB faces table when no manual rows exist yet.
         row = self.db.fetchone(
             f"""
-            SELECT f.embedding_dim, COUNT(*) AS c
-            FROM faces f {join}
-            WHERE f.is_background=0 AND f.embedding IS NOT NULL AND f.embedding_dim > 0
-            GROUP BY f.embedding_dim
+            SELECT embedding_dim, COUNT(*) AS c FROM (
+                SELECT f.embedding_dim
+                FROM faces f INDEXED BY idx_faces_bg {join}
+                WHERE f.is_background=0 AND f.embedding IS NOT NULL AND f.embedding_dim > 0
+                LIMIT 256
+            )
+            GROUP BY embedding_dim
             ORDER BY c DESC
             LIMIT 1
             """
@@ -230,11 +235,38 @@ class ActiveFaceLearner:
                 "changed_faces": 0,
             }
 
-        if _KMeans is not None and _LogisticRegression is not None:
-            KMeans, LogisticRegression = _KMeans, _LogisticRegression
-        else:
-            from sklearn.cluster import KMeans
-            from sklearn.linear_model import LogisticRegression
+        try:
+            if _KMeans is not None and _LogisticRegression is not None and _AgglomerativeClustering is not None:
+                KMeans, LogisticRegression = _KMeans, _LogisticRegression
+            else:
+                from sklearn.cluster import AgglomerativeClustering as _ac  # noqa: F401
+                from sklearn.cluster import KMeans
+                from sklearn.linear_model import LogisticRegression
+        except ImportError:
+            if persons:
+                with self.db.transaction() as conn:
+                    for r in conn.execute(
+                        """SELECT p.id FROM persons p
+                           WHERE p.cover_face_id IS NULL
+                              OR NOT EXISTS (
+                                  SELECT 1 FROM faces f
+                                  JOIN photos ph ON ph.id=f.photo_id AND ph.archived=0
+                                  WHERE f.id=p.cover_face_id AND f.person_id=p.id
+                                    AND f.is_background=0 AND f.crop_rel_path!=''
+                              )"""
+                    ).fetchall():
+                        self.db.refresh_person_cover_in(conn, r[0])
+            return {
+                "persons": len(persons),
+                "total_fg_faces": len(manual_rows),
+                "auto_assigned": 0,
+                "suggested": 0,
+                "unassigned_clusters": 0,
+                "classifier_active": False,
+                "hard_negatives": 0,
+                "changed_faces": 0,
+                "skipped": "no_sklearn",
+            }
 
         manual_by_person: dict[str, list[np.ndarray]] = defaultdict(list)
         manual_pairs: set[tuple[str, str]] = set()
@@ -345,11 +377,28 @@ class ActiveFaceLearner:
         total_fg_faces = valid_manual_count
         auto_entries: list[tuple[Any, ...]] = []  # (new_tuple, old_tuple, fid)
         auto_conflicts: dict[tuple[str, str], list[tuple[float, int]]] = defaultdict(list)
-        updates: list[tuple[Any, ...]] = []  # (person_id, suggested_person_id, cluster_id, assignment_source, confidence, fid)
+        updates: list[tuple[Any, ...]] = []  # proposed state, fid, expected person/suggestion/cluster/source
         affected_person_ids: set[str] = set()
+        need_cluster_photos: list[str] = []
         need_cluster_ids: list[str] = []
         need_cluster_old: list[tuple[Any, ...]] = []
         need_cluster_vecs: list[np.ndarray] = []
+        # Pre-collect one highest-salience unit vector per existing unassigned cluster during the
+        # single streaming pass, eliminating ~81k random BLOB seeks into the faces table later!
+        rep_cache: dict[int, tuple[float, str, np.ndarray]] = {}
+
+        def _track_rep(row: dict[str, Any], vec: np.ndarray) -> None:
+            if recluster_all:
+                return
+            cid = row["cluster_id"]
+            if cid is None or row["assignment_source"] != "unassigned":
+                return
+            cid_i = int(cid)
+            sal = float(row["salience_score"] or 0.0)
+            fid_s = str(row["id"])
+            cur = rep_cache.get(cid_i)
+            if cur is None or sal > cur[0] or (sal == cur[0] and fid_s < cur[1]):
+                rep_cache[cid_i] = (sal, fid_s, vec)
 
         # Stream SQL on read-only connection so writer lock is never held during scans
         last_rowid = 0
@@ -357,7 +406,7 @@ class ActiveFaceLearner:
             f"""
             SELECT f.rowid AS _rid, f.id, f.photo_id, f.embedding, f.embedding_dim,
                    f.person_id, f.assignment_source, f.det_score, f.sharpness,
-                   f.yaw, f.w, f.h, f.suggested_person_id, f.cluster_id, f.confidence
+                   f.salience_score, f.yaw, f.w, f.h, f.suggested_person_id, f.cluster_id, f.confidence
             FROM faces f INDEXED BY idx_faces_bg {vis_join}
             WHERE f.rowid > ? AND f.is_background=0
               AND f.embedding IS NOT NULL AND f.embedding_dim > 0
@@ -382,14 +431,16 @@ class ActiveFaceLearner:
                     continue
                 if int(r["embedding_dim"]) != main_dim:
                     if r["assignment_source"] in ("auto", "suggested"):
-                        updates.append((None, None, None, "unassigned", 0.0, r["id"]))
+                        updates.append((None, None, None, "unassigned", 0.0, r["id"],
+                                        r["person_id"], r["suggested_person_id"], r["cluster_id"], r["assignment_source"]))
                         if r["person_id"]:
                             affected_person_ids.add(r["person_id"])
                     continue
                 vec = _decode_unit_vec(r["embedding"], main_dim)
                 if vec is None:
                     if r["assignment_source"] in ("auto", "suggested"):
-                        updates.append((None, None, None, "unassigned", 0.0, r["id"]))
+                        updates.append((None, None, None, "unassigned", 0.0, r["id"],
+                                        r["person_id"], r["suggested_person_id"], r["cluster_id"], r["assignment_source"]))
                         if r["person_id"]:
                             affected_person_ids.add(r["person_id"])
                     continue
@@ -405,14 +456,18 @@ class ActiveFaceLearner:
                     if recluster_all or r["assignment_source"] != "unassigned" or r["cluster_id"] is None:
                         old_t = (r["person_id"], r["suggested_person_id"], r["cluster_id"], r["assignment_source"], r["confidence"])
                         need_cluster_ids.append(r["id"])
+                        need_cluster_photos.append(r["photo_id"])
                         need_cluster_old.append(old_t)
                         need_cluster_vecs.append(vec)
+                    else:
+                        _track_rep(r, vec)
                 continue
 
             # Score in 128-row sub-blocks for compact cache footprint
             for sub_start in range(0, len(valid_rows), 128):
                 sub_rows = valid_rows[sub_start:sub_start + 128]
-                vecs = np.stack(valid_vecs[sub_start:sub_start + 128])
+                sub_vecs = valid_vecs[sub_start:sub_start + 128]
+                vecs = np.stack(sub_vecs)
                 similarity = np.maximum.reduceat(vecs @ proto_matrix.T, proto_starts, axis=1).astype(np.float64)  # type: ignore[union-attr]
                 scores = similarity.copy()
                 if clf is not None:
@@ -438,8 +493,11 @@ class ActiveFaceLearner:
                     if not np.isfinite(best[i]):
                         if recluster_all or r["assignment_source"] != "unassigned" or r["cluster_id"] is None:
                             need_cluster_ids.append(fid)
+                            need_cluster_photos.append(r["photo_id"])
                             need_cluster_old.append(old_t)
-                            need_cluster_vecs.append(vecs[i].copy())
+                            need_cluster_vecs.append(sub_vecs[i])
+                        else:
+                            _track_rep(r, sub_vecs[i])
                         continue
 
                     best_pid = known_pids[j]
@@ -471,15 +529,18 @@ class ActiveFaceLearner:
                     elif best_proto >= base_suggest or best_score >= base_suggest:
                         new_t = (None, best_pid, None, "suggested", conf)
                         if new_t != old_t:
-                            updates.append((*new_t, fid))
+                            updates.append((*new_t, fid, *old_t[:4]))
                             if old_t[0]:
                                 affected_person_ids.add(old_t[0])
                         suggested_count += 1
                     else:
                         if recluster_all or r["assignment_source"] != "unassigned" or r["cluster_id"] is None:
                             need_cluster_ids.append(fid)
+                            need_cluster_photos.append(r["photo_id"])
                             need_cluster_old.append(old_t)
-                            need_cluster_vecs.append(vecs[i].copy())
+                            need_cluster_vecs.append(sub_vecs[i])
+                        else:
+                            _track_rep(r, sub_vecs[i])
 
         # Resolve same-photo duplicate-person conflicts across auto entries
         for pair, matches in auto_conflicts.items():
@@ -497,7 +558,7 @@ class ActiveFaceLearner:
 
         for new_t, old_t, fid in auto_entries:
             if new_t != old_t:
-                updates.append((*new_t, fid))
+                updates.append((*new_t, fid, *old_t[:4]))
                 if new_t[0] != old_t[0]:
                     if new_t[0]:
                         affected_person_ids.add(new_t[0])
@@ -509,43 +570,40 @@ class ActiveFaceLearner:
         if cancel_ev is not None and cancel_ev.is_set():
             return {"cancelled": True, "changed_faces": 0}
 
-        # Cluster ONLY faces that actually need a cluster_id (newly scanned / newly demoted, or explicit recluster_all)
+        # Match only new/demoted unknowns to the remaining stable groups. Never
+        # use a face that is about to be promoted as the old group's anchor.
+        anchors: dict[int, str] = {}
         if need_cluster_ids:
-            if recluster_all:
-                base_cid = 1
-            else:
-                max_row = self.db.fetchone(
-                    "SELECT COALESCE(MAX(cluster_id), 0) AS m FROM faces WHERE is_background=0 AND assignment_source='unassigned' AND cluster_id IS NOT NULL"
-                )
-                base_cid = int(max_row["m"]) + 1 if max_row else 1
-
-            if len(need_cluster_ids) == 1:
-                new_t = (None, None, base_cid, "unassigned", 0.0)
-                if new_t != need_cluster_old[0]:
-                    updates.append((*new_t, need_cluster_ids[0]))
-                    if need_cluster_old[0][0]:
-                        affected_person_ids.add(need_cluster_old[0][0])
-            else:
-                umat = _normalize_rows(np.vstack(need_cluster_vecs))
-                need_cluster_vecs.clear()
-                raw_labels = cluster_unknowns(umat, float(self.settings.face_cluster_eps), cancel_ev=cancel_ev)
-                del umat
-                if raw_labels is None:
-                    return {"cancelled": True, "changed_faces": 0}
-                counts: dict[int, int] = defaultdict(int)
-                for lbl in raw_labels:
-                    counts[int(lbl)] += 1
-                sorted_lbls = sorted(counts.keys(), key=lambda c: (-counts[c], c))
-                remap = {old: base_cid + idx for idx, old in enumerate(sorted_lbls)}
-                for fid, old_t, lbl in zip(need_cluster_ids, need_cluster_old, raw_labels):
-                    new_t = (None, None, remap[int(lbl)], "unassigned", 0.0)
-                    if new_t != old_t:
-                        updates.append((*new_t, fid))
-                        if old_t[0]:
-                            affected_person_ids.add(old_t[0])
+            # _decode_unit_vec already returns unit float32 vectors; avoid redundant full-matrix copy!
+            umat = np.vstack(need_cluster_vecs)
+            need_cluster_vecs.clear()
+            distance = float(self.settings.face_cluster_eps)
+            labels = (np.zeros(1, dtype=int) if len(umat) == 1 else
+                      cluster_unknowns(umat, distance, cancel_ev=cancel_ev))
+            if labels is None:
+                rep_cache.clear()
+                return {"cancelled": True, "changed_faces": 0}
+            result = assign_groups(
+                self.db, umat, labels, need_cluster_ids, need_cluster_photos,
+                {u[5] for u in updates}, distance, recluster_all, cancel_ev,
+                rep_cache=None if recluster_all else rep_cache,
+            )
+            rep_cache.clear()
+            del umat
+            if result is None or (cancel_ev is not None and cancel_ev.is_set()):
+                return {"cancelled": True, "changed_faces": 0}
+            cids, anchors = result
+            for fid, old_t, cid in zip(need_cluster_ids, need_cluster_old, cids):
+                new_t = (None, None, cid, "unassigned", 0.0)
+                if new_t != old_t:
+                    updates.append((*new_t, fid, *old_t[:4]))
+                    if old_t[0]:
+                        affected_person_ids.add(old_t[0])
             need_cluster_ids.clear()
             need_cluster_old.clear()
-            need_cluster_vecs.clear()
+            need_cluster_photos.clear()
+        else:
+            rep_cache.clear()
 
         # Chunked writeback (500 rows per short transaction) so foreground reads & clicks are never blocked!
         applied_changes = 0
@@ -572,9 +630,20 @@ class ActiveFaceLearner:
                     live_people = {
                         r[0] for r in conn.execute(f"SELECT id FROM persons WHERE id IN ({pph})", tuple(target_pids))
                     }
+                # A user may have named/merged the destination group or
+                # changed the incoming face since this pass read its snapshot.
+                reps = [anchors[cid] for cid in {u[2] for u in batch_u} if cid in anchors]
+                live_reps = {}
+                if reps:
+                    ph = ",".join("?" for _ in reps)
+                    live_reps = dict(conn.execute(
+                        f"""SELECT id, cluster_id FROM visible_faces WHERE is_background=0
+                            AND assignment_source='unassigned' AND id IN ({ph})""", reps
+                    ))
                 safe_batch = [
                     u for u in batch_u
-                    if (not (u[0] or u[1]) or (u[0] or u[1]) in live_people)
+                    if (u[2] not in anchors or live_reps.get(anchors[u[2]]) == u[2])
+                    and (not (u[0] or u[1]) or (u[0] or u[1]) in live_people)
                     and not ((u[0] and (u[5], u[0]) in live_rej) or (u[1] and (u[5], u[1]) in live_rej))
                 ]
                 if safe_batch:
@@ -583,6 +652,7 @@ class ActiveFaceLearner:
                         UPDATE faces
                         SET person_id=?, suggested_person_id=?, cluster_id=?, assignment_source=?, confidence=?
                         WHERE id=? AND is_background=0 AND assignment_source!='manual'
+                          AND person_id IS ? AND suggested_person_id IS ? AND cluster_id IS ? AND assignment_source=?
                         """,
                         safe_batch,
                     )
@@ -649,16 +719,46 @@ class ActiveFaceLearner:
         }
 
 
+class _CombinedEvent:
+    """Event-compatible proxy set whenever either underlying threading.Event is set."""
+
+    def __init__(self, primary: threading.Event, extra: threading.Event | None = None) -> None:
+        self._primary = primary
+        self._extra = extra
+
+    def is_set(self) -> bool:
+        return self._primary.is_set() or (self._extra is not None and self._extra.is_set())
+
+    def set(self) -> None:
+        self._primary.set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        if self._extra is None:
+            return self._primary.wait(timeout)
+        if self.is_set():
+            return True
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self.is_set():
+            rem = 0.05 if deadline is None else min(0.05, deadline - time.monotonic())
+            if rem <= 0:
+                return self.is_set()
+            self._primary.wait(rem)
+        return True
+
+
 class BackgroundFaceLearner:
     """
     Coalescing single-worker background scheduler for face reclassification.
     Never occupies HTTP _write_lock or job_manager.busy(), so users can keep naming/confirming at <200 ms.
     """
 
+    _MAX_WAIT_S = 6.0
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._lib_locks: dict[Path, threading.Lock] = {}
+        self._lib_cancels: dict[Path, set[threading.Event]] = defaultdict(set)
         self._active_libs: set[Path] = set()
         self._direct_runs: dict[Path, int] = {}
         self._thread: threading.Thread | None = None
@@ -666,7 +766,6 @@ class BackgroundFaceLearner:
         self._cancel_ev = threading.Event()
         self._running_dir: Path | None = None
         self._running = False
-        self._running_recluster = False
         self._revision = 0
         self._last_finished_at = ""
         self._last_result: dict[str, Any] = {}
@@ -682,6 +781,23 @@ class BackgroundFaceLearner:
                 self._lib_locks[key] = lk
             return lk
 
+    def _cancel_locked(self, key: Path | None, *, include_direct: bool = True) -> None:
+        if key is None or (self._pending and self._pending["library_dir"] == key):
+            self._pending = None
+        if key is None:
+            self._cancel_ev.set()
+            if include_direct:
+                for evs in self._lib_cancels.values():
+                    for ev in evs:
+                        ev.set()
+        else:
+            if self._running_dir == key:
+                self._cancel_ev.set()
+            if include_direct:
+                for ev in self._lib_cancels.get(key, ()):
+                    ev.set()
+        self._cond.notify_all()
+
     def run_exclusive(
         self,
         db: Database,
@@ -692,34 +808,36 @@ class BackgroundFaceLearner:
     ) -> dict[str, Any]:
         """Run active learning synchronously under the per-library mutex so direct & background runs never race."""
         key = db.library_dir.resolve()
+        direct_ev = threading.Event()
+        eff_cancel: Any = direct_ev if cancel_ev is None else _CombinedEvent(direct_ev, cancel_ev)
         with self._cond:
             self._direct_runs[key] = self._direct_runs.get(key, 0) + 1
+            self._cancel_locked(key, include_direct=False)
+            self._lib_cancels[key].add(direct_ev)
         try:
-            self.cancel_for(db.library_dir)
             lib_lock = self._lib_lock(key)
             with lib_lock:
-                if db._closed or (cancel_ev is not None and cancel_ev.is_set()):
+                if db._closed or eff_cancel.is_set():
                     return {"cancelled": True, "changed_faces": 0}
                 with self._cond:
                     self._active_libs.add(key)
                     self._running = True
-                    self._running_dir = db.library_dir
-                    self._running_recluster = recluster_all
+                    self._running_dir = key
                 try:
                     res = ActiveFaceLearner(db, settings).retrain_and_reclassify(
                         recluster_all=recluster_all,
-                        cancel_ev=cancel_ev,
+                        cancel_ev=eff_cancel,
                     )
                     if not res.get("cancelled"):
                         with self._cond:
-                            self._last_dir = db.library_dir
+                            self._last_dir = key
                             self._last_finished_at = now_iso()
                             self._last_result = res
                             self._last_error = None
                     return res
                 except Exception as exc:
                     with self._cond:
-                        self._last_dir = db.library_dir
+                        self._last_dir = key
                         self._last_error = str(exc)
                     raise
                 finally:
@@ -728,10 +846,14 @@ class BackgroundFaceLearner:
                         if not self._active_libs:
                             self._running = False
                             self._running_dir = None
-                            self._running_recluster = False
                         self._cond.notify_all()
         finally:
             with self._cond:
+                evs = self._lib_cancels.get(key)
+                if evs is not None:
+                    evs.discard(direct_ev)
+                    if not evs:
+                        self._lib_cancels.pop(key, None)
                 self._direct_runs[key] -= 1
                 if not self._direct_runs[key]:
                     del self._direct_runs[key]
@@ -740,10 +862,15 @@ class BackgroundFaceLearner:
     def stop_for(self, library_dir: Path, timeout: float = 10.0) -> bool:
         """Cancel queued/running learning for one library and wait strictly until its mutex is idle."""
         key = library_dir.resolve()
-        self.cancel_for(library_dir)
+        self.cancel_for(key)
         deadline = time.monotonic() + timeout
         with self._cond:
-            while key in self._direct_runs or key in self._active_libs or (self._running and self._running_dir and self._running_dir.resolve() == key):
+            while (
+                key in self._direct_runs
+                or key in self._active_libs
+                or (self._running and self._running_dir == key)
+                or (self._pending is not None and self._pending["library_dir"] == key)
+            ):
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     return False
@@ -758,42 +885,47 @@ class BackgroundFaceLearner:
         debounce_s: float = 2.5,
         recluster_all: bool = False,
     ) -> dict[str, Any]:
+        key = db.library_dir.resolve()
         with self._cond:
             self._revision += 1
-            prev_recluster = bool(self._pending and self._pending["db"] is db and self._pending.get("recluster_all"))
+            # Keep one trailing pass for all edits while the current pass
+            # finishes. Continuous input must neither cancel it nor defer forever.
+            prev = self._pending if self._pending and self._pending["db"] is db else None
+            now = time.monotonic()
+            deadline = prev["deadline"] if prev else now + self._MAX_WAIT_S
+            run_at = min(deadline, now + max(0.0, debounce_s))
+            if prev and prev["run_at"] <= now:
+                run_at = now
             self._pending = {
                 "db": db,
                 "settings": settings.model_copy(deep=True),
-                "library_dir": db.library_dir,
-                "run_at": time.monotonic() + max(0.0, debounce_s),
-                "recluster_all": recluster_all or prev_recluster,
+                "library_dir": key,
+                "run_at": run_at,
+                "deadline": deadline,
+                "recluster_all": recluster_all or bool(prev and prev["recluster_all"]),
                 "revision": self._revision,
             }
-            # Interrupt any stale in-flight pass so the newest manual edits take effect immediately
-            if self._running and not self._running_recluster:
-                self._cancel_ev.set()
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._loop, name="face-learner", daemon=True)
                 self._thread.start()
             self._cond.notify_all()
-            return self._status_locked(db.library_dir)
+            return self._status_locked(key)
 
     def cancel_for(self, library_dir: Path | None = None) -> None:
+        key = library_dir.resolve() if library_dir is not None else None
         with self._cond:
-            if library_dir is None or (self._pending and self._pending["library_dir"] == library_dir):
-                self._pending = None
-            if library_dir is None or self._running_dir == library_dir:
-                self._cancel_ev.set()
-            self._cond.notify_all()
+            self._cancel_locked(key)
 
     def status(self, library_dir: Path) -> dict[str, Any]:
+        key = library_dir.resolve()
         with self._lock:
-            return self._status_locked(library_dir)
+            return self._status_locked(key)
 
     def _status_locked(self, library_dir: Path) -> dict[str, Any]:
-        queued = bool(self._pending and self._pending["library_dir"] == library_dir)
-        running = bool(self._running and self._running_dir == library_dir)
-        same_last = self._last_dir == library_dir
+        key = library_dir.resolve()
+        queued = bool(self._pending and self._pending["library_dir"] == key)
+        running = bool(key in self._active_libs or (self._running and self._running_dir == key))
+        same_last = self._last_dir == key
         return {
             "running": running,
             "queued": queued,
@@ -806,7 +938,7 @@ class BackgroundFaceLearner:
     def wait_idle(self, timeout: float = 10.0) -> bool:
         deadline = time.monotonic() + timeout
         with self._cond:
-            while self._running or self._pending is not None:
+            while self._running or self._pending is not None or self._direct_runs or self._active_libs:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     return False
@@ -827,12 +959,12 @@ class BackgroundFaceLearner:
                     continue
                 task = self._pending
                 self._pending = None
-                self._cancel_ev = threading.Event()
-                cancel_ev = self._cancel_ev
-                self._running_recluster = task["recluster_all"]
+                lib_key: Path = task["library_dir"]
+                cancel_ev = threading.Event()
+                self._cancel_ev = cancel_ev
+                self._lib_cancels[lib_key].add(cancel_ev)
                 self._running = True
-                self._running_dir = task["library_dir"]
-            lib_key = task["library_dir"].resolve()
+                self._running_dir = lib_key
             lib_lock = self._lib_lock(lib_key)
             try:
                 with lib_lock:
@@ -847,7 +979,7 @@ class BackgroundFaceLearner:
                             )
                             if not res.get("cancelled"):
                                 with self._cond:
-                                    self._last_dir = task["library_dir"]
+                                    self._last_dir = lib_key
                                     self._last_finished_at = now_iso()
                                     self._last_result = res
                                     self._last_error = None
@@ -856,14 +988,18 @@ class BackgroundFaceLearner:
                             self._active_libs.discard(lib_key)
             except Exception as exc:
                 with self._cond:
-                    self._last_dir = task["library_dir"]
+                    self._last_dir = lib_key
                     self._last_error = str(exc)
             finally:
                 with self._cond:
+                    evs = self._lib_cancels.get(lib_key)
+                    if evs is not None:
+                        evs.discard(cancel_ev)
+                        if not evs:
+                            self._lib_cancels.pop(lib_key, None)
                     if not self._active_libs:
                         self._running = False
                         self._running_dir = None
-                        self._running_recluster = False
                     self._cond.notify_all()
 
 

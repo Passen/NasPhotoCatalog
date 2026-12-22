@@ -6,7 +6,7 @@ import os
 import threading
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 import cv2
 import numpy as np
@@ -142,6 +142,8 @@ class FaceEngine:
 
         self._det_sess: ort.InferenceSession | None = None
         self._rec_sess: ort.InferenceSession | None = None
+        self._det_path: Path | None = None
+        self._rec_path: Path | None = None
         self._rec_dynamic_batch: bool = False
         self._yunet: Any = None
         self._sface: Any = None
@@ -149,22 +151,60 @@ class FaceEngine:
 
         self._init_sessions()
 
-    def _make_session(self, onnx_path: Path) -> ort.InferenceSession:
+    def _make_session(self, onnx_path: Path, *, force_cpu: bool = False) -> ort.InferenceSession:
         import onnxruntime as ort
         avail = ort.get_available_providers()
-        preferred = [p for p in ("DmlExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider") if p in avail]
-        so = ort.SessionOptions()
-        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-        so.log_severity_level = 3
-        cpu_threads = max(1, (os.cpu_count() or 4) - 2)
-        so.intra_op_num_threads = cpu_threads
-        so.inter_op_num_threads = 1
+        preferred = (
+            ["CPUExecutionProvider"]
+            if force_cpu
+            else [p for p in ("DmlExecutionProvider", "CUDAExecutionProvider", "CPUExecutionProvider") if p in avail]
+        )
+        if not preferred:
+            preferred = ["CPUExecutionProvider"]
+
+        def _build_opts(use_dml: bool) -> ort.SessionOptions:
+            so = ort.SessionOptions()
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+            so.log_severity_level = 3
+            cpu_threads = max(1, (os.cpu_count() or 4) - 2)
+            so.intra_op_num_threads = cpu_threads
+            so.inter_op_num_threads = 1
+            if use_dml:
+                so.enable_mem_pattern = False
+                so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+            return so
+
+        use_dml = "DmlExecutionProvider" in preferred
         try:
-            sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=preferred)
+            sess = ort.InferenceSession(str(onnx_path), sess_options=_build_opts(use_dml), providers=preferred)
         except Exception:
-            sess = ort.InferenceSession(str(onnx_path), sess_options=so, providers=["CPUExecutionProvider"])
+            if preferred == ["CPUExecutionProvider"]:
+                raise
+            sess = ort.InferenceSession(str(onnx_path), sess_options=_build_opts(False), providers=["CPUExecutionProvider"])
         self.provider_name = sess.get_providers()[0]
         return sess
+
+    def _is_dml(self, sess: ort.InferenceSession | None) -> bool:
+        if sess is None:
+            return False
+        try:
+            return "DmlExecutionProvider" in sess.get_providers()
+        except Exception:
+            return False
+
+    def _fallback_det_to_cpu(self) -> bool:
+        if self._det_path is None or not self._is_dml(self._det_sess):
+            return False
+        self._det_sess = self._make_session(self._det_path, force_cpu=True)
+        return True
+
+    def _fallback_rec_to_cpu(self) -> bool:
+        if self._rec_path is None or not self._is_dml(self._rec_sess):
+            return False
+        self._rec_sess = self._make_session(self._rec_path, force_cpu=True)
+        shape0 = self._rec_sess.get_inputs()[0].shape[0] if self._rec_sess.get_inputs() and self._rec_sess.get_inputs()[0].shape else 1
+        self._rec_dynamic_batch = not isinstance(shape0, int) or shape0 != 1
+        return True
 
     def _init_sessions(self) -> None:
         bdir = self.models_dir / "buffalo_l"
@@ -179,6 +219,7 @@ class FaceEngine:
                 self._try_fallback()
                 return
             self._det_sess, self._rec_sess = det, rec
+            self._det_path, self._rec_path = det_p, rec_p
             shape0 = rec.get_inputs()[0].shape[0] if rec.get_inputs() and rec.get_inputs()[0].shape else 1
             self._rec_dynamic_batch = not isinstance(shape0, int) or shape0 != 1
             self.backend_name = "insightface_buffalo_l"
@@ -224,7 +265,14 @@ class FaceEngine:
             padded, 1.0 / 128.0, (input_size, input_size), (127.5, 127.5, 127.5), swapRB=True
         )
         in_name = self._det_sess.get_inputs()[0].name
-        outputs = self._det_sess.run(None, {in_name: blob})
+        try:
+            outputs = self._det_sess.run(None, {in_name: blob})
+        except Exception:
+            if not self._fallback_det_to_cpu():
+                raise
+            assert self._det_sess is not None
+            in_name = self._det_sess.get_inputs()[0].name
+            outputs = self._det_sess.run(None, {in_name: blob})
 
         strides = (8, 16, 32)
         fmc = 3
@@ -294,7 +342,14 @@ class FaceEngine:
             aligned_112_bgr, 1.0 / 127.5, (112, 112), (127.5, 127.5, 127.5), swapRB=True
         )
         in_name = self._rec_sess.get_inputs()[0].name
-        feat = self._rec_sess.run(None, {in_name: blob})[0].reshape(-1).astype(np.float32)
+        try:
+            feat = self._rec_sess.run(None, {in_name: blob})[0].reshape(-1).astype(np.float32)
+        except Exception:
+            if not self._fallback_rec_to_cpu():
+                raise
+            assert self._rec_sess is not None
+            in_name = self._rec_sess.get_inputs()[0].name
+            feat = self._rec_sess.run(None, {in_name: blob})[0].reshape(-1).astype(np.float32)
         norm = float(np.linalg.norm(feat))
         return feat / max(norm, 1e-6)
 
@@ -304,19 +359,30 @@ class FaceEngine:
             return []
         if len(aligned_list) == 1 or not self._rec_dynamic_batch:
             return [self._extract_embedding_arcface(img) for img in aligned_list]
-        try:
-            blob = cv2.dnn.blobFromImages(
-                aligned_list, 1.0 / 127.5, (112, 112), (127.5, 127.5, 127.5), swapRB=True
-            )
-            in_name = self._rec_sess.get_inputs()[0].name
-            feats = np.asarray(self._rec_sess.run(None, {in_name: blob})[0], dtype=np.float32)
-            if feats.ndim == 2 and feats.shape[0] == len(aligned_list):
-                norms = np.maximum(np.linalg.norm(feats, axis=1, keepdims=True), 1e-6)
-                feats = feats / norms
-                return [feats[i].copy() for i in range(len(aligned_list))]
-        except Exception:
-            self._rec_dynamic_batch = False
-        return [self._extract_embedding_arcface(img) for img in aligned_list]
+        out: list[np.ndarray] = []
+        max_batch = 16
+        for start in range(0, len(aligned_list), max_batch):
+            chunk = aligned_list[start : start + max_batch]
+            if len(chunk) == 1 or not self._rec_dynamic_batch:
+                out.extend(self._extract_embedding_arcface(img) for img in chunk)
+                continue
+            try:
+                blob = cv2.dnn.blobFromImages(
+                    chunk, 1.0 / 127.5, (112, 112), (127.5, 127.5, 127.5), swapRB=True
+                )
+                in_name = self._rec_sess.get_inputs()[0].name
+                feats = np.asarray(self._rec_sess.run(None, {in_name: blob})[0], dtype=np.float32)
+                if feats.ndim == 2 and feats.shape[0] == len(chunk):
+                    norms = np.maximum(np.linalg.norm(feats, axis=1, keepdims=True), 1e-6)
+                    feats = feats / norms
+                    out.extend(feats[i].copy() for i in range(len(chunk)))
+                    continue
+            except Exception:
+                if self._fallback_rec_to_cpu():
+                    return self._extract_embeddings_arcface_batch(aligned_list)
+                self._rec_dynamic_batch = False
+            out.extend(self._extract_embedding_arcface(img) for img in chunk)
+        return out
 
     def _detect_fallback(self, img_bgr: np.ndarray) -> list[tuple[np.ndarray, float, np.ndarray]]:
         if self._yunet is None:
@@ -346,8 +412,11 @@ class FaceEngine:
         photo_id: str,
         library_dir: Path,
         settings: AppSettings,
+        *,
+        review_match: Callable[[dict], bool] | None = None,
+        allow_multiple_review: bool = False,
     ) -> list[dict[str, Any]]:
-        """Detect faces, extract 512d embeddings, crop 160x160 WebP avatars, and filter passerby faces."""
+        """Keep all boxes. Recognize foreground faces, or one explicitly restored face."""
         if self.backend_name == "uninitialized":
             raise FaceModelUnavailable("人脸识别模型尚未就绪，请先运行 scripts/download_models.py 下载模型")
 
@@ -371,22 +440,9 @@ class FaceEngine:
                 sharp_values.append(float(cv2.Laplacian(gray_face, cv2.CV_64F).var()))
                 aligned_faces.append(aligned)
 
-            if self._rec_sess is not None:
-                embeddings: list[np.ndarray | None] = list(self._extract_embeddings_arcface_batch(aligned_faces))
-            elif self._sface is not None:
-                embeddings = []
-                for aligned in aligned_faces:
-                    blob = cv2.dnn.blobFromImage(aligned, 1.0, (112, 112), (0, 0, 0), swapRB=True)
-                    self._sface.setInput(blob)
-                    feat = self._sface.forward().reshape(-1).astype(np.float32)
-                    embeddings.append(feat / max(float(np.linalg.norm(feat)), 1e-6))
-            else:
-                embeddings = [None] * len(aligned_faces)
-
-        # Release inference lock before CPU post-processing, cropping, resizing, and WebP disk I/O.
         results: list[dict[str, Any]] = []
         used_face_ids: set[str] = set()
-        for (bbox, det_score, kps5), sharpness, emb in zip(raw_dets, sharp_values, embeddings):
+        for (bbox, det_score, kps5), sharpness in zip(raw_dets, sharp_values):
             x1, y1, x2, y2 = [float(v) for v in bbox]
             bw, bh = x2 - x1, y2 - y1
             nx, ny, nw, nh = x1 / w, y1 / h, bw / w, bh / h
@@ -418,19 +474,6 @@ class FaceEngine:
                     used_face_ids.add(face_id)
                     break
                 ordinal += 1
-            pad = max(bw, bh) * 0.32
-            cx0 = max(0, int(round(x1 - pad)))
-            cy0 = max(0, int(round(y1 - pad * 1.15)))
-            cx1 = min(w, int(round(x2 + pad)))
-            cy1 = min(h, int(round(y2 + pad * 0.9)))
-            crop_rel = f"cache/faces/{face_id}.webp"
-            crop_img = img_bgr[cy0:cy1, cx0:cx1]
-            if crop_img.size > 0:
-                crop_resized = cv2.resize(crop_img, (160, 160), interpolation=cv2.INTER_AREA)
-                save_webp(crop_resized, library_dir / crop_rel, quality=85)
-            else:
-                crop_rel = ""
-
             results.append(
                 {
                     "id": face_id,
@@ -440,13 +483,13 @@ class FaceEngine:
                     "w": round(nw, 5),
                     "h": round(nh, 5),
                     "landmarks": kps5.round(1).tolist(),
-                    "embedding": emb,
+                    "embedding": None,
                     "det_score": round(det_score, 4),
                     "sharpness": round(sharpness, 2),
                     "salience_score": salience,
                     "yaw": yaw,
                     "pitch": pitch,
-                    "crop_rel_path": crop_rel,
+                    "crop_rel_path": "",
                 }
             )
 
@@ -475,6 +518,56 @@ class FaceEngine:
                 or frontal_distant
             ) and not is_defocused(min(best["w"], best["h"]), max_rel, best["sharpness"], max_sharp):
                 best["is_background"] = False
+
+        # Classification (including the distant portrait fallback) must finish first.
+        # Preserve detector indices until each vector and crop has been matched to its box.
+        if review_match is None:
+            indices = [i for i, face in enumerate(results) if not face["is_background"]]
+        else:
+            indices = [i for i, face in enumerate(results) if review_match(face)]
+            if not indices or (not allow_multiple_review and len(indices) != 1):
+                return []
+        if not indices:
+            return sorted(results, key=lambda r: r["x"])
+        selected = [aligned_faces[i] for i in indices]
+        with self._lock:
+            if self._rec_sess is not None:
+                embeddings: list[np.ndarray | None] = list(self._extract_embeddings_arcface_batch(selected))
+            elif self._sface is not None:
+                embeddings = []
+                for aligned in selected:
+                    blob = cv2.dnn.blobFromImage(aligned, 1.0, (112, 112), (0, 0, 0), swapRB=True)
+                    self._sface.setInput(blob)
+                    feat = self._sface.forward().reshape(-1).astype(np.float32)
+                    embeddings.append(feat / max(float(np.linalg.norm(feat)), 1e-6))
+            else:
+                embeddings = [None] * len(selected)
+
+        # Never hold the inference lock during WebP encoding or disk I/O. The review
+        # path already crops from the original stored box and must not overwrite siblings.
+        if review_match is not None:
+            matched: list[dict[str, Any]] = []
+            for i, emb in zip(indices, embeddings, strict=True):
+                results[i]["embedding"] = emb
+                matched.append(results[i])
+            return matched
+
+        for i, emb in zip(indices, embeddings, strict=True):
+            face = results[i]
+            face["embedding"] = emb
+            x1, y1, x2, y2 = (float(v) for v in raw_dets[i][0])
+            bw, bh = x2 - x1, y2 - y1
+            pad = max(bw, bh) * 0.32
+            cx0 = max(0, int(round(x1 - pad)))
+            cy0 = max(0, int(round(y1 - pad * 1.15)))
+            cx1 = min(w, int(round(x2 + pad)))
+            cy1 = min(h, int(round(y2 + pad * 0.9)))
+            crop_rel = f"cache/faces/{face['id']}.webp"
+            crop_img = img_bgr[cy0:cy1, cx0:cx1]
+            if crop_img.size > 0:
+                crop_resized = cv2.resize(crop_img, (160, 160), interpolation=cv2.INTER_AREA)
+                save_webp(crop_resized, library_dir / crop_rel, quality=85)
+                face["crop_rel_path"] = crop_rel
 
         results.sort(key=lambda r: r["x"])
         return results

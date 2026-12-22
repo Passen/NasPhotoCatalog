@@ -93,8 +93,6 @@ CREATE TABLE IF NOT EXISTS faces (
     confidence REAL DEFAULT 0.0
 );
 
-CREATE INDEX IF NOT EXISTS idx_faces_photo ON faces(photo_id);
-CREATE INDEX IF NOT EXISTS idx_faces_person ON faces(person_id);
 CREATE INDEX IF NOT EXISTS idx_faces_suggested ON faces(suggested_person_id);
 CREATE INDEX IF NOT EXISTS idx_faces_cluster ON faces(cluster_id);
 CREATE INDEX IF NOT EXISTS idx_faces_bg ON faces(is_background);
@@ -109,7 +107,6 @@ CREATE TABLE IF NOT EXISTS face_feedback (
 );
 
 CREATE INDEX IF NOT EXISTS idx_feedback_person ON face_feedback(person_id);
-CREATE INDEX IF NOT EXISTS idx_feedback_face ON face_feedback(face_id);
 
 CREATE TABLE IF NOT EXISTS photo_visual_sigs (
     photo_id TEXT PRIMARY KEY,
@@ -173,6 +170,7 @@ CREATE TABLE IF NOT EXISTS sync_ops (
     status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'committed', 'conflict', 'dropped'))
 );
 CREATE INDEX IF NOT EXISTS idx_sync_ops_status_seq ON sync_ops(status, local_seq);
+CREATE INDEX IF NOT EXISTS idx_sync_ops_seq ON sync_ops(local_seq);
 CREATE INDEX IF NOT EXISTS idx_sync_ops_entity ON sync_ops(entity_type, entity_id, status);
 
 CREATE TABLE IF NOT EXISTS sync_applied (
@@ -256,6 +254,11 @@ CREATE INDEX IF NOT EXISTS idx_face_aliases_canonical ON face_id_aliases(canonic
 CREATE TABLE IF NOT EXISTS sync_pushed_embeddings (
     face_id TEXT PRIMARY KEY,
     model_fp TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_pushed_media (
+    key TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL
 );
 """
 
@@ -355,17 +358,36 @@ class Database:
         self.media_hashes: dict[Path, tuple[tuple[int, ...], list]] = {}
         self.visual_cache: dict[Any, Any] = {}
         self._query_cache: OrderedDict[str, tuple[tuple[int, int], Any]] = OrderedDict()
-        self._query_cache_lock = threading.Lock()
+        self._query_cache_lock = threading.RLock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False, timeout=15.0)
-        self._conn.row_factory = sqlite3.Row
-        with self._lock:
-            self._conn.executescript(SCHEMA_SQL)
-            self._conn.execute("""INSERT OR IGNORE INTO sync_pushed_photos
-                SELECT j.key,j.value FROM nas_state n, json_each(CASE WHEN json_valid(n.value) THEN n.value ELSE '{}' END) j
-                WHERE n.key='sync_v3_pushed_photos' AND j.type='text'""")
-            self._conn.execute("DELETE FROM nas_state WHERE key='sync_v3_pushed_photos'")
-            self._ensure_migrations()
-            self._conn.commit()
+        try:
+            self._conn.row_factory = sqlite3.Row
+            with self._lock:
+                # 512-float embeddings plus metadata typically consume >2 KiB each.
+                # Choose the page size before WAL creation; never rewrite an existing library.
+                if self._conn.execute("PRAGMA page_count").fetchone()[0] == 0:
+                    self._conn.execute("PRAGMA page_size=16384")
+                self._conn.executescript(SCHEMA_SQL)
+                self._conn.execute("""INSERT OR IGNORE INTO sync_pushed_photos
+                    SELECT j.key,j.value FROM nas_state n, json_each(CASE WHEN json_valid(n.value) THEN n.value ELSE '{}' END) j
+                    WHERE n.key='sync_v3_pushed_photos' AND j.type='text'""")
+                self._conn.execute("DELETE FROM nas_state WHERE key='sync_v3_pushed_photos'")
+                self._ensure_migrations()
+                self._conn.commit()
+                self._optimize()
+        except BaseException:
+            self._conn.close()
+            raise
+
+    def _optimize(self) -> None:
+        # Include rarely accessed tables on fresh connections. Limit sampling on
+        # SQLite versions before 3.46 which do not bound optimize automatically.
+        try:
+            self._conn.execute("PRAGMA analysis_limit=1000")
+            self._conn.execute("PRAGMA optimize=0x10002").fetchall()
+        except sqlite3.Error:
+            # Optional statistics maintenance cannot block shutdown.
+            pass
 
     def _ensure_migrations(self) -> None:
         photo_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(photos)").fetchall()}
@@ -425,7 +447,6 @@ class Database:
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_photo_paths ON photos(jpg_rel_path,raw_rel_path)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_photo_raw_paths ON photos(raw_rel_path)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_faces_person_bg_photo ON faces(person_id, is_background, photo_id)")
-        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_faces_photo_bg_person ON faces(photo_id, is_background, person_id)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_face_stats ON faces(photo_id, is_background, person_id, assignment_source, cluster_id)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_visible_ids ON photos(id) WHERE archived=0")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_faces_bg_source_cluster ON faces(is_background, assignment_source, cluster_id)")
@@ -438,9 +459,9 @@ class Database:
                WHERE is_background=0 AND assignment_source='unassigned' AND cluster_id IS NOT NULL"""
         )
         self._conn.execute(
-            """CREATE INDEX IF NOT EXISTS idx_faces_bg_salience
-               ON faces(is_background, salience_score DESC, id)
-               WHERE is_background=1 AND crop_rel_path != ''"""
+            """CREATE INDEX IF NOT EXISTS idx_faces_background_order
+               ON faces(is_background, salience_score DESC, id, photo_id)
+               WHERE is_background=1"""
         )
         self._conn.execute(
             """CREATE INDEX IF NOT EXISTS idx_faces_suggested_conf
@@ -452,107 +473,118 @@ class Database:
                ON faces(person_id, is_background, assignment_source, confidence ASC, id)
                WHERE person_id IS NOT NULL AND is_background=0"""
         )
+        # Drop obsolete review indexes and strict prefixes only after replacements
+        # exist. idx_faces_bg is intentional: learning streams in rowid order.
+        for obsolete in ("idx_faces_bg_salience", "idx_faces_background_review",
+                         "idx_faces_photo", "idx_faces_photo_bg_person", "idx_faces_person",
+                         "idx_feedback_face"):
+            self._conn.execute(f"DROP INDEX IF EXISTS {obsolete}")
+        mig_row = self._conn.execute("SELECT value FROM nas_state WHERE key='schema_mig_v2'").fetchone()
+        mig_v2_done = bool(mig_row and mig_row[0] == "1")
+        fts_exists = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='photos_fts'"
+        ).fetchone()
         # Zero-rescan backfill for normalized rel_dir (500k-scale folder filtering & directory_counts)
-        need_rel_backfill = added_rel_dir or (
-            self._conn.execute(
-                """SELECT 1 FROM photos
-                   WHERE rel_dir='' AND (
-                       instr(jpg_rel_path, '/') > 0 OR instr(jpg_rel_path, char(92)) > 0
-                       OR instr(raw_rel_path, '/') > 0 OR instr(raw_rel_path, char(92)) > 0
-                   ) LIMIT 1"""
-            ).fetchone()
-            is not None
-        )
-        if need_rel_backfill:
-            cur = self._conn.execute(
-                """SELECT id, jpg_rel_path, raw_rel_path FROM photos
-                   WHERE rel_dir='' AND (
-                       instr(jpg_rel_path, '/') > 0 OR instr(jpg_rel_path, char(92)) > 0
-                       OR instr(raw_rel_path, '/') > 0 OR instr(raw_rel_path, char(92)) > 0
-                   )"""
+        if added_rel_dir or not mig_v2_done:
+            need_rel_backfill = added_rel_dir or (
+                self._conn.execute(
+                    """SELECT 1 FROM photos
+                       WHERE rel_dir='' AND (
+                           instr(jpg_rel_path, '/') > 0 OR instr(jpg_rel_path, char(92)) > 0
+                           OR instr(raw_rel_path, '/') > 0 OR instr(raw_rel_path, char(92)) > 0
+                       ) LIMIT 1"""
+                ).fetchone()
+                is not None
             )
-            while True:
-                batch = cur.fetchmany(5000)
-                if not batch:
-                    break
-                updates = [
-                    (compute_rel_dir(r[1] or "", r[2] or ""), r[0])
-                    for r in batch
-                ]
-                self._conn.executemany("UPDATE photos SET rel_dir=? WHERE id=?", updates)
+            if need_rel_backfill:
+                cur = self._conn.execute(
+                    """SELECT id, jpg_rel_path, raw_rel_path FROM photos
+                       WHERE rel_dir='' AND (
+                           instr(jpg_rel_path, '/') > 0 OR instr(jpg_rel_path, char(92)) > 0
+                           OR instr(raw_rel_path, '/') > 0 OR instr(raw_rel_path, char(92)) > 0
+                       )"""
+                )
+                while True:
+                    batch = cur.fetchmany(5000)
+                    if not batch:
+                        break
+                    updates = [
+                        (compute_rel_dir(r[1] or "", r[2] or ""), r[0])
+                        for r in batch
+                    ]
+                    self._conn.executemany("UPDATE photos SET rel_dir=? WHERE id=?", updates)
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_photos_archived_reldir ON photos(archived, rel_dir COLLATE NOCASE, captured_at, file_name, id)"
         )
         # Apply the FTS change before any nested directory correction. SQLite
         # does not guarantee ordering between separate AFTER triggers.
-        fts_exists = self._conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='photos_fts'"
-        ).fetchone()
-        self._conn.executescript(
-            """
-            BEGIN IMMEDIATE;
-            DROP TRIGGER IF EXISTS photos_reldir_ai;
-            DROP TRIGGER IF EXISTS photos_reldir_au;
-            DROP TRIGGER IF EXISTS photos_fts_ai;
-            DROP TRIGGER IF EXISTS photos_fts_au;
-            CREATE VIRTUAL TABLE IF NOT EXISTS photos_fts USING fts5(
-                file_name,
-                batch_name,
-                stage,
-                tags,
-                captured_at,
-                rel_dir,
-                content='photos',
-                content_rowid='rowid',
-                tokenize='trigram'
-            );
-
-            CREATE TRIGGER IF NOT EXISTS photos_fts_ai AFTER INSERT ON photos BEGIN
-                INSERT INTO photos_fts(rowid, file_name, batch_name, stage, tags, captured_at, rel_dir)
-                VALUES (NEW.rowid, NEW.file_name, NEW.batch_name, NEW.stage, NEW.tags, NEW.captured_at, NEW.rel_dir);
-                UPDATE photos SET rel_dir = (
-                    WITH RECURSIVE s(p, r) AS (
-                        SELECT '', replace(coalesce(nullif(NEW.jpg_rel_path, ''), NEW.raw_rel_path, ''), char(92), '/')
-                        UNION ALL
-                        SELECT p || substr(r, 1, instr(r, '/')), substr(r, instr(r, '/') + 1)
-                        FROM s WHERE instr(r, '/') > 0
-                    )
-                    SELECT p FROM s WHERE instr(r, '/') = 0 LIMIT 1
-                ) WHERE id = NEW.id AND NEW.rel_dir = '' AND (
-                    instr(NEW.jpg_rel_path, '/') OR instr(NEW.jpg_rel_path, char(92))
-                    OR instr(NEW.raw_rel_path, '/') OR instr(NEW.raw_rel_path, char(92))
+        if not mig_v2_done or not fts_exists:
+            self._conn.executescript(
+                """
+                BEGIN IMMEDIATE;
+                DROP TRIGGER IF EXISTS photos_reldir_ai;
+                DROP TRIGGER IF EXISTS photos_reldir_au;
+                DROP TRIGGER IF EXISTS photos_fts_ai;
+                DROP TRIGGER IF EXISTS photos_fts_au;
+                CREATE VIRTUAL TABLE IF NOT EXISTS photos_fts USING fts5(
+                    file_name,
+                    batch_name,
+                    stage,
+                    tags,
+                    captured_at,
+                    rel_dir,
+                    content='photos',
+                    content_rowid='rowid',
+                    tokenize='trigram'
                 );
-            END;
 
-            CREATE TRIGGER IF NOT EXISTS photos_fts_ad AFTER DELETE ON photos BEGIN
-                INSERT INTO photos_fts(photos_fts, rowid, file_name, batch_name, stage, tags, captured_at, rel_dir)
-                VALUES ('delete', OLD.rowid, OLD.file_name, OLD.batch_name, OLD.stage, OLD.tags, OLD.captured_at, OLD.rel_dir);
-            END;
+                CREATE TRIGGER IF NOT EXISTS photos_fts_ai AFTER INSERT ON photos BEGIN
+                    INSERT INTO photos_fts(rowid, file_name, batch_name, stage, tags, captured_at, rel_dir)
+                    VALUES (NEW.rowid, NEW.file_name, NEW.batch_name, NEW.stage, NEW.tags, NEW.captured_at, NEW.rel_dir);
+                    UPDATE photos SET rel_dir = (
+                        WITH RECURSIVE s(p, r) AS (
+                            SELECT '', replace(coalesce(nullif(NEW.jpg_rel_path, ''), NEW.raw_rel_path, ''), char(92), '/')
+                            UNION ALL
+                            SELECT p || substr(r, 1, instr(r, '/')), substr(r, instr(r, '/') + 1)
+                            FROM s WHERE instr(r, '/') > 0
+                        )
+                        SELECT p FROM s WHERE instr(r, '/') = 0 LIMIT 1
+                    ) WHERE id = NEW.id AND NEW.rel_dir = '' AND (
+                        instr(NEW.jpg_rel_path, '/') OR instr(NEW.jpg_rel_path, char(92))
+                        OR instr(NEW.raw_rel_path, '/') OR instr(NEW.raw_rel_path, char(92))
+                    );
+                END;
 
-            CREATE TRIGGER IF NOT EXISTS photos_fts_au AFTER UPDATE OF file_name, batch_name, stage, tags, captured_at, rel_dir,
-                jpg_rel_path, raw_rel_path ON photos BEGIN
-                INSERT INTO photos_fts(photos_fts, rowid, file_name, batch_name, stage, tags, captured_at, rel_dir)
-                VALUES ('delete', OLD.rowid, OLD.file_name, OLD.batch_name, OLD.stage, OLD.tags, OLD.captured_at, OLD.rel_dir);
-                INSERT INTO photos_fts(rowid, file_name, batch_name, stage, tags, captured_at, rel_dir)
-                VALUES (NEW.rowid, NEW.file_name, NEW.batch_name, NEW.stage, NEW.tags, NEW.captured_at, NEW.rel_dir);
-                UPDATE photos SET rel_dir = (
-                    WITH RECURSIVE s(p, r) AS (
-                        SELECT '', replace(coalesce(nullif(NEW.jpg_rel_path, ''), NEW.raw_rel_path, ''), char(92), '/')
-                        UNION ALL
-                        SELECT p || substr(r, 1, instr(r, '/')), substr(r, instr(r, '/') + 1)
-                        FROM s WHERE instr(r, '/') > 0
-                    )
-                    SELECT p FROM s WHERE instr(r, '/') = 0 LIMIT 1
-                ) WHERE id = NEW.id AND NEW.rel_dir = OLD.rel_dir AND (
-                    OLD.jpg_rel_path IS NOT NEW.jpg_rel_path OR OLD.raw_rel_path IS NOT NEW.raw_rel_path
-                );
-            END;
-            """
-        )
-        fts_built = self._conn.execute("SELECT value FROM nas_state WHERE key='fts5_v2_built'").fetchone()
-        if not fts_exists or not fts_built or fts_built[0] != "1":
-            self._conn.execute("INSERT INTO photos_fts(photos_fts) VALUES('rebuild')")
-            self._conn.execute("INSERT OR REPLACE INTO nas_state(key, value) VALUES ('fts5_v2_built', '1')")
+                CREATE TRIGGER IF NOT EXISTS photos_fts_ad AFTER DELETE ON photos BEGIN
+                    INSERT INTO photos_fts(photos_fts, rowid, file_name, batch_name, stage, tags, captured_at, rel_dir)
+                    VALUES ('delete', OLD.rowid, OLD.file_name, OLD.batch_name, OLD.stage, OLD.tags, OLD.captured_at, OLD.rel_dir);
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS photos_fts_au AFTER UPDATE OF file_name, batch_name, stage, tags, captured_at, rel_dir,
+                    jpg_rel_path, raw_rel_path ON photos BEGIN
+                    INSERT INTO photos_fts(photos_fts, rowid, file_name, batch_name, stage, tags, captured_at, rel_dir)
+                    VALUES ('delete', OLD.rowid, OLD.file_name, OLD.batch_name, OLD.stage, OLD.tags, OLD.captured_at, OLD.rel_dir);
+                    INSERT INTO photos_fts(rowid, file_name, batch_name, stage, tags, captured_at, rel_dir)
+                    VALUES (NEW.rowid, NEW.file_name, NEW.batch_name, NEW.stage, NEW.tags, NEW.captured_at, NEW.rel_dir);
+                    UPDATE photos SET rel_dir = (
+                        WITH RECURSIVE s(p, r) AS (
+                            SELECT '', replace(coalesce(nullif(NEW.jpg_rel_path, ''), NEW.raw_rel_path, ''), char(92), '/')
+                            UNION ALL
+                            SELECT p || substr(r, 1, instr(r, '/')), substr(r, instr(r, '/') + 1)
+                            FROM s WHERE instr(r, '/') > 0
+                        )
+                        SELECT p FROM s WHERE instr(r, '/') = 0 LIMIT 1
+                    ) WHERE id = NEW.id AND NEW.rel_dir = OLD.rel_dir AND (
+                        OLD.jpg_rel_path IS NOT NEW.jpg_rel_path OR OLD.raw_rel_path IS NOT NEW.raw_rel_path
+                    );
+                END;
+                """
+            )
+            fts_built = self._conn.execute("SELECT value FROM nas_state WHERE key='fts5_v2_built'").fetchone()
+            if not fts_exists or not fts_built or fts_built[0] != "1":
+                self._conn.execute("INSERT INTO photos_fts(photos_fts) VALUES('rebuild')")
+                self._conn.execute("INSERT OR REPLACE INTO nas_state(key, value) VALUES ('fts5_v2_built', '1')")
+            self._conn.execute("INSERT OR REPLACE INTO nas_state(key, value) VALUES ('schema_mig_v2', '1')")
 
     def _in_tx(self) -> bool:
         return bool(getattr(self._tx_local, "depth", 0) > 0)
@@ -579,16 +611,14 @@ class Database:
         return conn
 
     def invalidate_read_cache(self) -> None:
-        self.write_seq += 1
         with self._query_cache_lock:
+            self.write_seq += 1
             self._query_cache.clear()
 
     @_reading
     def data_token(self, conn: sqlite3.Connection | None = None) -> tuple[int, int]:
-        c = conn or self._read_conn()
-        row = c.execute("PRAGMA data_version").fetchone()
-        dv = int(row[0]) if row else 0
-        return (self.write_seq, dv)
+        with self._query_cache_lock:
+            return (self.write_seq, 0)
 
     @_reading
     def read_query(self, fn):
@@ -653,6 +683,7 @@ class Database:
             with self._lock:
                 if self._closed or self._conn.in_transaction:
                     return None
+                self._optimize()
                 row = self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
                 return (int(row[0]), int(row[1]), int(row[2])) if row else None
         except sqlite3.Error:
@@ -675,6 +706,8 @@ class Database:
             except Exception:
                 pass
             self.visual_cache.clear()
+            if self.write_seq:
+                self._optimize()
             self._conn.close()
 
     def execute(self, sql: str, params: tuple[Any, ...] = ()) -> sqlite3.Cursor:
@@ -729,6 +762,7 @@ class Database:
         sql = f"INSERT INTO photos ({','.join(cols)}) VALUES ({placeholders}) ON CONFLICT(id) DO UPDATE SET {updates}"
         with self.transaction() as conn:
             conn.execute(sql, tuple(vals))
+            conn.execute("DELETE FROM tombstones WHERE entity_type='photo' AND entity_id=?", (record["id"],))
             if replace_index_path:
                 self._retire_replaced_path(record["id"], record)
                 if record.get("variant_digest"):

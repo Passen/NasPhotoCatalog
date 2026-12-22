@@ -10,7 +10,7 @@ import os
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 
 if os.name == "nt":
@@ -40,14 +40,22 @@ if os.name == "nt":
 
 
 @contextmanager
-def smb_commit_lock(lock_path: Path, timeout_s: float = 20.0) -> Iterator[None]:
+def smb_commit_lock(
+    lock_path: Path,
+    timeout_s: float = 20.0,
+    check_cancel: Callable[[], None] | None = None,
+) -> Iterator[None]:
     """Acquire an OS-level exclusive handle on `lock_path` for the brief manifest commit window."""
+    if check_cancel is not None:
+        check_cancel()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + max(0.5, timeout_s)
 
     if os.name == "nt":
         handle = None
         while True:
+            if check_cancel is not None:
+                check_cancel()
             h = _CreateFileW(
                 str(lock_path),
                 _GENERIC_READ | _GENERIC_WRITE,
@@ -78,6 +86,8 @@ def smb_commit_lock(lock_path: Path, timeout_s: float = 20.0) -> Iterator[None]:
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         while True:
+            if check_cancel is not None:
+                check_cancel()
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break

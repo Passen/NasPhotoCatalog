@@ -3,10 +3,8 @@
 // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE so the entire Python process tree is guaranteed to terminate
 // immediately if Electron exits or crashes (zero orphan processes).
 using System;
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading;
 
 static class BackendHost
 {
@@ -128,6 +126,9 @@ static class BackendHost
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern IntPtr GetStdHandle(int nStdHandle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool CloseHandle(IntPtr hObject);
@@ -278,16 +279,24 @@ static class BackendHost
             }
             exitCode = 0;
         }
+        else if (waitRes == 0)
+        {
+            uint childExitCode;
+            if (GetExitCodeProcess(pi.hProcess, out childExitCode))
+            {
+                exitCode = unchecked((int)childExitCode);
+            }
+            else
+            {
+                Console.Error.WriteLine("GetExitCodeProcess failed: " + Marshal.GetLastWin32Error());
+                exitCode = 1;
+            }
+        }
         else
         {
-            try
-            {
-                using (var p = Process.GetProcessById((int)pi.dwProcessId))
-                {
-                    exitCode = p.ExitCode;
-                }
-            }
-            catch { exitCode = 0; }
+            Console.Error.WriteLine("WaitForMultipleObjects failed: " + Marshal.GetLastWin32Error());
+            TerminateJobObject(hJob, 1);
+            exitCode = 1;
         }
 
         CloseHandle(pi.hProcess);

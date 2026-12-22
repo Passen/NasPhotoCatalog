@@ -12,7 +12,9 @@ import os
 import struct
 import tempfile
 import threading
+import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
@@ -21,6 +23,19 @@ import numpy as np
 PACK_MAGIC = b"NPCP\x01\x00\x00\x00"
 PACK_MAX_BYTES = 32 * 1024 * 1024
 _ENTRY_HDR = struct.Struct("<H64sI")  # key_len, sha256_ascii(64), data_len
+
+
+def replace_with_retry(src: Path, dst: Path) -> None:
+    """Retry os.replace() against transient Windows/SMB sharing violations."""
+    delays = (0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.15)
+    for attempt in range(8):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 7:
+                raise
+            time.sleep(delays[attempt])
 
 
 def _atomic_write(path: Path, data: bytes | bytearray | memoryview) -> None:
@@ -32,7 +47,7 @@ def _atomic_write(path: Path, data: bytes | bytearray | memoryview) -> None:
             tmp.flush()
             os.fsync(tmp.fileno())
             tmp.close()
-            os.replace(pending, path)
+            replace_with_retry(pending, path)
         finally:
             tmp.close()
             pending.unlink(missing_ok=True)
@@ -43,6 +58,7 @@ def write_media_packs(
     items: Iterable[tuple[str, bytes, str]],
     *,
     max_pack_bytes: int = PACK_MAX_BYTES,
+    collect_index: bool = True,
 ) -> tuple[list[str], dict[str, dict[str, Any]]]:
     """
     Write `(key, webp_bytes, sha256_hex)` items into immutable `.npcp` pack files + `.idx.json`.
@@ -65,7 +81,8 @@ def write_media_packs(
         _atomic_write(pack_path, buf)
         for k, meta in cur_entries.items():
             meta["pack"] = pack_id
-            index[k] = meta
+            if collect_index:
+                index[k] = meta
         _atomic_write(
             idx_path,
             json.dumps({"pack": pack_id, "entries": cur_entries}, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
@@ -92,10 +109,11 @@ def write_media_packs(
 
 
 _PACK_INDEX_LOCK = threading.Lock()
-_PACK_INDEX_CACHE: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+_PACK_INDEX_CACHE_MAX = 1024
+_PACK_INDEX_CACHE: OrderedDict[tuple[str, str], dict[str, dict[str, Any]]] = OrderedDict()
 
 
-def load_pack_index(packs_dir: Path, pack_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
+def load_pack_index(packs_dir: Path, pack_ids: Iterable[str], *, cache: bool = True) -> dict[str, dict[str, Any]]:
     merged: dict[str, dict[str, Any]] = {}
     root_key = str(packs_dir.resolve()) if packs_dir.exists() else str(packs_dir)
     for pid in pack_ids:
@@ -104,6 +122,8 @@ def load_pack_index(packs_dir: Path, pack_ids: Iterable[str]) -> dict[str, dict[
         cache_key = (root_key, pid)
         with _PACK_INDEX_LOCK:
             cached = _PACK_INDEX_CACHE.get(cache_key)
+            if cached is not None:
+                _PACK_INDEX_CACHE.move_to_end(cache_key)
         if cached is None:
             idx_path = packs_dir / f"{pid}.idx.json"
             if not idx_path.is_file():
@@ -115,10 +135,12 @@ def load_pack_index(packs_dir: Path, pack_ids: Iterable[str]) -> dict[str, dict[
                 if meta.get("pack") != pid or not 0 < int(meta["length"]) <= 4194304:
                     raise ValueError("媒体包索引无效")
                 validated[key] = meta
-            with _PACK_INDEX_LOCK:
-                if len(_PACK_INDEX_CACHE) >= 512:
-                    _PACK_INDEX_CACHE.clear()
-                _PACK_INDEX_CACHE[cache_key] = validated
+            if cache:
+                with _PACK_INDEX_LOCK:
+                    _PACK_INDEX_CACHE[cache_key] = validated
+                    _PACK_INDEX_CACHE.move_to_end(cache_key)
+                    while len(_PACK_INDEX_CACHE) > _PACK_INDEX_CACHE_MAX:
+                        _PACK_INDEX_CACHE.popitem(last=False)
             cached = validated
         merged.update(cached)
     return merged

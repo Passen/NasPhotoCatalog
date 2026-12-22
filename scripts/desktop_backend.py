@@ -13,6 +13,7 @@ import socket
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 import uvicorn
@@ -47,6 +48,10 @@ def _bind_loopback(port: int) -> socket.socket:
     return sock
 
 
+def _emit_error(message: str) -> None:
+    print(json.dumps({"ready": False, "error": message}), flush=True)
+
+
 def main() -> int:
     token = _read_stdin_token()
     if "--desktop-token-stdin" in sys.argv and not token:
@@ -57,24 +62,50 @@ def main() -> int:
 
     dist_index = ROOT / "frontend" / "dist" / "index.html"
     if not dist_index.is_file():
-        print(json.dumps({"ready": False, "error": "前端构建产物缺失 (frontend/dist/index.html)"}), flush=True)
+        _emit_error("前端构建产物缺失 (frontend/dist/index.html)")
         return 1
 
-    port = _parse_port()
-    sock = _bind_loopback(port)
-    actual_port = sock.getsockname()[1]
+    sock: socket.socket | None = None
+    try:
+        port = _parse_port()
+        sock = _bind_loopback(port)
+        actual_port = sock.getsockname()[1]
 
-    from app.main import app, register_shutdown_hook
-    from app.runtime import runtime
-    from app.services.jobs import job_manager
-    from app.services.face_learning import face_learner_scheduler
+        from app.main import app, register_shutdown_hook
+        from app.runtime import runtime
+        _ = runtime.db
+        from app.services import catalog, sync
+        from app.services.jobs import job_manager
+        from app.services.face_learning import face_learner_scheduler
+    except Exception as exc:
+        traceback.print_exc(file=sys.stderr)
+        sys.stderr.flush()
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+        _emit_error(str(exc) or exc.__class__.__name__)
+        return 1
 
     config = uvicorn.Config(app, host="127.0.0.1", port=actual_port, access_log=False, log_level="warning")
     server = uvicorn.Server(config)
 
+    def _sync_or_transfer_active() -> bool:
+        try:
+            if sync.get_sync_progress().get("active"):
+                return True
+        except Exception:
+            pass
+        try:
+            if catalog.get_transfer_progress().get("active"):
+                return True
+        except Exception:
+            pass
+        return False
+
     def cancel_background_work() -> None:
         try:
-            from app.services import catalog, sync
             if sync.get_sync_progress().get("active"):
                 sync.cancel_sync()
             if catalog.get_transfer_progress().get("active"):
@@ -127,21 +158,28 @@ def main() -> int:
                 pass
         server.run(sockets=[sock])
     finally:
+        workers_stopped = True
         try:
             cancel_background_work()
             deadline = time.monotonic() + 8.0
-            while job_manager.busy() and time.monotonic() < deadline:
+            while (job_manager.busy() or _sync_or_transfer_active()) and time.monotonic() < deadline:
                 time.sleep(0.05)
-            face_learner_scheduler.wait_idle(max(0.5, deadline - time.monotonic()))
+            learner_idle = face_learner_scheduler.wait_idle(max(0.2, deadline - time.monotonic()))
+            if job_manager.busy() or _sync_or_transfer_active() or not learner_idle:
+                workers_stopped = False
         except Exception:
-            pass
-        try:
-            if runtime._db is not None:
-                runtime._db.checkpoint_passive()
-                runtime._db.close()
-                runtime._db = None
-        except Exception:
-            pass
+            workers_stopped = False
+        if workers_stopped:
+            try:
+                with runtime._lock:
+                    if runtime._db is not None:
+                        runtime._db.checkpoint_passive()
+                        runtime._db.close()
+                        runtime._db = None
+            except Exception:
+                pass
+        else:
+            print("Warning: background worker still active at shutdown; skipping SQLite close.", file=sys.stderr, flush=True)
         try:
             sock.close()
         except Exception:

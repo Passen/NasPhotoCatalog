@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 from bisect import bisect_right
+import json
+from pathlib import Path
 import sqlite3
+import threading
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -9,7 +12,8 @@ from fastapi.responses import Response
 from .media import media_response
 from pydantic import BaseModel, Field
 
-from ..services import cluster_review as review
+from ..services import cluster_review as review, deferred_faces, review_actions
+from ..services.jobs import job_manager
 from ..database import now_iso
 from ..config import config_manager
 from ..models import ClusterOut, FaceBox, PendingItem, PersonOut
@@ -17,6 +21,19 @@ from ..runtime import runtime
 from ..services.face_learning import face_learner_scheduler
 
 router = APIRouter(prefix="/api/people", tags=["people"])
+
+_deferred_learning_lock = threading.Lock()
+_deferred_learning_libs: set[Path] = set()
+
+
+def consume_deferred_learning(library_dir: Path) -> bool:
+    """Return True (and clear) if people edits deferred learning while an import/analyze job was active."""
+    key = library_dir.resolve()
+    with _deferred_learning_lock:
+        if key in _deferred_learning_libs:
+            _deferred_learning_libs.discard(key)
+            return True
+        return False
 
 
 def _build_person_out(row: dict[str, Any]) -> PersonOut:
@@ -49,7 +66,7 @@ def _row_to_facebox(r: dict[str, Any]) -> FaceBox:
         yaw=r.get("yaw"),
         pitch=r.get("pitch"),
         is_background=bool(r.get("is_background")),
-        crop_url=f"/api/people/faces/{r['id']}/crop" if r.get("crop_rel_path") else "",
+        crop_url=f"/api/people/faces/{r['id']}/crop" if r.get("crop_rel_path") or r.get("is_background") else "",
         person_id=r.get("person_id"),
         person_name=r.get("person_name"),
         suggested_person_id=r.get("suggested_person_id"),
@@ -74,6 +91,10 @@ _UNASSIGNED = "f.is_background=0 AND f.assignment_source='unassigned' AND f.clus
 def trigger_learning(db, settings, *, retrain: bool, async_retrain: bool):
     if not retrain and not async_retrain:
         return {}
+    if job_manager.busy_writing():
+        with _deferred_learning_lock:
+            _deferred_learning_libs.add(db.library_dir.resolve())
+        return {"deferred": True}
     if async_retrain or db.fetchone("SELECT 1 FROM faces INDEXED BY idx_faces_bg WHERE is_background=0 LIMIT 1 OFFSET 5000"):
         return {"queued": True, **face_learner_scheduler.schedule(db, settings)}
     return face_learner_scheduler.run_exclusive(db, settings)
@@ -157,28 +178,57 @@ class PersonCreate(BaseModel):
 
 @router.post("")
 def create_person(body: PersonCreate) -> dict[str, Any]:
+    db = runtime.db
+    clean = body.name.strip()
+    if not clean:
+        raise HTTPException(400, "人物姓名不能为空")
     try:
-        p = runtime.db.get_or_create_person(body.name, body.role_tag)
+        with db.transaction() as conn:
+            existing = conn.execute("SELECT * FROM persons WHERE name=?", (clean,)).fetchone()
+            p = db.get_or_create_person_in(conn, clean, body.role_tag)
+            if existing is None:
+                _record(db, conn, "person.create", p["id"], {
+                    "person_id": p["id"],
+                    "name": p["name"],
+                    "role_tag": p.get("role_tag", ""),
+                })
+            elif body.role_tag.strip() and not (existing["role_tag"] or ""):
+                _record(
+                    db,
+                    conn,
+                    "person.update",
+                    p["id"],
+                    {"role_tag": p.get("role_tag", "")},
+                    before={
+                        "name": existing["name"],
+                        "role_tag": existing["role_tag"] or "",
+                        "threshold_override": existing["threshold_override"],
+                    },
+                )
         return _build_person_out(p).model_dump()
     except ValueError as exc:
         raise HTTPException(400, str(exc))
 
 
 def _record(db, conn, operation, entity_id, payload, before=None):
-    db.record_op_in(conn, device_id=config_manager.settings.device_id, operation=operation,
-                    entity_type=operation.split(".")[0], entity_id=entity_id, payload=payload, before=before)
+    return db.record_op_in(conn, device_id=config_manager.settings.device_id, operation=operation,
+                           entity_type=operation.split(".")[0], entity_id=entity_id, payload=payload, before=before)
+
+
+_PERSON_PATCH_COLS = ("name", "role_tag", "threshold_override")
 
 
 class PersonPatch(BaseModel):
     name: str | None = None
     role_tag: str | None = None
     threshold_override: float | None = None
+    expected_role_tag: str | None = None
 
 
 @router.patch("/{person_id}")
 def update_person(person_id: str, body: PersonPatch) -> dict[str, Any]:
     db = runtime.db
-    changes = body.model_dump(exclude_none=True)
+    changes = body.model_dump(exclude_none=True, exclude={"expected_role_tag"})
     for field in ("name", "role_tag"):
         if field in changes:
             changes[field] = changes[field].strip()
@@ -191,7 +241,10 @@ def update_person(person_id: str, body: PersonPatch) -> dict[str, Any]:
         row = conn.execute("SELECT * FROM persons WHERE id=?", (person_id,)).fetchone()
         if not row:
             raise HTTPException(404, "人物不存在")
-        before = {k: row[k] for k in PersonPatch.model_fields}
+        if "expected_role_tag" in body.model_fields_set:
+            if (body.expected_role_tag or "").strip() != (row["role_tag"] or "").strip():
+                raise HTTPException(409, "人物分类已变化，请刷新后重试")
+        before = {k: row[k] for k in _PERSON_PATCH_COLS}
         try:
             for field, value in changes.items():
                 conn.execute(f"UPDATE persons SET {field}=? WHERE id=?", (value, person_id))
@@ -235,7 +288,7 @@ class RejectClusterMergeRequest(BaseModel):
 
 
 class DismissRequest(BaseModel):
-    cluster_ids: list[int]
+    cluster_ids: list[int] = Field(default_factory=list, max_length=500)
     async_retrain: bool = True
 
 
@@ -268,8 +321,11 @@ def reject_merge(req: RejectClusterMergeRequest):
 
 @router.post("/clusters/dismiss")
 def dismiss_clusters(req: DismissRequest):
-    result = review.dismiss_clusters_as_background(runtime.db, cluster_ids=req.cluster_ids,
-                                                   device_id=config_manager.settings.device_id)
+    try:
+        result = review.dismiss_clusters_as_background(runtime.db, cluster_ids=req.cluster_ids,
+                                                       device_id=config_manager.settings.device_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     if result["dismissed_faces"]:
         result["learning"] = trigger_learning(runtime.db, config_manager.settings, retrain=True,
                                                async_retrain=req.async_retrain)
@@ -302,6 +358,15 @@ def merge_persons(target_person_id: str, req: MergeRequest) -> dict[str, Any]:
         )
         conn.execute("UPDATE faces SET suggested_person_id=? WHERE suggested_person_id=?", (target_person_id, req.source_person_id))
         conn.execute("DELETE FROM face_feedback WHERE person_id=?", (req.source_person_id,))
+        conn.execute(
+            """DELETE FROM face_feedback
+               WHERE person_id=? AND feedback_type='rejected'
+                 AND (
+                     face_id IN (SELECT face_id FROM face_feedback WHERE person_id=? AND feedback_type='confirmed')
+                     OR face_id IN (SELECT id FROM faces WHERE person_id=? AND assignment_source='manual')
+                 )""",
+            (target_person_id, target_person_id, target_person_id),
+        )
         conn.execute("INSERT OR REPLACE INTO tombstones VALUES ('person',?,?,?)",
                      (req.source_person_id, now_iso(), ""))
         conn.execute("DELETE FROM persons WHERE id=?", (req.source_person_id,))
@@ -321,8 +386,8 @@ def merge_persons(target_person_id: str, req: MergeRequest) -> dict[str, Any]:
 @router.get("/{person_id}/faces")
 def get_person_faces(
     person_id: str,
-    limit: int = 0,
-    offset: int = 0,
+    limit: int = Query(500, ge=1, le=2000),
+    offset: int = Query(0, ge=0),
     source: Literal["", "all", "auto", "manual"] = "",
 ) -> list[dict[str, Any]]:
     db = runtime.db
@@ -334,7 +399,7 @@ def get_person_faces(
         order_clause = "f.confidence ASC, ph.captured_at DESC, f.id"
     else:
         order_clause = "CASE WHEN f.assignment_source='auto' THEN 0 ELSE 1 END, f.confidence ASC, ph.captured_at DESC, f.id"
-    params.extend([limit if limit > 0 else -1, max(0, offset)])
+    params.extend([limit, offset])
     rows = db.fetchall(
         f"""
         SELECT {_FACE_LIGHT_COLS}, p1.name AS person_name, ph.file_name AS photo_file_name,
@@ -364,40 +429,134 @@ def list_background_faces(
     offset: int = Query(0, ge=0),
     q: str = "",
 ) -> dict[str, Any]:
-    """List hidden/passerby faces that have crops so users can inspect and recover accidental markings."""
+    """List hidden/passerby faces, including those with deferred crops, so users can inspect and recover accidental markings."""
     db = runtime.db
     q_clean = q.strip()
-    filter_sql = ""
-    filter_params: list[Any] = []
     if q_clean:
         like = "%" + q_clean.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"
-        filter_sql = (
-            " AND (ph.file_name LIKE ? ESCAPE '!' OR ph.rel_dir LIKE ? ESCAPE '!' "
+        like_clause = (
+            "(ph.file_name LIKE ? ESCAPE '!' OR ph.rel_dir LIKE ? ESCAPE '!' "
             "OR ph.batch_name LIKE ? ESCAPE '!' OR ph.captured_at LIKE ? ESCAPE '!')"
         )
-        filter_params = [like, like, like, like]
-    total = int(
-        (
-            db.fetchone(
-                f"""SELECT COUNT(*) AS c FROM faces f INDEXED BY idx_faces_bg_salience
-                    JOIN photos ph ON ph.id=f.photo_id AND ph.archived=0
-                    WHERE f.is_background=1 AND f.crop_rel_path != ''{filter_sql}""",
-                tuple(filter_params),
+        if len(q_clean) >= 3:
+            fts_phrase = '"' + q_clean.replace('"', '""') + '"'
+            photo_sql = (
+                f"SELECT ph.id FROM photos ph JOIN photos_fts ON photos_fts.rowid=ph.rowid "
+                f"WHERE ph.archived=0 AND photos_fts MATCH ? AND {like_clause}"
             )
-            or {"c": 0}
-        )["c"]
-    )
-    rows = db.fetchall(
-        f"""
-        SELECT {_FACE_LIGHT_COLS}, ph.file_name AS photo_file_name, ph.captured_at AS photo_captured_at
-        FROM faces f INDEXED BY idx_faces_bg_salience
-        JOIN photos ph ON f.photo_id=ph.id AND ph.archived=0
-        WHERE f.is_background=1 AND f.crop_rel_path != ''{filter_sql}
-        ORDER BY f.salience_score DESC, f.id ASC
-        LIMIT ? OFFSET ?
-        """,
-        (*filter_params, limit, offset),
-    )
+            photo_params: tuple[Any, ...] = (fts_phrase, like, like, like, like)
+        else:
+            photo_sql = f"SELECT ph.id FROM photos ph WHERE ph.archived=0 AND {like_clause}"
+            photo_params = (like, like, like, like)
+
+        matched_pids = db.cached_query(
+            "bg_matched_photos:" + q_clean,
+            lambda conn: tuple(r[0] for r in conn.execute(photo_sql + " LIMIT 2001", photo_params)),
+            immutable=True,
+        )
+        if not matched_pids:
+            return {"total": 0, "items": []}
+        if len(matched_pids) <= 2000:
+            pids_json = json.dumps(matched_pids, separators=(",", ":"))
+            total = db.cached_query(
+                "background_total:" + q_clean,
+                lambda conn: conn.execute(
+                    """WITH matched(pid) AS (SELECT value FROM json_each(?))
+                       SELECT COUNT(*) FROM matched m
+                       CROSS JOIN faces f INDEXED BY idx_face_stats
+                       WHERE f.photo_id=m.pid AND f.is_background=1""",
+                    (pids_json,),
+                ).fetchone()[0],
+                immutable=True,
+            )
+            if offset >= total:
+                return {"total": total, "items": []}
+            rows = db.fetchall(
+                f"""
+                WITH matched(pid) AS (SELECT value FROM json_each(?)),
+                page AS (
+                    SELECT f.rowid AS rid, f.salience_score, f.id
+                    FROM matched m
+                    CROSS JOIN faces f INDEXED BY idx_face_stats
+                    WHERE f.photo_id=m.pid AND f.is_background=1
+                    ORDER BY f.salience_score DESC, f.id ASC
+                    LIMIT ? OFFSET ?
+                )
+                SELECT {_FACE_LIGHT_COLS}, ph.file_name AS photo_file_name, ph.captured_at AS photo_captured_at
+                FROM page
+                CROSS JOIN faces f ON f.rowid=page.rid
+                CROSS JOIN photos ph ON f.photo_id=ph.id AND ph.archived=0
+                ORDER BY page.salience_score DESC, page.id ASC
+                """,
+                (pids_json, limit, offset),
+            )
+        else:
+            total = db.cached_query(
+                "background_total:" + q_clean,
+                lambda conn: conn.execute(
+                    f"""SELECT COUNT(*) FROM ({photo_sql}) ph
+                        CROSS JOIN faces f INDEXED BY idx_face_stats
+                        WHERE f.photo_id=ph.id AND f.is_background=1""",
+                    photo_params,
+                ).fetchone()[0],
+                immutable=True,
+            )
+            if offset >= total:
+                return {"total": total, "items": []}
+            rows = db.fetchall(
+                f"""
+                SELECT {_FACE_LIGHT_COLS}, ph.file_name AS photo_file_name, ph.captured_at AS photo_captured_at
+                FROM (
+                    SELECT bg.rowid AS rid FROM faces bg INDEXED BY idx_faces_background_order
+                    WHERE bg.is_background=1 AND bg.photo_id IN ({photo_sql})
+                    ORDER BY bg.salience_score DESC, bg.id ASC
+                    LIMIT ? OFFSET ?
+                ) page
+                CROSS JOIN faces f ON f.rowid=page.rid
+                CROSS JOIN photos ph ON f.photo_id=ph.id AND ph.archived=0
+                ORDER BY f.salience_score DESC, f.id ASC
+                """,
+                (*photo_params, limit, offset),
+            )
+    else:
+        def count_visible(conn):
+            # Never seek into the vector-bearing table for a count. With no archived
+            # photos, the narrow background index alone contains the answer.
+            if not db.has_archived_photos(conn):
+                return conn.execute(
+                    "SELECT count(*) FROM faces INDEXED BY idx_faces_bg WHERE is_background=1"
+                ).fetchone()[0]
+            return conn.execute(
+                """SELECT count(*) FROM photos ph INDEXED BY idx_visible_ids
+                   CROSS JOIN faces f INDEXED BY idx_face_stats
+                   WHERE ph.archived=0 AND f.photo_id=ph.id AND f.is_background=1"""
+            ).fetchone()[0]
+
+        total = db.cached_query("background_total:", count_visible, immutable=True)
+        if offset >= total:
+            return {"total": total, "items": []}
+
+        scope = (
+            """AND EXISTS (SELECT 1 FROM photos ph INDEXED BY idx_visible_ids
+                           WHERE ph.id=bg.photo_id AND ph.archived=0)"""
+            if db.has_archived_photos()
+            else ""
+        )
+        rows = db.fetchall(
+            f"""
+            SELECT {_FACE_LIGHT_COLS}, ph.file_name AS photo_file_name, ph.captured_at AS photo_captured_at
+            FROM (
+                SELECT bg.rowid AS rid FROM faces bg INDEXED BY idx_faces_background_order
+                WHERE bg.is_background=1 {scope}
+                ORDER BY bg.salience_score DESC, bg.id ASC
+                LIMIT ? OFFSET ?
+            ) page
+            CROSS JOIN faces f ON f.rowid=page.rid
+            CROSS JOIN photos ph ON f.photo_id=ph.id AND ph.archived=0
+            ORDER BY f.salience_score DESC, f.id ASC
+            """,
+            (limit, offset),
+        )
     items = []
     for r in rows:
         fb = _row_to_facebox(r).model_dump()
@@ -409,7 +568,10 @@ def list_background_faces(
 
 
 @router.get("/pending")
-def list_pending_suggestions(limit: int = 80, offset: int = 0) -> list[dict[str, Any]]:
+def list_pending_suggestions(
+    limit: int = Query(80, ge=1, le=2000),
+    offset: int = Query(0, ge=0),
+) -> list[dict[str, Any]]:
     db = runtime.db
     rows = db.fetchall(
         f"""
@@ -532,13 +694,59 @@ def list_clusters(
 @router.get("/faces/{face_id}/crop")
 def get_face_crop(face_id: str, request: Request) -> Response:
     db = runtime.db
-    row = db.fetchone("SELECT crop_rel_path FROM visible_faces WHERE id=?", (face_id,))
+    row = db.fetchone("SELECT is_background,crop_rel_path FROM visible_faces WHERE id=?", (face_id,))
     if not row:
         raise HTTPException(404, "缩略图不存在")
-    return media_response(request, db, "face-" + face_id, row["crop_rel_path"])
+    if row["is_background"] and not row["crop_rel_path"]:
+        # Deferred avatars were never published. Use private media before
+        # invoking the normal shared-media fallback on an unavailable NAS.
+        from ..services.media_store import MediaStore
+        if not MediaStore(db).has_local("face-" + face_id):
+            row["crop_rel_path"] = deferred_faces.recover_crop(db, face_id)
+            if not row["crop_rel_path"]:
+                raise HTTPException(404, "缩略图不存在")
+    try:
+        return media_response(request, db, "face-" + face_id, row["crop_rel_path"])
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        rel = deferred_faces.recover_crop(db, face_id)
+        if not rel:
+            raise
+        return media_response(request, db, "face-" + face_id, rel)
 
 
-class AssignFaceRequest(BaseModel):
+class ReviewExpectation(BaseModel):
+    expected_source: str | None = None
+    expected_person_id: str | None = None
+    expected_background: bool | None = None
+
+
+def _checked_face(conn, fid, req):
+    row = review_actions.review_row(conn, fid)
+    provided = req.model_fields_set if req else set()
+    if not row:
+        if provided.intersection(ReviewExpectation.model_fields):
+            raise HTTPException(409, "人脸已移出图库，请刷新后重新核对")
+        raise HTTPException(404, "人脸不存在")
+    # An explicit null means the reviewer saw no assignment or suggestion.
+    if req and (
+        (req.expected_source is not None and req.expected_source != row["assignment_source"])
+        or ("expected_person_id" in provided and req.expected_person_id !=
+            (row["person_id"] or row["suggested_person_id"]))
+        or (req.expected_background is not None and req.expected_background != bool(row["is_background"]))
+    ):
+        raise HTTPException(409, "这张人脸的标注或建议已变化，请刷新后重新核对")
+    return row
+
+
+def _prepare_edit(db, fid, req):
+    row = db.read_query(lambda conn: _checked_face(conn, fid, req))
+    if row["is_background"]:
+        return deferred_faces.prepare_foreground(db, fid)
+
+
+class AssignFaceRequest(ReviewExpectation):
     person_id: str | None = None
     person_name: str | None = None
     role_tag: str = ""
@@ -549,10 +757,19 @@ class AssignFaceRequest(BaseModel):
 @router.post("/faces/{face_id}/assign")
 def assign_face(face_id: str, req: AssignFaceRequest) -> dict[str, Any]:
     db = runtime.db
+    # Validate target person parameters BEFORE decoding/detecting deferred originals.
+    if req.person_id:
+        if not db.fetchone("SELECT 1 FROM persons WHERE id=?", (req.person_id,)):
+            raise HTTPException(404, "人物不存在")
+    elif not (req.person_name and req.person_name.strip()):
+        raise HTTPException(400, "请指定 person_id 或 person_name")
+
+    prepared = _prepare_edit(db, face_id, req)
     with db.transaction() as conn:
-        face = db.fetchone("SELECT person_id, suggested_person_id, is_background FROM faces WHERE id=?", (face_id,))
-        if not face:
-            raise HTTPException(404, "人脸不存在")
+        face = _checked_face(conn, face_id, req)
+        before = review_actions.snapshot(conn, face_id, face)
+        if prepared:
+            prepared.apply_in(db, conn)
 
         if req.person_id:
             person = db.fetchone("SELECT * FROM persons WHERE id=?", (req.person_id,))
@@ -580,13 +797,21 @@ def assign_face(face_id: str, req: AssignFaceRequest) -> dict[str, Any]:
         if old_pid and old_pid != person["id"]:
             db.refresh_person_cover_in(conn, old_pid)
         person["cover_face_id"] = db.refresh_person_cover_in(conn, person["id"])
-        _record(db, conn, "face.assign", face_id, {"person_id": person["id"],
-                "person_name": person["name"], "role_tag": person["role_tag"]})
+        assign_payload: dict[str, Any] = {
+            "person_id": person["id"],
+            "person_name": person["name"],
+            "role_tag": person["role_tag"] or "",
+        }
+        crop_row = conn.execute("SELECT crop_rel_path FROM faces WHERE id=?", (face_id,)).fetchone()
+        if crop_row and crop_row["crop_rel_path"]:
+            assign_payload["crop_rel_path"] = crop_row["crop_rel_path"]
+        op_id = _record(db, conn, "face.assign", face_id, assign_payload)
+        token = review_actions.save_undo(conn, face_id, op_id, before)
     learning = trigger_learning(db, config_manager.settings, retrain=req.retrain, async_retrain=req.async_retrain)
-    return {"face_id": face_id, "person": _build_person_out(person).model_dump(), "learning": learning}
+    return {"undo_token": token, "face_id": face_id, "person": _build_person_out(person).model_dump(), "learning": learning}
 
 
-class RejectFaceRequest(BaseModel):
+class RejectFaceRequest(ReviewExpectation):
     person_id: str | None = None
     retrain: bool = True
     async_retrain: bool = False
@@ -596,12 +821,13 @@ class RejectFaceRequest(BaseModel):
 def reject_face(face_id: str, req: RejectFaceRequest | None = None) -> dict[str, Any]:
     db = runtime.db
     with db.transaction() as conn:
-        face = db.fetchone("SELECT person_id, suggested_person_id, is_background FROM faces WHERE id=?", (face_id,))
-        if not face:
-            raise HTTPException(404, "人脸不存在")
+        face = _checked_face(conn, face_id, req)
+        before = review_actions.snapshot(conn, face_id, face)
 
         pid = (req.person_id if req else None) or face.get("person_id") or face.get("suggested_person_id")
         if pid:
+            if not conn.execute("SELECT 1 FROM persons WHERE id=?", (pid,)).fetchone():
+                raise HTTPException(409, "人物已删除或合并，请刷新后重试")
             db.add_feedback_in(conn, face_id, pid, "rejected")
 
         conn.execute(
@@ -613,24 +839,27 @@ def reject_face(face_id: str, req: RejectFaceRequest | None = None) -> dict[str,
             (face_id,),
         )
         retrain = req.retrain if req else True
-        _record(db, conn, "face.reject", face_id, {"person_id": pid})
+        op_id = _record(db, conn, "face.reject", face_id, {"person_id": pid})
         if face["person_id"]:
             db.refresh_person_cover_in(conn, face["person_id"])
+        token = review_actions.save_undo(conn, face_id, op_id, before)
     learning = trigger_learning(db, config_manager.settings, retrain=retrain, async_retrain=bool(req and req.async_retrain))
-    return {"rejected_face_id": face_id, "rejected_person_id": pid, "learning": learning}
+    return {"undo_token": token, "face_id": face_id, "rejected_face_id": face_id, "rejected_person_id": pid, "learning": learning}
 
 
-class ToggleRequest(BaseModel):
+class ToggleRequest(ReviewExpectation):
     async_retrain: bool = False
 
 
 @router.post("/faces/{face_id}/toggle-background")
 def toggle_face_background(face_id: str, req: ToggleRequest | None = None) -> dict[str, Any]:
     db = runtime.db
+    prepared = _prepare_edit(db, face_id, req)
     with db.transaction() as conn:
-        face = db.fetchone("SELECT person_id, suggested_person_id, is_background FROM faces WHERE id=?", (face_id,))
-        if not face:
-            raise HTTPException(404, "人脸不存在")
+        face = _checked_face(conn, face_id, req)
+        before = review_actions.snapshot(conn, face_id, face)
+        if prepared:
+            prepared.apply_in(db, conn)
         new_bg = 0 if face["is_background"] else 1
         if new_bg == 1:
             conn.execute(
@@ -639,11 +868,32 @@ def toggle_face_background(face_id: str, req: ToggleRequest | None = None) -> di
             )
         else:
             conn.execute("UPDATE faces SET is_background=0 WHERE id=?", (face_id,))
-        _record(db, conn, "face.set_background", face_id, {"is_background": bool(new_bg)})
+        bg_payload: dict[str, Any] = {"is_background": bool(new_bg)}
+        if new_bg == 0:
+            crop_row = conn.execute("SELECT crop_rel_path FROM faces WHERE id=?", (face_id,)).fetchone()
+            if crop_row and crop_row["crop_rel_path"]:
+                bg_payload["crop_rel_path"] = crop_row["crop_rel_path"]
+        op_id = _record(db, conn, "face.set_background", face_id, bg_payload)
         if face["person_id"]:
             db.refresh_person_cover_in(conn, face["person_id"])
+        token = review_actions.save_undo(conn, face_id, op_id, before)
     learning = trigger_learning(db, config_manager.settings, retrain=True, async_retrain=bool(req and req.async_retrain))
-    return {"face_id": face_id, "is_background": bool(new_bg), "learning": learning}
+    return {"undo_token": token, "face_id": face_id, "is_background": bool(new_bg), "learning": learning}
+
+
+class UndoRequest(BaseModel):
+    undo_token: str
+    async_retrain: bool = False
+
+
+@router.post("/faces/{face_id}/undo")
+def undo_face(face_id: str, req: UndoRequest) -> dict[str, Any]:
+    db = runtime.db
+    settings = config_manager.settings
+    with db.transaction() as conn:
+        review_actions.undo_in(conn, db, face_id, req.undo_token, settings.device_id)
+    learning = trigger_learning(db, settings, retrain=True, async_retrain=req.async_retrain)
+    return {"face_id": face_id, "learning": learning}
 
 
 class NameClusterRequest(BaseModel):
@@ -747,7 +997,7 @@ def set_person_cover(person_id: str, req: PinCoverRequest) -> dict[str, Any]:
     return _build_person_out(updated).model_dump()
 
 
-class BatchFaceItem(BaseModel):
+class BatchFaceItem(ReviewExpectation):
     face_id: str
     person_id: str | None = None
 
@@ -763,26 +1013,61 @@ class BatchFaceActionRequest(BaseModel):
 def batch_face_action(req: BatchFaceActionRequest) -> dict[str, Any]:
     if not req.items:
         return {"processed": 0, "learning": {}}
+    seen_ids: set[str] = set()
+    for item in req.items:
+        if item.face_id in seen_ids:
+            raise HTTPException(400, f"批量操作包含重复的人脸 ID：{item.face_id}")
+        seen_ids.add(item.face_id)
+
     db = runtime.db
     affected_persons: set[str] = set()
     processed = 0
     items = []
+    prepared: dict[str, deferred_faces.PreparedFace] = {}
+    if req.action == "confirm":
+        # Validate all expectations and target persons BEFORE decoding any NAS originals.
+        def _precheck_confirm(conn) -> list[str]:
+            bg_ids: list[str] = []
+            target_pids: set[str] = set()
+            for item in req.items:
+                row = _checked_face(conn, item.face_id, item)
+                target_pid = item.person_id or row["suggested_person_id"] or row["person_id"]
+                if not target_pid:
+                    raise HTTPException(400, "缺少确认人物")
+                target_pids.add(target_pid)
+                if row["is_background"]:
+                    bg_ids.append(item.face_id)
+            if target_pids:
+                ph = ",".join("?" for _ in target_pids)
+                found_pids = {
+                    r[0] for r in conn.execute(f"SELECT id FROM persons WHERE id IN ({ph})", tuple(target_pids))
+                }
+                if len(found_pids) != len(target_pids):
+                    raise HTTPException(404, "人物不存在")
+            return bg_ids
+
+        bg_face_ids = db.read_query(_precheck_confirm)
+        if bg_face_ids:
+            prepared = deferred_faces.prepare_foreground_batch(db, bg_face_ids)
+
     with db.transaction() as conn:
+        person_info_cache: dict[str, tuple[str, str]] = {}
         for item in req.items:
-            row = conn.execute(
-                "SELECT id, person_id, suggested_person_id, is_background, assignment_source FROM faces WHERE id=?",
-                (item.face_id,),
-            ).fetchone()
-            if not row:
-                raise HTTPException(404, "人脸不存在")
+            row = _checked_face(conn, item.face_id, item)
+            if pending := prepared.pop(item.face_id, None):
+                pending.apply_in(db, conn)
             old_pid = row["person_id"]
             sug_pid = row["suggested_person_id"]
+            rej_pid = None
             if req.action == "confirm":
                 target_pid = item.person_id or sug_pid or old_pid
                 if not target_pid:
                     raise HTTPException(400, "缺少确认人物")
-                if not conn.execute("SELECT 1 FROM persons WHERE id=?", (target_pid,)).fetchone():
-                    raise HTTPException(404, "人物不存在")
+                if target_pid not in person_info_cache:
+                    prow = conn.execute("SELECT name, role_tag FROM persons WHERE id=?", (target_pid,)).fetchone()
+                    if not prow:
+                        raise HTTPException(404, "人物不存在")
+                    person_info_cache[target_pid] = (prow["name"], prow["role_tag"] or "")
                 prev = old_pid or sug_pid
                 if prev and prev != target_pid:
                     db.add_feedback_in(conn, item.face_id, prev, "rejected")
@@ -802,6 +1087,8 @@ def batch_face_action(req: BatchFaceActionRequest) -> dict[str, Any]:
                     continue
                 rej_pid = item.person_id or old_pid or sug_pid
                 if rej_pid:
+                    if not conn.execute("SELECT 1 FROM persons WHERE id=?", (rej_pid,)).fetchone():
+                        raise HTTPException(409, "人物已删除或合并，请刷新后重试")
                     db.add_feedback_in(conn, item.face_id, rej_pid, "rejected")
                 if not item.person_id or old_pid == item.person_id or sug_pid == item.person_id:
                     conn.execute(
@@ -821,10 +1108,21 @@ def batch_face_action(req: BatchFaceActionRequest) -> dict[str, Any]:
                 if old_pid:
                     affected_persons.add(old_pid)
                 processed += 1
-            final = conn.execute("SELECT person_id,is_background FROM faces WHERE id=?", (item.face_id,)).fetchone()
-            items.append({"face_id": item.face_id, "person_id": final["person_id"],
-                          "is_background": bool(final["is_background"]),
-                          "rejected_person_id": rej_pid if req.action == "reject" else None})
+            review_actions.invalidate_undo_in(conn, item.face_id)
+            final = conn.execute("SELECT person_id, is_background, crop_rel_path FROM faces WHERE id=?", (item.face_id,)).fetchone()
+            entry: dict[str, Any] = {
+                "face_id": item.face_id,
+                "person_id": final["person_id"],
+                "is_background": bool(final["is_background"]),
+                "rejected_person_id": rej_pid if req.action == "reject" else None,
+            }
+            if req.action == "confirm":
+                pinfo = person_info_cache.get(final["person_id"])
+                if pinfo:
+                    entry["person_name"], entry["role_tag"] = pinfo
+                if final["crop_rel_path"]:
+                    entry["crop_rel_path"] = final["crop_rel_path"]
+            items.append(entry)
         if items:
             _record(db, conn, "face.batch_action", items[0]["face_id"], {"action": req.action, "items": items})
         for pid in affected_persons:

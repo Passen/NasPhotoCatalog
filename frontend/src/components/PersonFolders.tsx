@@ -1,0 +1,166 @@
+import React, { useDeferredValue, useEffect, useMemo, useState } from 'react'
+import { ChevronDown, ChevronRight, Folder, FolderInput, FolderOpen, Images } from 'lucide-react'
+import { api } from '../api'
+import type { PersonOut } from '../types'
+import { Sheet } from './Modals'
+
+const uncategorized = '未分类'
+const category = (p: PersonOut) => p.role_tag?.trim() || uncategorized
+const toRoleParam = (tag: string) => (tag === uncategorized ? '__uncategorized__' : tag)
+const sortNames = new Intl.Collator('zh-CN', { numeric: true })
+type Props = {
+  people: PersonOut[]
+  selected: string[]
+  selectedRoleTag?: string
+  editable: boolean
+  readOnly: boolean
+  select: (id: string) => void
+  selectCategory: (roleTag: string) => void
+  updated: () => Promise<void>
+  notify: (message: string) => void
+}
+
+export const PersonFolders = React.memo(function PersonFolders({
+  people, selected, selectedRoleTag = '', editable, readOnly, select, selectCategory, updated, notify,
+}: Props) {
+  const [query, search] = useState('')
+  const term = useDeferredValue(query.trim().toLowerCase())
+  const [collapsed, setCollapsed] = useState(new Set<string>())
+  const [movingId, setMovingId] = useState('')
+  const [destination, setDestination] = useState('')
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState('')
+  const [draggingId, setDraggingId] = useState('')
+  const [target, setTarget] = useState('')
+  const moving = useMemo(() => (movingId ? people.find(p => p.id === movingId) : undefined), [movingId, people])
+  const dragging = useMemo(() => (draggingId ? people.find(p => p.id === draggingId) : undefined), [draggingId, people])
+  useEffect(() => {
+    if (movingId && !moving) setMovingId('')
+  }, [movingId, moving])
+  const selectedIds = useMemo(() => new Set(selected), [selected])
+  const groups = useMemo(() => {
+    const map = new Map<string, PersonOut[]>([[uncategorized, []]])
+    for (const p of people) {
+      const tag = category(p)
+      if (!map.has(tag)) map.set(tag, [])
+      map.get(tag)!.push(p)
+    }
+    return Array.from(map.entries()).sort(([a], [b]) =>
+      a === uncategorized ? 1 : b === uncategorized ? -1 : sortNames.compare(a, b))
+  }, [people])
+
+  async function move(p: PersonOut, value: string, fromDialog = false) {
+    const tag = value.trim() || uncategorized
+    if (!editable || saving || tag === category(p)) return
+    setSaving(true)
+    setError('')
+    try {
+      await api.updatePerson(p.id, { role_tag: tag === uncategorized ? '' : tag, expected_role_tag: p.role_tag || '' })
+      setMovingId('')
+      setCollapsed(was => { const next = new Set(was); next.delete(tag); return next })
+      search('')
+      notify('已将「' + p.name + '」移至「' + tag + '」')
+      try { await updated() } catch { notify('分类已保存，刷新列表失败，请检查本机服务') }
+    } catch (e: any) {
+      if (fromDialog) setError(e.message)
+      else notify(e.message)
+      if (e.status === 409) await updated().catch(() => {})
+    } finally { setSaving(false) }
+  }
+
+  if (!people.length) return <div className="rail-list"><p>
+    {readOnly ? '同步后可按姓名查找。' : '在「人物」中为照片里的人命名。'}
+  </p></div>
+
+  const folders = groups.map(([tag, members]) => {
+    const all = !term || tag.toLowerCase().includes(term)
+    const matched = all ? members : members.filter(p => p.name.toLowerCase().includes(term))
+    if (term && !matched.length) return null
+    const opened = !!term || !collapsed.has(tag)
+    const Icon = opened ? FolderOpen : Folder
+    const Arrow = opened ? ChevronDown : ChevronRight
+    const activeCount = members.filter(p => selectedIds.has(p.id)).length
+    const roleParam = toRoleParam(tag)
+    return <li key={tag}>
+      <div className={'person-folder' + (target === tag ? ' drop-target' : '')}
+        onDragOver={event => {
+          if (dragging && category(dragging) !== tag && editable) {
+            event.preventDefault()
+            event.dataTransfer.dropEffect = 'move'
+            setTarget(tag)
+          }
+        }}
+        onDragLeave={event => { if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) setTarget('') }}
+        onDrop={event => {
+          event.preventDefault()
+          if (dragging) void move(dragging, tag, false)
+          setDraggingId('')
+          setTarget('')
+        }}>
+        <button className="folder-caption" type="button" disabled={!!term || !members.length}
+          aria-expanded={opened} aria-label={(opened ? '收起分类 ' : '展开分类 ') + tag}
+          title={tag + ' · ' + members.length + ' 人'}
+          onClick={() => setCollapsed(was => {
+            const next = new Set(was)
+            if (!next.delete(tag)) next.add(tag)
+            return next
+          })}>
+          <Arrow className="fold-arrow" /><Icon /><span>{tag}</span>
+          <small>{activeCount ? activeCount + '/' : ''}{matched.length} 人</small>
+        </button>
+        {matched.length > 0 && <button type="button" className="folder-pick"
+          aria-pressed={selectedRoleTag === roleParam}
+          title={'查看「' + tag + '」分类下全部人物的照片'}
+          aria-label={'查看分类照片 ' + tag}
+          onClick={() => selectCategory(roleParam)}><Images /></button>}
+      </div>
+      {opened && matched.map(p => (
+        <div className="person-leaf" key={p.id}>
+          <button className="person-row" type="button" title={p.name + ' · ' + tag} aria-pressed={selectedIds.has(p.id)}
+            draggable={editable && !saving} onDragStart={event => {
+              event.dataTransfer.effectAllowed = 'move'
+              event.dataTransfer.setData('text/plain', p.name)
+              setDraggingId(p.id)
+            }}
+            onDragEnd={() => { setDraggingId(''); setTarget('') }}
+            onClick={() => select(p.id)}>
+            {p.cover_url ? <img src={p.cover_url} loading="lazy" decoding="async" draggable={false} alt="" /> : <i>{p.name[0]}</i>}
+            <span>{p.name}</span><small>{p.photo_count}</small>
+          </button>
+          {editable && <button type="button" disabled={saving} className="person-move"
+            aria-label={'移动分类 ' + p.name} title="移到其他分类"
+            onClick={() => { setMovingId(p.id); setDestination(category(p)); setError('') }}><FolderInput /></button>}
+        </div>
+      ))}
+    </li>
+  })
+  return <>
+    <input className="folder-filter" type="search" placeholder="筛选人物或分类" aria-label="筛选人物"
+      value={query} onChange={e => search(e.target.value)} />
+    <div className="rail-list">
+      {folders.some(Boolean) ? <ul className="person-folders">{folders}</ul> : <p>未找到匹配的人物或分类</p>}
+    </div>
+    {moving && <Sheet onClose={() => { if (!saving) setMovingId('') }}>
+      <form className="folder-dialog" onSubmit={e => { e.preventDefault(); void move(moving, destination, true) }}>
+        <h3 id="sheet-title">移动「{moving.name}」的分类</h3>
+        <p className="mb-3 text-sm text-gray-500">当前分类为「{category(moving)}」。选择已有分类或输入新名称，照片位置不变。</p>
+        <label className="block text-sm">目标分类
+          <input className="mt-2 block w-full" value={destination} placeholder="留空移至未分类" autoFocus
+            onFocus={e => e.target.select()} onChange={e => setDestination(e.target.value)} />
+        </label>
+        <div className="category-options">
+          {[...new Set([...groups.map(([tag]) => tag), '学校领导'])].map(tag =>
+            <button type="button" key={tag} aria-pressed={(destination.trim() || uncategorized) === tag}
+              onClick={() => setDestination(tag)}>{tag}</button>)}
+        </div>
+        {error && <p role="alert" className="text-red-700 text-sm">{error}</p>}
+        <footer className="flex gap-2 justify-end">
+          <button type="button" className="control secondary" disabled={saving} onClick={() => setMovingId('')}>取消</button>
+          <button className="control primary" disabled={saving || !editable || (destination.trim() || uncategorized) === category(moving)}>
+            {saving ? '保存中…' : '确认移动'}
+          </button>
+        </footer>
+      </form>
+    </Sheet>}
+  </>
+})

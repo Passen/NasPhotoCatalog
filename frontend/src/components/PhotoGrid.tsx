@@ -17,21 +17,25 @@ export function PhotoGrid({ selected, pick, selectMode = false, photos, onOpen, 
   const [windowRows,setRows]=React.useState({start:0,end:100,top:0,bottom:0})
   React.useLayoutEffect(()=>{
     if(!virtual) return
-    const el=grid.current!
-    const root=el.closest('.album-scroll')!
+    const el=grid.current
+    const root=el?.closest('.album-scroll')
+    if(!el || !root) return
     let frame=0
     const update=()=>{
       frame=0
       const style=getComputedStyle(el)
       const widths=style.gridTemplateColumns.split(' ')
       const cols=widths.length
-      // Each tile has a 3:2 frame and a 30px caption with 2px margin.
-      const pitch=parseFloat(widths[0])*2/3+32+parseFloat(style.rowGap)
+      const captionEl=el.querySelector<HTMLElement>('.photo-caption')
+      const captionH=captionEl
+        ? captionEl.getBoundingClientRect().height + (parseFloat(getComputedStyle(captionEl).marginTop) || 0)
+        : (window.innerWidth >= 1700 ? 34 : 32)
+      const pitch=parseFloat(widths[0])*2/3+captionH+(parseFloat(style.rowGap)||0)
       if(!pitch) return
       const y=root.getBoundingClientRect().top-el.getBoundingClientRect().top
       const rows=Math.ceil(photos.length/cols)
       const first=Math.min(rows-1,Math.max(0,Math.floor(y/pitch)-4))
-      const last=Math.min(rows,first+Math.floor(149/cols),Math.max(first+1,Math.ceil((y+root.clientHeight)/pitch)+4))
+      const last=Math.min(rows,Math.max(first+1,Math.ceil((y+root.clientHeight)/pitch)+4))
       const next={start:first*cols,end:last*cols,top:first*pitch,bottom:(rows-last)*pitch}
       setRows(prev=>prev.start===next.start && prev.end===next.end && prev.top===next.top && prev.bottom===next.bottom ? prev : next)
     }

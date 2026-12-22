@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import stat
 import tempfile
+import threading
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -14,6 +18,79 @@ from ..models import ExportRequest
 from .catalog import indexed_source
 from .library import safe_filename
 from .nas_folders import folder_filter
+
+_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)?$")
+_MAX_PERSON_IDS = 100
+_EXPORT_DIRS_LOCK = threading.Lock()
+_RECENT_EXPORT_DIRS: OrderedDict[Path, None] = OrderedDict()
+_MAX_RECENT_EXPORT_DIRS = 64
+
+
+def register_export_dir(path: Path) -> None:
+    """Remember a recent export directory so POST /api/system/open-folder may open only authorized targets."""
+    try:
+        resolved = path.resolve(strict=False)
+    except OSError:
+        return
+    with _EXPORT_DIRS_LOCK:
+        _RECENT_EXPORT_DIRS[resolved] = None
+        _RECENT_EXPORT_DIRS.move_to_end(resolved)
+        while len(_RECENT_EXPORT_DIRS) > _MAX_RECENT_EXPORT_DIRS:
+            _RECENT_EXPORT_DIRS.popitem(last=False)
+
+
+def _is_reparse(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return bool(
+        stat.S_ISLNK(st.st_mode)
+        or getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    )
+
+
+def is_allowed_export_dir(path: Path) -> bool:
+    """Return True iff path resolves equal to or inside a recently created export directory without reparse jumps."""
+    if _is_reparse(path):
+        return False
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return False
+    with _EXPORT_DIRS_LOCK:
+        allowed = list(_RECENT_EXPORT_DIRS.keys())
+    for base in allowed:
+        try:
+            if resolved != base and not resolved.is_relative_to(base):
+                continue
+            # Also verify lexical components under base contain no symlinks / junctions.
+            try:
+                rel = path.relative_to(base)
+                cur = base
+                for part in rel.parts:
+                    cur = cur / part
+                    if _is_reparse(cur):
+                        return False
+            except ValueError:
+                pass
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def validate_export_date(val: str) -> str:
+    s = (val or "").strip()
+    if not s:
+        return ""
+    if not _DATE_RE.match(s):
+        raise ValueError("日期格式无效，请使用 YYYY-MM-DD")
+    try:
+        datetime.strptime(s[:10], "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError("日期格式无效，请使用 YYYY-MM-DD") from exc
+    return s
 
 
 def resolve_source_path(photo: dict[str, Any]) -> Path:
@@ -47,6 +124,7 @@ def _copy_originals(
     file_format: str = "both",
     local_sources: list[Path] | None = None,
     use_hardlinks: bool = False,
+    photo_root: Path | None = None,
 ) -> tuple[int, list[Path]]:
     """Export original JPG/RAW byte-for-byte. Reuses local copies for multi-person folders to avoid repeat SMB reads."""
     if local_sources is not None:
@@ -72,7 +150,7 @@ def _copy_originals(
                 tmp_path.unlink(missing_ok=True)
         return len(paths), paths
 
-    root = Path(config_manager.settings.photo_root)
+    root = photo_root if photo_root is not None else Path(config_manager.settings.photo_root)
     comps = _selected_components(photo, file_format)
     if not comps:
         return 0, []
@@ -105,25 +183,42 @@ def _query_export_rows(
     params: list[Any] = []
     add_search_filter(req.q, conds, params)
     folder_filter(req.folder, conds, params)
-    if req.date_from:
+    date_from = validate_export_date(req.date_from)
+    date_to = validate_export_date(req.date_to)
+    if date_from:
         conds.append("p.captured_at >= ?")
-        params.append(req.date_from)
-    if req.date_to:
+        params.append(date_from)
+    if date_to:
         conds.append("p.captured_at < date(?, '+1 day')")
-        params.append(req.date_to)
+        params.append(date_to)
     if req.only_raw:
         conds.append("p.raw_rel_path != ''")
     if req.batch_name:
         conds.append("p.batch_name=?")
         params.append(req.batch_name)
-    if req.person_ids:
+    role_tag = (getattr(req, "role_tag", None) or "").strip()
+    if role_tag == "__uncategorized__":
+        conds.append(
+            "p.id IN (SELECT f.photo_id FROM faces f JOIN persons pe ON pe.id=f.person_id "
+            "WHERE f.is_background=0 AND TRIM(COALESCE(pe.role_tag, '')) = '')"
+        )
+    elif role_tag:
+        conds.append(
+            "p.id IN (SELECT f.photo_id FROM faces f JOIN persons pe ON pe.id=f.person_id "
+            "WHERE f.is_background=0 AND TRIM(COALESCE(pe.role_tag, '')) = ?)"
+        )
+        params.append(role_tag)
+    clean_pids = list(dict.fromkeys(s.strip() for s in (req.person_ids or []) if s and s.strip()))
+    if len(clean_pids) > _MAX_PERSON_IDS:
+        raise ValueError(f"最多同时筛选 {_MAX_PERSON_IDS} 位人物")
+    if clean_pids:
         if req.person_mode == "any":
-            ph = ",".join("?" for _ in req.person_ids)
-            conds.append(f"EXISTS (SELECT 1 FROM faces f WHERE f.photo_id=p.id AND f.person_id IN ({ph}) AND f.is_background=0)")
-            params.extend(req.person_ids)
+            ph = ",".join("?" for _ in clean_pids)
+            conds.append(f"p.id IN (SELECT f.photo_id FROM faces f WHERE f.person_id IN ({ph}) AND f.is_background=0)")
+            params.extend(clean_pids)
         else:
-            for pid in req.person_ids:
-                conds.append("EXISTS (SELECT 1 FROM faces f WHERE f.photo_id=p.id AND f.person_id=? AND f.is_background=0)")
+            for pid in clean_pids:
+                conds.append("p.id IN (SELECT f.photo_id FROM faces f WHERE f.person_id=? AND f.is_background=0)")
                 params.append(pid)
 
     order_sql = " ORDER BY p.captured_at ASC, p.file_name ASC, p.id" if ordered else ""
@@ -239,12 +334,32 @@ def estimate_export(db: Database, req: ExportRequest) -> dict[str, Any]:
     }
 
 
+def _photo_person_names(db: Database, photo_ids: list[str]) -> dict[str, list[str]]:
+    """Fetch only distinct named foreground person names per photo in 500-photo chunks."""
+    if not photo_ids:
+        return {}
+    names_map: dict[str, set[str]] = {}
+    for start in range(0, len(photo_ids), 500):
+        chunk = photo_ids[start : start + 500]
+        ph = ",".join("?" for _ in chunk)
+        for row in db.fetchall(
+            f"""SELECT DISTINCT f.photo_id, pe.name AS person_name
+                FROM faces f
+                JOIN persons pe ON pe.id = f.person_id
+                WHERE f.is_background = 0 AND f.photo_id IN ({ph}) AND pe.name != ''""",
+            tuple(chunk),
+        ):
+            names_map.setdefault(row["photo_id"], set()).add(row["person_name"])
+    return {pid: sorted(names) for pid, names in names_map.items()}
+
+
 def export_photos(
     db: Database,
     req: ExportRequest,
     progress_cb: Any = None,
     cancel: Any = None,
 ) -> dict[str, Any]:
+    photo_root = Path(config_manager.settings.photo_root)
     photos = _query_export_photos(db, req)
     if not photos:
         return {
@@ -261,9 +376,10 @@ def export_photos(
     ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     dest_root = Path(req.output_dir) / f"NasPhotoCatalog_导出_{ts}"
     dest_root.mkdir(parents=True, exist_ok=False)
+    register_export_dir(dest_root)
 
-    # Skip face query entirely when not grouping by person!
-    faces_map = db.get_faces_for_photos([p["id"] for p in photos], include_bg=False) if req.group_by_person else {}
+    # Lightweight SQL query fetching only (photo_id, person_name) in 500-photo chunks (skip when not grouping!).
+    person_names_map = _photo_person_names(db, [p["id"] for p in photos]) if req.group_by_person else {}
     exported = 0
     exported_photos = 0
     skipped_format = 0
@@ -282,8 +398,7 @@ def export_photos(
 
             folders = [dest_root / rel_sub]
             if req.group_by_person:
-                p_faces = faces_map.get(photo["id"], [])
-                person_names = sorted({f["person_name"] for f in p_faces if f.get("person_name")})
+                person_names = person_names_map.get(photo["id"], [])
                 if person_names:
                     folders = [dest_root / safe_filename(pn, "人物") / rel_sub for pn in person_names]
                 else:
@@ -298,6 +413,7 @@ def export_photos(
                     file_format=req.file_format,
                     local_sources=local_first,
                     use_hardlinks=bool(req.use_hardlinks),
+                    photo_root=photo_root,
                 )
                 if count == 0:
                     skipped_format += 1

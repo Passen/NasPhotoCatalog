@@ -22,12 +22,12 @@ _KEY_RE = re.compile(r"^(thumb|face)-([a-zA-Z0-9_-]{1,128})$")
 _index_lock = threading.Lock()
 
 
-@lru_cache(maxsize=2)
-def _pack_index(root: Path, mtime_ns: int):
+@lru_cache(maxsize=1)
+def _pack_index(root: Path, st_size: int, mtime_ns: int):
     from .sync.packs import load_pack_index
 
     manifest = json.loads((root / "manifest.json").read_bytes())
-    return load_pack_index(root / "packs", manifest["all_packs"])
+    return load_pack_index(root / "packs", manifest["all_packs"], cache=False)
 
 
 def _validate_webp(data: bytes) -> bool:
@@ -72,23 +72,24 @@ class MediaStore:
         return target
 
     def _default_rel_path(self, key: str, rel_hint: str = "") -> str:
-        if rel_hint and self._safe_local_path(rel_hint) is not None:
-            return rel_hint.replace("\\", "/")
         m = _KEY_RE.match(key)
         if not m:
             return ""
         kind, ident = m.group(1), m.group(2)
+        if (rel_hint and Path(rel_hint).parent == Path("cache") / (kind + "s")
+                and self._safe_local_path(rel_hint) is not None):
+            return rel_hint.replace("\\", "/")
         if kind == "thumb":
             return f"cache/thumbs/{ident[:16]}.webp"
         return f"cache/faces/{ident}.webp"
 
     def _local_candidates(self, key: str, rel_path: str = "") -> list[Path]:
         rels: list[str] = []
-        if rel_path:
-            rels.append(rel_path)
         m = _KEY_RE.match(key)
         if m:
             kind, ident = m.group(1), m.group(2)
+            if rel_path and Path(rel_path).parent == Path("cache") / (kind + "s"):
+                rels.append(rel_path)
             if kind == "thumb":
                 rels.append(f"cache/thumbs/{ident[:16]}.webp")
                 if len(ident) > 16:
@@ -201,9 +202,9 @@ class MediaStore:
 
             root = self.index_share / "v3"
             try:
-                stamp = (root / "manifest.json").stat().st_mtime_ns
+                mf_st = (root / "manifest.json").stat()
                 with _index_lock:
-                    meta = _pack_index(root, stamp).get(key)
+                    meta = _pack_index(root, mf_st.st_size, mf_st.st_mtime_ns).get(key)
                 if meta:
                     data = read_from_pack(root / "packs", meta)
                     sha = meta["sha256"]
@@ -280,11 +281,21 @@ class MediaStore:
         for local in self._local_candidates(key, rel_path):
             try:
                 st = local.stat(follow_symlinks=False)
-                if stat.S_ISREG(st.st_mode) and not getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                if (
+                    stat.S_ISREG(st.st_mode)
+                    and not getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    and 0 < st.st_size <= _MAX_WEBP
+                ):
                     return True
             except OSError:
                 continue
-        return self.db.fetchone("SELECT 1 FROM catalog_media WHERE key=? LIMIT 1", (key,)) is not None
+        return (
+            self.db.fetchone(
+                "SELECT 1 FROM catalog_media WHERE key=? AND (byte_size IS NULL OR (byte_size > 0 AND byte_size <= ?)) LIMIT 1",
+                (key, _MAX_WEBP),
+            )
+            is not None
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {"library_dir": str(self.library_dir), "index_share": str(self.index_share or "")}

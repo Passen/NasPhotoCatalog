@@ -147,3 +147,91 @@ def test_supervisor(tmp_path):
         finally:
             if host.poll() is None:
                 host.kill()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Win32 Job Object")
+@pytest.mark.parametrize("code", [0, 1, 42])
+def test_supervisor_propagates_exit_codes(code):
+    root = Path(__file__).resolve().parents[2]
+    exe = root / "desktop/supervisor/BackendHost.exe"
+    res = subprocess.run(
+        [exe, "--parent-pid", str(os.getpid()), "--cwd", root, "--",
+         sys.executable, "-c", f"import sys; sys.exit({code})"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert res.returncode == code, res.stderr
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Win32 Job Object")
+def test_supervisor_kills_child_when_parent_exits_abruptly():
+    root = Path(__file__).resolve().parents[2]
+    exe = root / "desktop/supervisor/BackendHost.exe"
+    kernel = ctypes.windll.kernel32
+    kernel.OpenProcess.restype = ctypes.c_void_p
+
+    parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    host = None
+    child_handle = None
+    try:
+        host = subprocess.Popen(
+            [exe, "--parent-pid", str(parent.pid), "--cwd", root, "--",
+             sys.executable, "-c", "import os, time; print(os.getpid(), flush=True); time.sleep(60)"],
+            cwd=root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf8",
+        )
+        with ThreadPoolExecutor(1) as pool:
+            line = pool.submit(host.stdout.readline).result(timeout=15).strip()
+        assert line.isdigit(), f"unexpected child pid output: {line!r}"
+        child_pid = int(line)
+        child_handle = ctypes.c_void_p(kernel.OpenProcess(0x101000, False, child_pid))
+        assert child_handle.value
+        # Child must still be running before parent dies (WAIT_TIMEOUT = 258).
+        assert kernel.WaitForSingleObject(child_handle, 0) == 258
+
+        # Abruptly kill the watched parent process.
+        parent.kill()
+        parent.wait(timeout=5)
+
+        # BackendHost gives a 1.5s grace period then kills the Job Object tree and exits.
+        assert host.wait(timeout=8) == 0
+        assert kernel.WaitForSingleObject(child_handle, 3000) == 0
+    finally:
+        if child_handle and child_handle.value:
+            kernel.CloseHandle(child_handle)
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=5)
+        if host is not None and host.poll() is None:
+            host.kill()
+            host.wait(timeout=5)
+
+
+def test_desktop_backend_reports_corrupted_config(tmp_path):
+    root = Path(__file__).resolve().parents[2]
+    bad_cfg = tmp_path / "config.json"
+    bad_cfg.write_text("{not valid json", encoding="utf-8")
+    token = secrets.token_hex(32)
+    env = dict(os.environ, NAS_CATALOG_CONFIG=str(bad_cfg), NAS_CATALOG_PORT="0")
+    res = subprocess.run(
+        [sys.executable, "-B", "-X", "utf8", "scripts/desktop_backend.py", "--desktop-token-stdin"],
+        cwd=root,
+        env=env,
+        input=token + "\n",
+        capture_output=True,
+        text=True,
+        encoding="utf8",
+        timeout=30,
+    )
+    assert res.returncode == 1, res.stderr
+    lines = [ln for ln in res.stdout.splitlines() if ln.strip()]
+    assert lines, f"expected JSON error line on stdout, stderr={res.stderr!r}"
+    payload = json.loads(lines[-1])
+    assert payload["ready"] is False
+    assert payload.get("error") and "无法读取配置" in payload["error"]
+    assert "Traceback" in res.stderr or "ValueError" in res.stderr

@@ -234,6 +234,7 @@ export interface BackgroundFacesPage {
 
 export interface ToastAction {
   label: string
+  undo?: boolean
   onClick: () => void | Promise<void>
 }
 

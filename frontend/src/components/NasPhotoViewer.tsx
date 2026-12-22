@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react'
 import { Check, CheckSquare, ChevronLeft, ChevronRight, Copy, FolderOpen, Loader2, Share, Users, UserX, X } from 'lucide-react'
-import { api } from '../api'
-import type { FaceBox, PersonOut, PhotoSummary } from '../types'
+import { api, reviewFailure, undoFaceAction } from '../api'
+import type { FaceBox, PersonOut, PhotoSummary, ToastAction } from '../types'
 
 interface NasPhotoViewerProps {
   photos: PhotoSummary[]
@@ -11,6 +11,7 @@ interface NasPhotoViewerProps {
   onLoadMore?: () => Promise<void>
   publisher: boolean
   readOnly: boolean
+  exportDisabled?: boolean
   persons: PersonOut[]
   suspended: boolean
   isSelected?: boolean
@@ -21,7 +22,7 @@ interface NasPhotoViewerProps {
   onExport: (photo: PhotoSummary) => void
   onPhotoUpdated: (photo: PhotoSummary) => void
   onRefreshPeople: () => Promise<void>
-  onToast: (msg: string, action?: { label: string; onClick: () => void | Promise<void> }) => void
+  onToast: (msg: string, action?: ToastAction) => void
 }
 
 export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
@@ -32,6 +33,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
   onLoadMore,
   publisher,
   readOnly,
+  exportDisabled = false,
   persons,
   suspended,
   isSelected = false,
@@ -50,6 +52,9 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
   const [showFaces, setShowFaces] = useState(publisher)
   const [showBgFaces, setShowBgFaces] = useState(false)
   const [bgLoadedFaces, setBgLoadedFaces] = useState<FaceBox[] | null>(null)
+  const currentView = useRef({ id: photo?.id, showBgFaces })
+  currentView.current = { id: photo?.id, showBgFaces }
+  const bgReqSeqRef = useRef(0)
   const [loadingBg, setLoadingBg] = useState(false)
   const [nameInputs, setNameInputs] = useState<Record<string, string>>({})
   const [busyFace, setBusyFace] = useState('')
@@ -83,23 +88,26 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
 
   useEffect(() => {
     if (!photo || !publisher || !showBgFaces) {
+      bgReqSeqRef.current++
       setBgLoadedFaces(null)
       setLoadingBg(false)
       return
     }
-    let cancelled = false
+    const seq = ++bgReqSeqRef.current
     setLoadingBg(true)
     api.getPhoto(photo.id, true)
       .then((res) => {
-        if (!cancelled) setBgLoadedFaces(res.faces ?? [])
+        if (seq === bgReqSeqRef.current && currentView.current.id === photo.id && currentView.current.showBgFaces) {
+          setBgLoadedFaces(res.faces ?? [])
+        }
       })
       .catch((e: any) => {
-        if (!cancelled) onToast(e.message || '加载路人人脸失败')
+        if (seq === bgReqSeqRef.current) onToast(e.message || '加载路人人脸失败')
       })
       .finally(() => {
-        if (!cancelled) setLoadingBg(false)
+        if (seq === bgReqSeqRef.current) setLoadingBg(false)
       })
-    return () => { cancelled = true }
+    return () => { bgReqSeqRef.current++ }
   }, [photo?.id, publisher, showBgFaces, onToast])
 
   useEffect(() => {
@@ -143,25 +151,29 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
   }, [focusedFaceId, showFaces])
 
   const [advancing, setAdvancing] = useState(false)
+  const pendingStepRef = React.useRef<number | null>(null)
+  const stepTo = React.useCallback((nextIndex: number) => {
+    pendingStepRef.current = null
+    onChangeIndex(nextIndex)
+  }, [onChangeIndex])
   const stepNext = React.useCallback(async () => {
     if (index < photos.length - 1) {
-      onChangeIndex(index + 1)
+      stepTo(index + 1)
       return
     }
     if (!hasMore || !onLoadMore || advancing) return
     setAdvancing(true)
     const prevLen = photos.length
+    pendingStepRef.current = prevLen
     try {
       await onLoadMore()
-      // Effect below advances automatically once photos.length grows
-      pendingStepRef.current = prevLen
     } catch (e: any) {
+      pendingStepRef.current = null
       onToast(e.message || '加载下一页失败')
     } finally {
       setAdvancing(false)
     }
-  }, [index, photos.length, hasMore, onLoadMore, advancing, onChangeIndex, onToast])
-  const pendingStepRef = React.useRef<number | null>(null)
+  }, [index, photos.length, hasMore, onLoadMore, advancing, stepTo, onToast])
   useEffect(() => {
     if (pendingStepRef.current !== null && photos.length > pendingStepRef.current) {
       const target = pendingStepRef.current
@@ -173,13 +185,15 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
   useEffect(() => {
     if (suspended) return
     const onKey = (e: KeyboardEvent) => {
+      if (document.querySelector('dialog[open]')) return
       const target = e.target as HTMLElement | null
       const tag = target?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target?.isContentEditable) return
       if (e.key === 'Escape') {
+        pendingStepRef.current = null
         onClose()
       } else if (e.key === 'ArrowLeft' && index > 0) {
-        onChangeIndex(index - 1)
+        stepTo(index - 1)
       } else if (e.key === 'ArrowRight' && (index < photos.length - 1 || hasMore)) {
         void stepNext()
       } else if (e.key === '+' || e.key === '=') {
@@ -207,77 +221,50 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [suspended, index, photos.length, hasMore, stepNext, onChangeIndex, onClose, onToggleSelect, photo])
+  }, [suspended, index, photos.length, hasMore, stepTo, stepNext, onClose, onToggleSelect, photo])
 
   if (!photo) return null
 
   const refreshCurrent = async () => {
-    const updated = await api.getPhoto(photo.id, showBgFaces)
-    if (showBgFaces) {
-      setBgLoadedFaces(updated.faces ?? [])
-      onPhotoUpdated({ ...updated, faces: (updated.faces ?? []).filter((f) => !f.is_background) })
-    } else {
-      setBgLoadedFaces(null)
-      onPhotoUpdated(updated)
+    const photoId = photo.id
+    const wantBg = currentView.current.id === photoId && currentView.current.showBgFaces
+    const seq = ++bgReqSeqRef.current
+    const updated = await api.getPhoto(photoId, wantBg)
+    if (currentView.current.id === photoId && seq === bgReqSeqRef.current) {
+      setBgLoadedFaces(currentView.current.showBgFaces && wantBg ? (updated.faces ?? []) : null)
+      setLoadingBg(false)
     }
+    onPhotoUpdated({ ...updated, faces: (updated.faces ?? []).filter((f) => !f.is_background) })
     await onRefreshPeople()
   }
 
-  const background = async (id: string, restoring = false) => {
+  const editFace = async (face: FaceBox, action: () => ReturnType<typeof api.assignFace>, message: string) => {
     if (busyFace || readOnly) return
-    setBusyFace(id)
+    setBusyFace(face.id)
     try {
-      await api.toggleFaceBackground(id, true)
+      const edit = await action()
       await refreshCurrent()
-      if (restoring) {
-        onToast('已恢复为前景人脸')
-      } else {
-        onToast('已将该人脸标为路人', {
-          label: '撤销',
-          onClick: async () => {
-            await api.toggleFaceBackground(id, true)
-            await refreshCurrent()
-            onToast('已撤销路人标记')
-          },
-        })
-      }
+      setNameInputs(prev => ({ ...prev, [face.id]: '' }))
+      onToast(message, undoFaceAction(edit, refreshCurrent))
     } catch (e: any) {
-      onToast(e.message)
+      onToast(await reviewFailure(e, refreshCurrent))
     } finally {
       setBusyFace('')
     }
   }
 
-  const assignFace = async (face: FaceBox, suggestion = false) => {
-    if (busyFace || readOnly) return
+  const background = (face: FaceBox) => editFace(face, () => api.toggleFaceBackground(face),
+    face.is_background ? '已恢复为前景人脸' : '已将该人脸标为路人')
+
+  const assignFace = (face: FaceBox, suggestion = false) => {
     const name = suggestion ? face.suggested_person_name : (nameInputs[face.id] ?? face.person_name ?? face.suggested_person_name ?? '').trim()
     if (!name) return onToast('请输入或选择姓名')
-    setBusyFace(face.id)
-    try {
-      await api.assignFace(face.id, { ...(suggestion && face.suggested_person_id ? { person_id: face.suggested_person_id } : { person_name: name }), async_retrain: true })
-      await refreshCurrent()
-      setNameInputs((prev) => ({ ...prev, [face.id]: '' }))
-      onToast(`已归类为「${name}」`)
-    } catch (e: any) {
-      onToast(e.message)
-    } finally {
-      setBusyFace('')
-    }
+    return editFace(face, () => api.assignFace(face, suggestion && face.suggested_person_id
+      ? { person_id: face.suggested_person_id } : { person_name: name }), `已归类为「${name}」`)
   }
 
-  const rejectFace = async (face: FaceBox) => {
-    if (busyFace || readOnly) return
-    setBusyFace(face.id)
-    try {
-      await api.rejectFace(face.id, face.person_id || face.suggested_person_id || undefined, true)
-      await refreshCurrent()
-      onToast('已剔除该人物关联')
-    } catch (e: any) {
-      onToast(e.message)
-    } finally {
-      setBusyFace('')
-    }
-  }
+  const rejectFace = (face: FaceBox) => editFace(face,
+    () => api.rejectFace(face, face.person_id || face.suggested_person_id || undefined), '已剔除该人物关联')
 
   const allFaces = showBgFaces && bgLoadedFaces ? bgLoadedFaces : (photo.faces ?? [])
   const fgFaces = allFaces.filter((f) => !f.is_background)
@@ -353,7 +340,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
         <button className="control secondary" onClick={() => onReveal(photo)} title="在文件夹中定位并选中原图">
           <FolderOpen size={15} /> 定位原图
         </button>
-        <button className="control primary" onClick={() => onExport(photo)}>
+        <button className="control primary" disabled={exportDisabled} onClick={() => onExport(photo)}>
           <Share size={15} /> 导出本张
         </button>
         {publisher && (
@@ -381,7 +368,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
             <button
               className="step-photo"
               style={{ left: 16 }}
-              onClick={() => onChangeIndex(index - 1)}
+              onClick={() => stepTo(index - 1)}
               aria-label="上一张"
             >
               <ChevronLeft size={19} />
@@ -431,6 +418,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
                 className="face-box"
                 data-active={hover === f.id || focusedFaceId === f.id}
                 title={f.person_name || (f.suggested_person_name ? `建议：${f.suggested_person_name}` : '点击标注此人脸')}
+                onPointerDown={(e) => e.stopPropagation()}
                 onMouseEnter={() => setHover(f.id)}
                 onMouseLeave={() => setHover('')}
                 onClick={(e) => {
@@ -449,6 +437,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
                 className="face-box is-bg"
                 data-active={hover === f.id || focusedFaceId === f.id}
                 title="已隐藏路人（点击定位）"
+                onPointerDown={(e) => e.stopPropagation()}
                 onMouseEnter={() => setHover(f.id)}
                 onMouseLeave={() => setHover('')}
                 onClick={(e) => {
@@ -526,7 +515,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
                     >
                       <div className="flex items-center gap-2.5">
                         {f.crop_url ? (
-                          <img src={f.crop_url} alt="" className="w-12 h-12 rounded-full object-cover shrink-0 bg-gray-100" />
+                          <img src={f.crop_url} alt="" loading="lazy" decoding="async" className="w-12 h-12 rounded-full object-cover shrink-0 bg-gray-100" />
                         ) : (
                           <div className="w-12 h-12 rounded-full bg-gray-100 shrink-0" />
                         )}
@@ -553,7 +542,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
                       </div>
                       <div className="c-tools">
                         {f.suggested_person_name && <button disabled={readOnly || !!busyFace} onClick={() => assignFace(f, true)}>确认建议</button>}
-                        <button disabled={readOnly || !!busyFace} onClick={() => background(f.id)}>标为路人</button>
+                        <button disabled={readOnly || !!busyFace} onClick={() => background(f)}>标为路人</button>
                       </div>
                       <div className="flex gap-1.5 mt-2">
                         <input
@@ -562,12 +551,12 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
                           list="nas-viewer-persons"
                           value={val}
                           onChange={(e) => setNameInputs((prev) => ({ ...prev, [f.id]: e.target.value }))}
-                          onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void assignFace(f) }}
+                          onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && val.trim()) void assignFace(f) }}
                           placeholder={f.person_name ? '修改姓名…' : '输入或选择姓名…'}
                           className="flex-1 min-w-0 px-2.5 py-1 text-xs border border-gray-200 rounded-lg bg-white"
                         />
                         <button
-                          disabled={readOnly || !!busyFace}
+                          disabled={readOnly || !!busyFace || !val.trim()}
                           onClick={() => assignFace(f)}
                           className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium flex items-center gap-1 shrink-0"
                         >
@@ -590,7 +579,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
                         onMouseLeave={() => setHover('')}
                       >
                         {f.crop_url ? (
-                          <img src={f.crop_url} alt="" className="w-10 h-10 rounded-full object-cover shrink-0 bg-gray-100 opacity-80" />
+                          <img src={f.crop_url} alt="" loading="lazy" decoding="async" className="w-10 h-10 rounded-full object-cover shrink-0 bg-gray-100 opacity-80" />
                         ) : (
                           <div className="w-10 h-10 rounded-full bg-gray-100 shrink-0" />
                         )}
@@ -598,7 +587,7 @@ export const NasPhotoViewer: React.FC<NasPhotoViewerProps> = ({
                         <button
                           type="button"
                           disabled={readOnly || !!busyFace}
-                          onClick={() => void background(f.id, true)}
+                          onClick={() => void background(f)}
                           className="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-medium shrink-0"
                         >
                           恢复前景

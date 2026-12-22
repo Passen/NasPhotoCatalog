@@ -32,7 +32,7 @@ echo 初始化完成。请运行 start.bat
 goto done
 
 :reader_ready
-echo 查阅端初始化完成。请运行 start-reader.bat
+echo 轻量零模型环境初始化完成。可运行 start-reader.bat 进入只读查阅模式，或运行 start.bat 进入零模型可编辑工作站。
 goto done
 
 :failed

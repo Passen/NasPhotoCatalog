@@ -579,3 +579,139 @@ button svg { pointer-events: none; }
 .sheet > .issue-sheet { width:min(900px,calc(100vw - 40px)); }
 .issue-sheet header { border-bottom:1px solid var(--line); }
 .issue-sheet .review-tabs input { flex:1; min-width:170px; }
+
+/* Person category folders in sidebar */
+.person-folders { list-style: none; margin: 0; padding: 0; }
+.person-folders > li { margin-bottom: 2px; }
+.person-folder {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 9px;
+  padding-right: 2px;
+  transition: background-color 140ms, outline-color 140ms;
+}
+.person-folder.drop-target {
+  background: #e6f0ff;
+  outline: 1.5px dashed var(--accent);
+  outline-offset: -1.5px;
+}
+.rail-people .rail-list button.folder-caption {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 8px 0 6px;
+  margin: 0;
+  border-radius: 8px;
+  font-size: 13.5px;
+  font-weight: 520;
+  color: #363a42;
+}
+.rail-people .rail-list button.folder-caption .fold-arrow {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: #7c8490;
+}
+.rail-people .rail-list button.folder-caption svg:not(.fold-arrow) {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: #398de2;
+}
+.rail-people .rail-list button.folder-caption small {
+  flex: none;
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--faint);
+}
+.rail-people .rail-list button.folder-pick,
+.rail-people .rail-list button.person-move {
+  width: 28px;
+  height: 28px;
+  flex: 0 0 28px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  margin: 0;
+  gap: 0;
+  border-radius: 7px;
+  color: var(--secondary);
+}
+.rail-people .rail-list button.folder-pick svg,
+.rail-people .rail-list button.person-move svg {
+  width: 15px;
+  height: 15px;
+  color: currentColor;
+}
+.rail-people .rail-list button.folder-pick:hover:not(:disabled),
+.rail-people .rail-list button.person-move:hover:not(:disabled) {
+  background: #dfe7f5;
+  color: var(--accent);
+}
+.rail-people .rail-list button.folder-pick[aria-pressed="true"] {
+  background: #d6e7ff;
+  color: #075fc5;
+}
+.person-leaf {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 16px;
+  padding-right: 2px;
+}
+.rail-people .rail-list button.person-row {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  height: 40px;
+  padding: 0 10px 0 8px;
+  gap: 9px;
+  margin: 1px 0;
+}
+.rail-people .rail-list button.person-row small {
+  flex: none;
+  margin-left: auto;
+}
+.rail-people .rail-list button.person-move {
+  color: var(--faint);
+  opacity: 0.68;
+}
+.person-leaf:is(:hover, :focus-within) button.person-move {
+  opacity: 1;
+}
+@media (hover: none) {
+  .rail-people .rail-list button.person-move { opacity: 1; }
+}
+.folder-dialog input {
+  padding: 7px 11px;
+}
+.category-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin: 12px 0 16px;
+}
+.category-options button {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 480;
+  background: var(--soft);
+  color: var(--ink);
+  border: 1px solid #dfe3e8;
+}
+.category-options button:hover {
+  background: #e6eaef;
+}
+.category-options button[aria-pressed="true"] {
+  background: var(--wash);
+  color: #075fc5;
+  border-color: #9ec5f8;
+  font-weight: 560;
+}

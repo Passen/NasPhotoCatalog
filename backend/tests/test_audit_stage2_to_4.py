@@ -263,3 +263,84 @@ def test_timeline_and_passerby_recovery(client, album):
     client.post("/api/people/faces/one/toggle-background", json={"async_retrain": False}).raise_for_status()
     bg2 = client.get("/api/people/background").raise_for_status().json()
     assert not any(item["id"] == "one" for item in bg2["items"])
+
+
+def test_role_tag_filter_and_person_expected_role_tag_concurrency(client, tmp_path):
+    root = configure(client, tmp_path)
+    image_file(root / "p1.jpg", seed=1)
+    image_file(root / "p2.jpg", seed=2)
+    image_file(root / "p3.jpg", seed=3)
+    image_file(root / "p4.jpg", seed=4)
+    scan(client, root)
+    db = runtime.db
+    by_name = {r["file_name"]: r["id"] for r in db.fetchall("SELECT id, file_name FROM visible_photos")}
+    db.execute("UPDATE photos SET captured_at='2026-01-10T10:00:00' WHERE id=?", (by_name["p1.jpg"],))
+    db.execute("UPDATE photos SET captured_at='2026-02-10T10:00:00' WHERE id=?", (by_name["p2.jpg"],))
+    db.execute("UPDATE photos SET captured_at='2026-03-10T10:00:00' WHERE id=?", (by_name["p3.jpg"],))
+    db.execute("UPDATE photos SET captured_at='2026-04-10T10:00:00' WHERE id=?", (by_name["p4.jpg"],))
+
+    leader = db.get_or_create_person("陈校长", "校领导")
+    untagged = db.get_or_create_person("林同学", "")
+    teacher = db.get_or_create_person("周老师", "教师")
+
+    db.insert_faces(by_name["p1.jpg"], [dict(id="f1", x=.1, y=.1, w=.2, h=.2, person_id=leader["id"], assignment_source="manual")])
+    db.insert_faces(by_name["p2.jpg"], [dict(id="f2", x=.1, y=.1, w=.2, h=.2, person_id=untagged["id"], assignment_source="manual")])
+    # p3 has leader ONLY as background and teacher as foreground -> must NOT match role_tag=校领导!
+    db.insert_faces(by_name["p3.jpg"], [
+        dict(id="f3a", x=.1, y=.1, w=.2, h=.2, person_id=leader["id"], is_background=True),
+        dict(id="f3b", x=.5, y=.1, w=.2, h=.2, person_id=teacher["id"], assignment_source="manual"),
+    ])
+    # p4 has unassigned foreground face only -> must NOT match __uncategorized__!
+    db.insert_faces(by_name["p4.jpg"], [dict(id="f4", x=.1, y=.1, w=.2, h=.2, assignment_source="unassigned")])
+
+    r_leader = client.get("/api/photos", params={"role_tag": "校领导"}).raise_for_status().json()
+    assert [i["file_name"] for i in r_leader["items"]] == ["p1.jpg"] and r_leader["total"] == 1
+
+    r_uncat = client.get("/api/photos", params={"role_tag": "__uncategorized__"}).raise_for_status().json()
+    assert [i["file_name"] for i in r_uncat["items"]] == ["p2.jpg"] and r_uncat["total"] == 1
+
+    tl_leader = client.get("/api/photos/timeline", params={"role_tag": "校领导"}).raise_for_status().json()
+    assert tl_leader["years"][0]["count"] == 1 and tl_leader["years"][0]["months"][0]["ym"] == "2026-01"
+    tl_uncat = client.get("/api/photos/timeline", params={"role_tag": "__uncategorized__"}).raise_for_status().json()
+    assert tl_uncat["years"][0]["count"] == 1 and tl_uncat["years"][0]["months"][0]["ym"] == "2026-02"
+
+    out_dir = tmp_path / "exp"
+    out_dir.mkdir()
+    est_leader = client.post("/api/photos/export/estimate", json={"output_dir": str(out_dir), "role_tag": "校领导"}).raise_for_status().json()
+    est_uncat = client.post("/api/photos/export/estimate", json={"output_dir": str(out_dir), "role_tag": "__uncategorized__"}).raise_for_status().json()
+    assert est_leader["photo_count"] == 1 and est_uncat["photo_count"] == 1
+
+    # Malformed dates rejected with 400 on export estimate and export start
+    assert client.post("/api/photos/export/estimate", json={"output_dir": str(out_dir), "date_from": "not-a-date"}).status_code == 400
+    assert client.post("/api/photos/export", json={"output_dir": str(out_dir), "date_to": "2026-02-31"}).status_code == 400
+
+    # Optimistic expected_role_tag concurrency check on PATCH /api/people/{id}
+    stale = client.patch(f"/api/people/{leader['id']}", json={"role_tag": "教研员", "expected_role_tag": "教师"})
+    assert stale.status_code == 409 and "分类已变化" in stale.json()["detail"]
+    ok = client.patch(f"/api/people/{leader['id']}", json={"role_tag": "教研员", "expected_role_tag": "校领导"})
+    assert ok.status_code == 200 and ok.json()["role_tag"] == "教研员"
+
+    # Parameter bounds on faces/pending/dismiss
+    assert client.get(f"/api/people/{leader['id']}/faces", params={"limit": 0}).status_code == 422
+    assert client.get(f"/api/people/{leader['id']}/faces", params={"limit": 2001}).status_code == 422
+    assert client.get("/api/people/pending", params={"limit": 2001}).status_code == 422
+    assert client.post("/api/people/clusters/dismiss", json={"cluster_ids": list(range(501))}).status_code == 422
+
+
+def test_default_config_path_honors_nas_catalog_readonly_env():
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    env = {k: v for k, v in os.environ.items() if k not in ("NAS_CATALOG_CONFIG", "AUTOSELECTZP_CONFIG", "NAS_CATALOG_READER", "AUTOSELECTZP_READER")}
+    env["NAS_CATALOG_READONLY"] = "1"
+    env["PYTHONPATH"] = str(root / "backend")
+    code = (
+        "import os; "
+        "orig = os.replace; "
+        "os.replace = lambda s, d: None if str(d).endswith('reader.json') else orig(s, d); "
+        "from app import config; "
+        "print(config.DEFAULT_CONFIG_PATH.name)"
+    )
+    res = subprocess.run([sys.executable, "-B", "-c", code], cwd=root, env=env, capture_output=True, text=True, check=True, timeout=20)
+    assert res.stdout.strip() == "reader.json"

@@ -125,6 +125,18 @@
   - `desktop/main.js` 去除硬编码开发机路径、改为异步 2 MB 轮转日志、新增输入框右键复制粘贴菜单与 `Ctrl + +/-/0` 缩放、关闭卡顿提供「最小化到托盘 / 强制停止并退出 / 取消」三选一并延长安全退出窗口至 10s（`desktop_backend.py` 延长至 8s 并先统一取消后台任务）；`folder_picker.py` 增强辅助置顶窗口定位；同步更新 `README.md` 与 `build_desktop.py` 说明。
 - **验证**：`pytest` **130/130 通过**（含新增 `test_perf_ux_fixes.py` 10 项）、`tsc --noEmit` & Vite 构建 0 错误、Playwright `nas.cjs` 6/6 通过、`build_reader.py --dry-run` 与 Electron `--smoke-test` 通过。
 
+### 里程碑 8 · 桌面壳 / 看门狗 / 启动脚本 / 打包与文档稳定性加固（2026-12-22）
+- **P0-4 看门狗退出码透传（`desktop/supervisor/BackendHost.cs` & `BackendHost.exe`）**：改用 Win32 `GetExitCodeProcess(pi.hProcess, out childExitCode)` 精确透传子进程退出码（获取失败返回 `1`，彻底修复原先 `Process.GetProcessById` 吞掉非零退出码为 `0` 的缺陷），以 `.NET 4.0 /target:winexe` 重编译并实测 `sys.exit(42)` → `42`、`sys.exit(1)` → `1`、`sys.exit(0)` → `0` 及父进程异常退出后 Job Object 清理子进程。
+- **P0-5 & P1-3 桌面壳与后端启停加固（`desktop/main.js`、`scripts/desktop_backend.py`、`scripts/launch.py`）**：
+  - `desktop/main.js`：新增 `started` / `shutdownRequested` 状态机；启动期不再因 `host.once('exit')` 误报运行期崩溃，改在 `host.once('close')` 排空 stdout 后再结算启动失败并关闭 `readline`（确保 `.npc-workspace.lock` 冲突与配置错误准确展示）；关停 10s 超时在常规与 `--smoke-test` 模式均抛出 `本地引擎停止超时`（进入三选一安全对话框而非静默硬杀）；判空保护 `splash.destroy()`、补齐启动期关闭 `splash`/`before-quit`/`window-all-closed` 的优雅关停等待；新增 `render-process-gone` 恢复提示；尊重外部显式 `NAS_CATALOG_CONFIG`；`--smoke-test` 额外校验 `#root` 挂载与 `did-fail-load`，退出后自动清理隔离临时目录 `nas-smoke-*`。
+  - `scripts/desktop_backend.py`：统一捕获端口绑定、应用导入、配置解析与数据库初始化异常，完整 traceback 写 `stderr` 并向 `stdout` 输出 `{"ready": false, "error": ...}` 后返回 `1`；`finally` 阶段同时等待 `sync` / `catalog` 传输与 `face_learner_scheduler` 空闲，仅在全部后台工作安全停止后于 `runtime._lock` 下执行 `checkpoint_passive()` 与 `close()`。
+  - `scripts/launch.py`：兼容 `NAS_CATALOG_READONLY=1` 选择只读端口（`NAS_CATALOG_READER_PORT` / `8765`），并补齐优雅停机与 SQLite 检查点关闭流程。
+- **P1-5 打包、启动脚本与运维工具说明**：
+  - `desktop/package-win.cjs` 自动检测并调用 `.NET 4.0 csc.exe` 编译缺失或过期的 `BackendHost.cs`，为 `LOCALAPPDATA` 增加 `os.tmpdir()` 回退，并将 `package-win.cjs` 与 `package-lock.json` 排除出 `app.asar`。
+  - `scripts/build_desktop.py` 移除硬编码开发机 Python 路径，默认强制提供有效嵌入式 Python（支持 `--allow-no-python` 显式放行），强校验 `--models-dir` 存在且含 `.onnx` 文件，对齐 `.gitignore` / `build_reader.py` 禁用项（含 `.venv`/`.test-tmp`/`.env*`/`config.*.json`/`.npc-workspace.lock`/`*.sqlite*`/`*.pem`/`*.key`/`*.tmp`/`*.part`），拒绝符号链接，校验 `frontend/dist/index.html` 引用资源存在，并自动打包 `LICENSE`。
+  - `scripts/build_reader.py` 扩展 `--dry-run` 关键文件哨兵校验（新增 `scripts/launch.py`、`start-reader.bat`、`deferred_faces.py`、`review_actions.py`、`sync/{engine,recovery,maintenance}.py`）。
+  - 更新 `start.bat`（标题改为「工作站」并支持 `python\python.exe` 回退）、`setup.bat`（`--reader-only` 提示覆盖只读与零模型工作站）、`config.example.json`（`catalog_role: "workspace"`）、`README.md`（补充 `.npc-workspace.lock` 单进程工作库锁、`--smoke-test` 隔离临时库与离线 16 KiB 数据页整理工具 `scripts/repack_library.py` 说明）。
+
 ---
 
 ## 五、全量实测基准与验证汇总（2026-12-21）
@@ -149,10 +161,13 @@
 
 ### 2. 自动化回归与真机桌面自检
 
-- `pytest -q backend\tests`：**120 / 120 通过**（含 `test_p0_sync_consistency.py` 9 项 P0 同步回归、`test_audit_stage2_to_4.py` 10 项只读/隐私/进度/流式快照/局部扫描/缓存/导出估算回归，以及全部既有测试）。
-- `npx tsc --noEmit` & `npm run build`：0 错误，已更新 `frontend/dist`。
-- Playwright E2E `frontend/tests/nas.cjs`：**6 / 6 通过**（覆盖统一双向同步、新电脑免重扫引导、分层待命名、问题原片清单、多目录与 10,000 张虚拟网格）。
-- **生产目录原地升级与 Win10 IoT LTSC 真机自检**：`D:\NasPhotoCatalog-Publisher-win64\NasPhotoCatalog-Publisher\NasPhotoCatalog.exe --smoke-test` **退出码 0（6.11 s，零重扫打开 130,866 张生产库，WAL 0.00 MB）**；全模型便携安装包 `D:\Agy-Work\Release\NasPhotoCatalog-Desktop-Full-win64.rar`（408.1 MB）通过 `Rar.exe t` 完整性校验与独立解压实启自检（退出码 0，6.12 s）。
+- 后端自动化测试：里程碑 8 全量回归 **241 / 241 通过**（0 失败；含 `test_face_review`、`test_workspace_review`、`test_sync_delta_streaming`、`test_sync_recovery`、`test_sync_maintenance`、`test_incremental_learning`、`test_p0_sync_consistency`、`test_phase_d1_unified` 看门狗退出码透传 `0`/`1`/`42` 与 Job Object 清理等全部用例），`scripts/build_reader.py --dry-run` **43 项应用与脚本清单通过**，`desktop/main.js` 与 `desktop/package-win.cjs` 通过 `node --check`。
+- `npx tsc --noEmit` & `npm run build`：0 错误，Vite 1,586 模块，已更新 `frontend/dist`。
+- Playwright E2E `frontend/tests/nas.cjs`：**9 / 9 通过**（覆盖统一双向同步、新电脑免重扫引导、分层待命名、问题原片清单、多目录、双窗口并发 409 刷新、Token 撤销、`PersonFolders` 样式与 `role_tag` 分类筛选、10,000 张虚拟网格）。
+- **工作库锁、离线 16 KiB 页整理与真机自检**：
+  - 本地工作区统一通过 `.npc-workspace.lock` OS 级独占锁防止桌面版与 `start.bat` 并发打开同一 SQLite 数据库。
+  - `scripts/repack_library.py` 支持对完整关闭后的离线本地备份制作 16 KiB 数据页副本并自动校验 `integrity_check` / `foreign_key_check` / 全表行数 / 人脸特征 SHA-256（原库零修改）。
+  - `NasPhotoCatalog.exe --smoke-test` 默认使用自动创建的隔离临时目录与临时库（`nas-smoke-*`，不触碰正式 `library_data/` 或 `config.json`），验证标题、`#root` 渲染挂载与 `desktop_mode` 后自动清理临时目录（此前在生产便携目录与独立解压 RAR 包中均实测退出码 0、约 6.1 s；130,866 张生产库零重扫打开与 WAL 0.00 MB 由生产启动实测验证）。
 
 ---
 

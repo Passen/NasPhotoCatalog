@@ -21,6 +21,7 @@ with tempfile.TemporaryDirectory(prefix='npc-ui-') as d:
     (root / 'day').mkdir(parents=True)
     cfg.write_text(json.dumps({
         'library_dir': str(tmp / 'lib'),
+        'models_dir': str(tmp / 'empty-weights'),
         'catalog_role': 'workspace',
         'photo_root': str(tmp / 'other'),
         'index_share': str(tmp / 'other' / '_NasPhotoCatalog'),
@@ -277,8 +278,49 @@ async function run() {
     await viewer.locator('input').fill('周老师')
     await viewer.getByRole('button', { name: '保存', exact: true }).click()
     await page.locator('.rail-people').getByText('周老师').waitFor()
+    const other = await browser.newPage({ viewport: { width: 1360, height: 860 } })
+    other.on('pageerror', e => errors.push(e.message))
+    await other.goto(url)
+    await other.locator('.photo-open img[alt="0.jpg"]').click()
+    const otherViewer = other.getByRole('dialog', { name: '原片预览' })
+    await otherViewer.getByText('已确认', { exact: true }).waitFor()
+    const marking = page.waitForResponse(r => r.url().endsWith('/toggle-background'))
+    await viewer.getByRole('button', { name: '标为路人', exact: true }).click()
+    const marked = await marking
+    assert.equal(marked.request().postDataJSON().expected_source, 'manual')
+    assert.equal(marked.request().postDataJSON().expected_background, false)
+    const { undo_token, face_id } = await marked.json()
+    assert.ok(undo_token)
+    await viewer.getByText(/未检测到前景人物/).waitFor()
+    const staleResponse = other.waitForResponse(r => r.url().endsWith('/faces/' + face_id + '/reject'))
+    await otherViewer.getByRole('button', { name: '剔除误判' }).click()
+    assert.equal((await staleResponse).status(), 409)
+    await other.getByText(/已刷新，请核对后再操作/).waitFor()
+    await otherViewer.getByText(/未检测到前景人物/).waitFor()
+    await other.close()
+    console.log('Concurrent review conflict and automatic refresh OK')
+    const restoring = page.waitForResponse(r => r.url().endsWith('/faces/' + face_id + '/undo'))
+    await btn('撤销').click()
+    const restored = await restoring
+    assert.ok(restored.ok())
+    assert.equal(restored.request().postDataJSON().undo_token, undo_token)
+    await viewer.getByText('已确认', { exact: true }).waitFor()
+    await viewer.getByText('周老师', { exact: true }).waitFor()
+    console.log('Viewer optimistic review and token-based undo OK')
     await page.keyboard.press('Escape')
     await viewer.waitFor({ state: 'hidden' })
+
+    const pickBox = await btn('查看分类照片 未分类').boundingBox()
+    assert.ok(pickBox && pickBox.width <= 36 && pickBox.height <= 36)
+    const roleFilterReq = page.waitForResponse((r) => r.url().includes('/api/photos?') && r.url().includes('role_tag=__uncategorized__'))
+    await btn('查看分类照片 未分类').click()
+    const roleFilterRes = await roleFilterReq
+    assert.ok(!roleFilterRes.url().includes('person_ids='))
+    assert.equal((await roleFilterRes.json()).total, 1)
+    await page.locator('.c-tools').getByText('分类：未分类').waitFor()
+    await btn('清除分类筛选').first().click()
+    await page.locator('.c-tools').getByText('分类：未分类').waitFor({ state: 'detached' })
+    console.log('Person category CSS layout and role_tag filter OK')
 
     await btn('＋ 添加文件夹').click()
     await page.getByLabel('子文件夹路径').fill(path.join(multi, '备用'))

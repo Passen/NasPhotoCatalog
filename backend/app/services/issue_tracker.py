@@ -108,12 +108,16 @@ def audit_unindexed_originals(
     if progress_cb:
         progress_cb(0, 0, "正在读取本机已索引清单…")
 
-    indexed_rels: set[str] = set()
-    for r in db._read_conn().execute("SELECT jpg_rel_path, raw_rel_path FROM visible_photos"):
-        if r["jpg_rel_path"]:
-            indexed_rels.add(str(r["jpg_rel_path"]).replace("\\", "/").casefold())
-        if r["raw_rel_path"]:
-            indexed_rels.add(str(r["raw_rel_path"]).replace("\\", "/").casefold())
+    def _load_indexed(conn) -> set[str]:
+        rels: set[str] = set()
+        for r in conn.execute("SELECT jpg_rel_path, raw_rel_path FROM visible_photos"):
+            if r["jpg_rel_path"]:
+                rels.add(str(r["jpg_rel_path"]).replace("\\", "/").casefold())
+            if r["raw_rel_path"]:
+                rels.add(str(r["raw_rel_path"]).replace("\\", "/").casefold())
+        return rels
+
+    indexed_rels = db.read_query(_load_indexed)
 
     if progress_cb:
         progress_cb(0, 0, "正在比对 NAS 原片目录（零重扫）…")

@@ -189,13 +189,18 @@ def purge_photos(conn, db, targets, discard, stamp, commit=""):
         conn.execute("CREATE TEMP TABLE IF NOT EXISTS removed_ids(id TEXT PRIMARY KEY)")
         conn.execute("DELETE FROM removed_ids")
         conn.executemany("INSERT INTO removed_ids VALUES (?)", targets)
-        for table, id_col, col, kind in (
-            ("photos", "id", "thumb_rel_path", "thumbs"),
-            ("faces", "photo_id", "crop_rel_path", "faces"),
+        cand_thumbs: dict[str, Path] = {}
+        cand_crops: dict[str, Path] = {}
+        for table, id_col, col, kind, bucket in (
+            ("photos", "id", "thumb_rel_path", "thumbs", cand_thumbs),
+            ("faces", "photo_id", "crop_rel_path", "faces", cand_crops),
         ):
             for (rel,) in conn.execute(f"SELECT {col} FROM {table} WHERE {id_col} IN (SELECT id FROM removed_ids)"):
                 if rel and Path(rel).parent == Path("cache") / kind and ":" not in rel:
-                    discard.add(Path(rel))
+                    p = Path(rel)
+                    discard.add(p)
+                    bucket[rel] = p
+                    bucket[p.as_posix()] = p
         affected = [r[0] for r in conn.execute(
             "SELECT DISTINCT person_id FROM faces WHERE photo_id IN removed_ids AND person_id IS NOT NULL")]
         conn.execute("DELETE FROM sync_pushed_photos WHERE photo_id IN removed_ids")
@@ -205,11 +210,24 @@ def purge_photos(conn, db, targets, discard, stamp, commit=""):
         conn.execute("DELETE FROM sync_pushed_embeddings WHERE face_id IN (SELECT id FROM faces WHERE photo_id IN removed_ids)")
         conn.execute("DELETE FROM photos WHERE id IN (SELECT id FROM removed_ids)")
         conn.execute("DELETE FROM photo_visual_sigs WHERE photo_id IN (SELECT id FROM removed_ids)")
-        for (rel,) in conn.execute(
-            "SELECT thumb_rel_path FROM photos UNION ALL SELECT crop_rel_path FROM faces"
+        for table, col, bucket in (
+            ("photos", "thumb_rel_path", cand_thumbs),
+            ("faces", "crop_rel_path", cand_crops),
         ):
-            if rel:
-                discard.discard(Path(rel))
+            if not bucket:
+                continue
+            keys = list(bucket.keys())
+            if len(keys) <= 500:
+                ph = ",".join("?" for _ in keys)
+                rows = conn.execute(f"SELECT {col} FROM {table} WHERE {col} IN ({ph})", tuple(keys))
+            else:
+                conn.execute("CREATE TEMP TABLE IF NOT EXISTS removed_rels(rel TEXT PRIMARY KEY)")
+                conn.execute("DELETE FROM removed_rels")
+                conn.executemany("INSERT OR IGNORE INTO removed_rels VALUES (?)", ((k,) for k in keys))
+                rows = conn.execute(f"SELECT {col} FROM {table} WHERE {col} IN (SELECT rel FROM removed_rels)")
+            for (rel,) in rows:
+                if rel:
+                    discard.discard(Path(rel))
         for pid in affected:
             db.refresh_person_cover_in(conn, pid)
         db.cluster_labels.clear()
@@ -224,6 +242,8 @@ def replay_scope(conn, db, payload, discard, stamp, commit):
 
     row = conn.execute("SELECT value FROM nas_state WHERE key='source_scope'").fetchone()
     scope = json.loads(row[0]) if row else {}
+    old_excluded = {f.casefold() for f in scope.get("excluded", [])}
+    old_selected = None if scope.get("selected") is None else {f.casefold() for f in scope.get("selected", [])}
     removed = payload.get("removed")
     if removed:
         folder = normalize(removed)
@@ -241,12 +261,43 @@ def replay_scope(conn, db, payload, discard, stamp, commit):
         if scope.get("selected") is not None:
             scope["selected"] = [v for v in scope["selected"]
                                  if not (v + "/").casefold().startswith(prefix.casefold())]
-    elif not conn.execute("SELECT 1 FROM sync_ops WHERE status='pending' AND operation='folder.scope'").fetchone():
-        for key in ("selected", "excluded"):
-            if key in payload:
-                values = payload[key]
-                scope[key] = None if values is None and key == "selected" else [normalize(v) for v in values]
+    else:
+        has_pending_scope = conn.execute(
+            "SELECT 1 FROM sync_ops WHERE status='pending' AND operation='folder.scope'"
+        ).fetchone()
+        if not has_pending_scope:
+            for key in ("selected", "excluded"):
+                if key in payload:
+                    values = payload[key]
+                    scope[key] = None if values is None and key == "selected" else [normalize(v) for v in values]
+        new_excluded = {f.casefold() for f in scope.get("excluded", [])}
+        new_selected = None if scope.get("selected") is None else {f.casefold() for f in scope.get("selected", [])}
+        restored = bool(payload.get("restored")) or bool(old_excluded - new_excluded) or (
+            old_selected is not None and (new_selected is None or bool(new_selected - old_selected))
+        )
+        if restored:
+            conn.execute("DELETE FROM tombstones WHERE entity_type='photo'")
     save_scope(conn, scope.get("selected"), scope.get("excluded", []))
+
+
+def sync_settings_scope(db, manager) -> list[str] | None:
+    """Align persisted settings.nas_source_folders with db's synced source_scope when applicable."""
+    settings = manager.settings
+    if settings.is_readonly or settings.catalog_role == "reader":
+        return None
+    if db.library_dir.resolve() != settings.active_dir.resolve():
+        return None
+    scope = read_scope(db)
+    if not isinstance(scope, dict) or "selected" not in scope:
+        return None
+    selected = scope.get("selected")
+    desired = list(selected) if isinstance(selected, list) else []
+    if desired != list(settings.nas_source_folders):
+        try:
+            manager.update({"nas_source_folders": desired})
+        except ValueError:
+            return None
+    return desired
 
 
 def change_scope(
@@ -265,11 +316,35 @@ def change_scope(
     removed_count = 0
     try:
         with db.transaction() as conn:
+            old_row = conn.execute("SELECT value FROM nas_state WHERE key='source_scope'").fetchone()
+            old_scope = json.loads(old_row[0]) if old_row else {}
             selected = None if root_mode else updated
+            restored: list[str] = []
+            if not removed:
+                new_excl_cf = {f.casefold() for f in excluded}
+                old_sel = old_scope.get("selected")
+                old_sel_cf = None if old_sel is None else {f.casefold() for f in old_sel}
+                seen_cf: set[str] = set()
+                for f in old_scope.get("excluded", []):
+                    cf = f.casefold()
+                    if cf not in new_excl_cf and cf not in seen_cf:
+                        seen_cf.add(cf)
+                        restored.append(f)
+                if not root_mode and old_sel_cf is not None:
+                    for f in updated:
+                        cf = f.casefold()
+                        if cf not in old_sel_cf and cf not in seen_cf:
+                            seen_cf.add(cf)
+                            restored.append(f)
+                if restored or (old_sel_cf is not None and selected is None):
+                    conn.execute("DELETE FROM tombstones WHERE entity_type='photo'")
             save_scope(conn, selected, excluded)
+            op_payload: dict = {"selected": selected, "excluded": excluded, "removed": removed}
+            if restored:
+                op_payload["restored"] = restored
             db.record_op_in(conn, device_id=settings.device_id, entity_type="folder",
                             entity_id=settings.catalog_id or settings.photo_root, operation="folder.scope",
-                            payload={"selected": selected, "excluded": excluded, "removed": removed})
+                            payload=op_payload)
             if removed or (updated and not settings.nas_source_folders):
                 targets = []
                 for pid, rel in conn.execute("SELECT id,coalesce(nullif(jpg_rel_path,''),raw_rel_path) FROM photos"):

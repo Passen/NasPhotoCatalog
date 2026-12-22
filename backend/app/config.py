@@ -12,16 +12,18 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
-DEFAULT_CONFIG_PATH = Path(
-    os.environ.get("NAS_CATALOG_CONFIG")
-    or os.environ.get("AUTOSELECTZP_CONFIG")
-    or str(ROOT_DIR / ("reader.json" if "1" in (os.environ.get("NAS_CATALOG_READER"), os.environ.get("AUTOSELECTZP_READER")) else "config.json"))
-)
 
 
 def is_reader_env() -> bool:
     """Honor explicit read-only / legacy reader environment overrides cleanly."""
     return any(os.environ.get(k) == "1" for k in ("NAS_CATALOG_READONLY", "NAS_CATALOG_READER", "AUTOSELECTZP_READER"))
+
+
+DEFAULT_CONFIG_PATH = Path(
+    os.environ.get("NAS_CATALOG_CONFIG")
+    or os.environ.get("AUTOSELECTZP_CONFIG")
+    or str(ROOT_DIR / ("reader.json" if is_reader_env() else "config.json"))
+)
 
 
 def _default_device_name() -> str:
@@ -112,7 +114,7 @@ class AppSettings(BaseModel):
 
     @property
     def active_dir(self) -> Path:
-        if self.workspace_dir:
+        if self.workspace_dir and not self.is_readonly and self.catalog_role != "reader":
             return Path(self.workspace_dir)
         base = Path(self.library_dir)
         # Zero-rescan compatibility: preserve legacy Publisher & Reader local DB paths automatically.

@@ -15,6 +15,9 @@ _CFG_PATH.write_text(json.dumps({"library_dir": str(_TEST_ROOT / "library_data")
 os.environ["NAS_CATALOG_CONFIG"] = str(_CFG_PATH)
 os.environ.pop("NAS_CATALOG_READER", None)
 os.environ.pop("AUTOSELECTZP_READER", None)
+os.environ.pop("NAS_CATALOG_READONLY", None)
+os.environ.pop("NAS_CATALOG_DESKTOP", None)
+os.environ.pop("NAS_CATALOG_DESKTOP_TOKEN", None)
 
 
 @atexit.register

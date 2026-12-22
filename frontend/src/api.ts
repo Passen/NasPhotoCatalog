@@ -13,6 +13,7 @@ import type {
   PersonOut,
   PhotoSummary,
   SystemInfo,
+  ToastAction,
 } from './types'
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -25,7 +26,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       /* ignore */
     }
-    throw new Error(msg)
+    throw Object.assign(new Error(msg), { status: res.status })
   }
   return res.json() as Promise<T>
 }
@@ -34,10 +35,54 @@ function post<T>(url: string, body: unknown) {
   return request<T>(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
 }
 
+// Send the state the user actually reviewed. The server compares it in the write transaction.
+function expectedFace(face: FaceBox) {
+  return {
+    expected_source: face.assignment_source,
+    expected_person_id: face.person_id || face.suggested_person_id || null,
+    expected_background: face.is_background,
+  }
+}
+
+type FaceEdit = { face_id: string; undo_token?: string }
+
+export async function reviewFailure(error: Error & { status?: number }, refresh: () => Promise<void>) {
+  if (error.status !== 409 || !/刷新|变化|失效|冲突|移出/.test(error.message)) return error.message
+  const reason = error.message.replace(/，请刷新后.*$/, '')
+  try {
+    await refresh()
+    return reason + '。已刷新，请核对后再操作。'
+  } catch {
+    return reason + '。自动刷新失败，请手动刷新。'
+  }
+}
+
+export function undoFaceAction(result: FaceEdit, refresh: () => Promise<void>): ToastAction | undefined {
+  if (!result.undo_token) return
+  return {
+    label: '撤销',
+    undo: true,
+    onClick: async () => {
+      try {
+        await post('/api/people/faces/' + result.face_id + '/undo', { undo_token: result.undo_token, async_retrain: true })
+      } catch (error: any) {
+        throw new Error(await reviewFailure(error, refresh))
+      }
+      try {
+        await refresh()
+      } catch {
+        throw new Error('已撤销标注，但刷新界面失败，请手动刷新')
+      }
+    },
+  }
+}
+
 export const api = {
   syncCheck: () => request<SyncCheckStatus>('/api/system/sync/check'),
   syncProgress: () => request<SyncProgress>('/api/system/sync/progress'),
   cancelSync: () => post<{ cancelled: boolean }>('/api/system/sync/cancel', {}),
+  previewCleanup: () => request<{ plan_id: string; file_count: number; total_bytes: number; grace_days: number; revision: number }>('/api/system/sync/cleanup/preview'),
+  applyCleanup: (plan_id: string) => post<{ removed_files: number; freed_bytes: number }>('/api/system/sync/cleanup', { plan_id }),
   purgeSyncEmbeddings: () => post<{ removed_shards: number; freed_bytes: number; revision: number }>('/api/system/sync/purge-embeddings', {}),
   syncRun: (include_embeddings?: boolean | null) => post<SyncRunResult>('/api/system/sync/run', { include_embeddings }),
   syncConflicts: () => request<{ conflicts: SyncConflict[] }>('/api/system/sync/conflicts'),
@@ -105,10 +150,11 @@ export const api = {
   cancelJob: (jobId: string) => request(`/api/system/jobs/${jobId}/cancel`, { method: 'POST' }),
 
   listBatches: () => request<BatchInfo[]>('/api/photos/batches'),
-  getTimeline: (folder = '', personIds: string[] = [], personMode: 'all' | 'any' = 'all', signal?: AbortSignal) => {
+  getTimeline: (folder = '', personIds: string[] = [], personMode: 'all' | 'any' = 'all', signal?: AbortSignal, roleTag = '') => {
     const sp = new URLSearchParams()
     if (folder) sp.set('folder', folder)
     if (personIds.length) sp.set('person_ids', personIds.join(','))
+    if (roleTag) sp.set('role_tag', roleTag)
     if (personMode) sp.set('person_mode', personMode)
     return request<{ years: TimelineYear[] }>(`/api/photos/timeline?${sp.toString()}`, { signal })
   },
@@ -121,6 +167,7 @@ export const api = {
     batch?: string
     folder?: string
     personIds?: string[]
+    role_tag?: string
     q?: string
     limit?: number
     cursor?: string
@@ -136,6 +183,7 @@ export const api = {
     if (params.folder) sp.set('folder', params.folder)
     if (params.batch) sp.set('batch', params.batch)
     if (params.personIds?.length) sp.set('person_ids', params.personIds.join(','))
+    if (params.role_tag) sp.set('role_tag', params.role_tag)
     if (params.q) sp.set('q', params.q)
     if (params.limit) sp.set('limit', String(params.limit))
     if (params.offset) sp.set('offset', String(params.offset))
@@ -150,7 +198,7 @@ export const api = {
     request<PhotoSummary>(`/api/photos/${id}?include_bg=${includeBg ? 'true' : 'false'}`),
   estimateExport: (body: {
     output_dir: string; folder?: string; q?: string; batch_name?: string
-    photo_ids?: string[]; person_ids?: string[]; group_by_person?: boolean
+    photo_ids?: string[]; person_ids?: string[]; role_tag?: string; group_by_person?: boolean
     date_from?: string; date_to?: string; person_mode?: 'any'|'all'
     only_raw?: boolean; preserve_structure?: boolean; file_format?: 'both'|'jpg'|'raw'
     use_hardlinks?: boolean
@@ -163,7 +211,7 @@ export const api = {
     }),
   startExport: (body: {
     output_dir: string; folder?: string; q?: string; batch_name?: string
-    photo_ids?: string[]; person_ids?: string[]; group_by_person?: boolean
+    photo_ids?: string[]; person_ids?: string[]; role_tag?: string; group_by_person?: boolean
     date_from?: string; date_to?: string; person_mode?: 'any'|'all'
     only_raw?: boolean; preserve_structure?: boolean; file_format?: 'both'|'jpg'|'raw'
     use_hardlinks?: boolean
@@ -175,7 +223,7 @@ export const api = {
     }),
 
   listPeople: () => request<{ persons: PersonOut[]; stats: PeopleStats; learning_status?: LearningStatus }>('/api/people'),
-  updatePerson: (id: string, body: { name?: string; role_tag?: string; threshold_override?: number | null }) =>
+  updatePerson: (id: string, body: { name?: string; role_tag?: string; expected_role_tag?: string; threshold_override?: number | null }) =>
     request<PersonOut>(`/api/people/${id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -223,24 +271,21 @@ export const api = {
   },
   listClusters: (minSize = 1, limit = 0, offset = 0, sample_limit = 16, signal?: AbortSignal, clusterId?: number, tier: 'all'|'frequent'|'singletons' = 'all') =>
     request<ClusterOut[]>(`/api/people/clusters?tier=${tier}&min_size=${minSize}&limit=${limit}&offset=${offset}&sample_limit=${sample_limit}${clusterId == null ? '' : '&cluster_id=' + clusterId}`, { signal }),
-  assignFace: (faceId: string, body: { person_id?: string; person_name?: string; role_tag?: string; retrain?: boolean; async_retrain?: boolean }) =>
-    request(`/api/people/faces/${faceId}/assign`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    }),
-  rejectFace: (faceId: string, personId?: string, async_retrain = false) =>
-    request(`/api/people/faces/${faceId}/reject`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ person_id: personId || null, retrain: true, async_retrain }),
+  assignFace: (face: FaceBox, body: { person_id?: string; person_name?: string; role_tag?: string }) =>
+    post<FaceEdit>(`/api/people/faces/${face.id}/assign`, { ...expectedFace(face), ...body, async_retrain: true }),
+  rejectFace: (face: FaceBox, personId?: string) =>
+    post<FaceEdit>(`/api/people/faces/${face.id}/reject`, {
+      ...expectedFace(face), person_id: personId || null, retrain: true, async_retrain: true,
     }),
   setPersonCover: (personId: string, faceId: string | null) =>
     request('/api/people/'+personId+'/cover', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({face_id:faceId}) }),
-  batchFaceAction: (action:'confirm'|'reject'|'background', items:{face_id:string; person_id?:string|null}[], asyncRetrain=true) =>
-    request('/api/people/faces/batch-action', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action,items,async_retrain:asyncRetrain}) }),
-  toggleFaceBackground: (faceId: string, asyncRetrain=true) =>
-    request(`/api/people/faces/${faceId}/toggle-background`, { method: 'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({async_retrain:asyncRetrain}) }),
+  batchFaceAction: (action: 'confirm' | 'reject' | 'background', items: { face: FaceBox; person_id?: string }[]) =>
+    post<{ processed: number }>('/api/people/faces/batch-action', {
+      action, async_retrain: true,
+      items: items.map(({ face, person_id }) => ({ face_id: face.id, person_id, ...expectedFace(face) })),
+    }),
+  toggleFaceBackground: (face: FaceBox) =>
+    post<FaceEdit>(`/api/people/faces/${face.id}/toggle-background`, { ...expectedFace(face), async_retrain: true }),
   nameCluster: (clusterId: number, name: string, roleTag: string, excludeFaceIds: string[], reviewedFaceIds: string[], async_retrain = false) =>
     request<{ assigned: number; excluded_as_hard_negatives: number }>(`/api/people/clusters/${clusterId}/name`, {
       method: 'POST',

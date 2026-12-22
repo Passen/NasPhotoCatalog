@@ -5,6 +5,7 @@ import ctypes as ct
 import os
 from pathlib import Path, PureWindowsPath
 import subprocess
+import threading
 from threading import Lock
 from uuid import UUID
 
@@ -47,14 +48,32 @@ def reveal_in_explorer(target: Path) -> None:
                 ole.CoUninitialize()
     except Exception:
         pass
-    subprocess.Popen(["explorer.exe", f"/select,{norm}"])
+    if '"' in norm or "\x00" in norm:
+        raise ValueError("无效路径")
+    subprocess.Popen(f'explorer.exe /select,"{norm}"')
 
 
 def choose_folder(title: str, initial: str = "") -> str:
     if not _dialog_lock.acquire(blocking=False):
         raise PickerBusy
     try:
-        return _show_dialog(title, initial) if initial else _show_dialog(title)
+        # Run COM IFileOpenDialog on a fresh dedicated STA thread to avoid RPC_E_CHANGED_MODE
+        # when FastAPI worker threads previously initialized MTA COM (e.g. DirectML).
+        result_box: list[str] = []
+        err_box: list[BaseException] = []
+
+        def _run() -> None:
+            try:
+                result_box.append(_show_dialog(title, initial) if initial else _show_dialog(title))
+            except BaseException as exc:
+                err_box.append(exc)
+
+        thread = threading.Thread(target=_run, name="folder-picker-sta", daemon=True)
+        thread.start()
+        thread.join()
+        if err_box:
+            raise err_box[0]
+        return result_box[0] if result_box else ""
     finally:
         _dialog_lock.release()
 

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -28,7 +29,7 @@ from ..models import ExportRequest, ImportRequest
 from ..runtime import runtime
 from ..services import issue_tracker, nas_folders, visual_search
 from ..services.catalog import indexed_source, signature
-from ..services.exporter import estimate_export, export_photos, resolve_source_path
+from ..services.exporter import estimate_export, export_photos, resolve_source_path, validate_export_date
 from ..services.face_engine import FaceModelUnavailable
 from ..services.face_learning import face_learner_scheduler
 from ..services.folder_picker import reveal_in_explorer
@@ -43,6 +44,7 @@ from ..services.library import (
     extract_capture_time,
     parse_event_folder,
     preview_cache,
+    replace_with_retry,
     resize_limit,
     save_webp,
     scan_folder_pairs,
@@ -66,7 +68,7 @@ def _face_dict_fast(r: dict[str, Any]) -> dict[str, Any]:
         "yaw": r.get("yaw"),
         "pitch": r.get("pitch"),
         "is_background": bool(r.get("is_background")),
-        "crop_url": f"/api/people/faces/{r['id']}/crop" if r.get("crop_rel_path") else "",
+        "crop_url": f"/api/people/faces/{r['id']}/crop" if r.get("crop_rel_path") or r.get("is_background") else "",
         "person_id": r.get("person_id"),
         "person_name": r.get("person_name"),
         "suggested_person_id": r.get("suggested_person_id"),
@@ -249,8 +251,11 @@ def _analyze_nas_photo(photo_id: str, future=None) -> int:
     if frame is None:
         return 0
     db, settings, lib_dir, row, src, det_img = frame
-    faces = runtime.face_engine.detect_and_analyze(det_img, photo_id, lib_dir, settings)
-    try:
+    # Detector IDs are deterministic. A delayed result must not overwrite an existing
+    # reviewed crop before the database check, even if the same face was found again.
+    with tempfile.TemporaryDirectory(dir=lib_dir, prefix=".npc-scan-") as work:
+        stage = Path(work)
+        faces = runtime.face_engine.detect_and_analyze(det_img, photo_id, stage, settings)
         # Fast direct stat against verified source_signature avoids a redundant SMB resolve(strict=True) roundtrip.
         unchanged = False
         try:
@@ -265,18 +270,42 @@ def _analyze_nas_photo(photo_id: str, future=None) -> int:
             unchanged = False
         if not unchanged and indexed_source(Path(settings.photo_root), row) != src:
             raise FileNotFoundError("原片在识别期间发生变化，请重新扫描")
-        db.insert_faces(photo_id, faces, scanned=True)
-    except Exception:
-        for face in faces:
-            crop = Path(face.get("crop_rel_path", ""))
-            if crop.parent == Path("cache/faces") and crop.suffix == ".webp":
-                target = lib_dir.resolve() / crop
-                if (
-                    target.resolve() == target
-                    and not db.fetchone("SELECT 1 FROM faces WHERE crop_rel_path=?", (crop.as_posix(),))
-                ):
-                    target.unlink(missing_ok=True)
-        raise
+        # A queued decode may outlive an archive, replacement or manual decision.
+        # Only an empty, still pending row may accept detector output. Never replace
+        # existing faces (and their FK-owned manual feedback) on a stale worker.
+        staged_moves: list[tuple[Path, Path]] = []
+        with db.transaction() as conn:
+            live = conn.execute(
+                "SELECT scanned,source_signature,jpg_rel_path,raw_rel_path,use_raw FROM photos WHERE id=? AND archived=0", (photo_id,)
+            ).fetchone()
+            if not live or any(live[k] != row[k] for k in ("source_signature","jpg_rel_path","raw_rel_path","use_raw")):
+                raise ValueError("照片索引已变化，请重新扫描")
+            if live["scanned"]:
+                return 0
+            if conn.execute("SELECT 1 FROM faces WHERE photo_id=? LIMIT 1", (photo_id,)).fetchone():
+                conn.execute("UPDATE photos SET scanned=1 WHERE id=?", (photo_id,))
+                return 0
+            resolved_lib = lib_dir.resolve()
+            for face in faces:
+                crop = Path(face.get("crop_rel_path") or "")
+                if not crop.name:
+                    continue
+                if crop.parent != Path("cache/faces") or crop.suffix != ".webp" or ":" in crop.name:
+                    raise ValueError("无效的人脸裁剪路径")
+                src_crop = stage / crop
+                if src_crop.is_file():
+                    target = resolved_lib / crop
+                    if target.resolve(strict=False) != target:
+                        raise ValueError("裁剪缓存路径不能通过链接跳转")
+                    staged_moves.append((src_crop, target))
+            db.insert_faces(photo_id, faces, scanned=True)
+        for src_crop, target in staged_moves:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                replace_with_retry(src_crop, target)
+            except PermissionError:
+                # DB transaction already committed; deferred_faces can recover any locked crop on demand.
+                pass
     return len(faces)
 
 
@@ -303,8 +332,28 @@ def list_batches() -> list[dict[str, Any]]:
     return runtime.db.list_batches()
 
 
+def _apply_role_tag_filter(role_tag: str | None, conds: list[str], params: list[Any]) -> None:
+    rt = (role_tag or "").strip()
+    if rt == "__uncategorized__":
+        conds.append(
+            "p.id IN (SELECT f.photo_id FROM faces f JOIN persons pe ON pe.id=f.person_id "
+            "WHERE f.is_background=0 AND TRIM(COALESCE(pe.role_tag, '')) = '')"
+        )
+    elif rt:
+        conds.append(
+            "p.id IN (SELECT f.photo_id FROM faces f JOIN persons pe ON pe.id=f.person_id "
+            "WHERE f.is_background=0 AND TRIM(COALESCE(pe.role_tag, '')) = ?)"
+        )
+        params.append(rt)
+
+
 @router.get("/timeline")
-def photo_timeline(folder: str = "", person_ids: str = "", person_mode: Literal["all", "any"] = "all") -> dict[str, Any]:
+def photo_timeline(
+    folder: str = "",
+    person_ids: str = "",
+    person_mode: Literal["all", "any"] = "all",
+    role_tag: str | None = None,
+) -> dict[str, Any]:
     """Fast year/month photo count summary for quick timeline jump (uses idx_photos_archived_captured)."""
     db = runtime.db
     conds = ["p.archived=0", "length(p.captured_at) >= 7"]
@@ -314,7 +363,10 @@ def photo_timeline(folder: str = "", person_ids: str = "", person_mode: Literal[
             nas_folders.folder_filter(folder, conds, params)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+    _apply_role_tag_filter(role_tag, conds, params)
     pids = list(dict.fromkeys(s.strip() for s in person_ids.split(",") if s.strip()))
+    if len(pids) > 100:
+        raise HTTPException(400, "最多同时筛选 100 位人物")
     if pids:
         if person_mode == "any":
             ph = ",".join("?" for _ in pids)
@@ -384,6 +436,7 @@ def list_photos(
     batch: str = "",
     person_ids: str = "",
     person_mode: Literal["all", "any"] = "all",
+    role_tag: str | None = None,
     folder: str = "",
     q: str = "",
     date_from: str = "",
@@ -419,7 +472,10 @@ def list_photos(
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    _apply_role_tag_filter(role_tag, conds, params)
     pids = list(dict.fromkeys(s.strip() for s in person_ids.split(",") if s.strip()))
+    if len(pids) > 100:
+        raise HTTPException(400, "最多同时筛选 100 位人物")
     if pids:
         if person_mode == "any":
             ph = ",".join("?" for _ in pids)
@@ -620,8 +676,11 @@ def start_analyze_pending() -> dict[str, Any]:
                 issue_tracker.record_analysis_failure(
                     runtime.db, prow, row["id"], row["file_name"], exc, Path(config_manager.settings.photo_root)
                 )
+        from .people import consume_deferred_learning
+
         learning_stats: dict[str, Any] = {}
-        if analyzed > 0 and not cancel_ev.is_set():
+        deferred = not cancel_ev.is_set() and consume_deferred_learning(runtime.library_dir)
+        if (analyzed > 0 or deferred) and not cancel_ev.is_set():
             job_manager.update(
                 job,
                 analyzed,
@@ -631,6 +690,8 @@ def start_analyze_pending() -> dict[str, Any]:
             )
             if not cancel_ev.is_set():
                 learning_stats = face_learner_scheduler.run_exclusive(runtime.db, config_manager.settings, cancel_ev=cancel_ev)
+                if not cancel_ev.is_set() and consume_deferred_learning(runtime.library_dir):
+                    face_learner_scheduler.schedule(runtime.db, config_manager.settings)
         remaining = max(0, total - analyzed)
         job_manager.update(
             job,
@@ -894,8 +955,11 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
                     prow = runtime.db.fetchone("SELECT jpg_rel_path, raw_rel_path FROM visible_photos WHERE id=?", (pid,))
                     issue_tracker.record_analysis_failure(runtime.db, prow, pid, fname, exc, root)
 
+        from .people import consume_deferred_learning
+
         learning_stats: dict[str, Any] = {}
-        if not cancel_ev.is_set() and (hidden or analyzed or (changed and req.run_face_scan)):
+        deferred = not cancel_ev.is_set() and consume_deferred_learning(runtime.library_dir)
+        if not cancel_ev.is_set() and (hidden or analyzed or deferred or (changed and req.run_face_scan)):
             job_manager.update(
                 job,
                 total,
@@ -905,6 +969,8 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
             )
             if not cancel_ev.is_set():
                 learning_stats = face_learner_scheduler.run_exclusive(runtime.db, config_manager.settings, cancel_ev=cancel_ev)
+                if not cancel_ev.is_set() and consume_deferred_learning(runtime.library_dir):
+                    face_learner_scheduler.schedule(runtime.db, config_manager.settings)
 
         remaining = int((runtime.db.fetchone("SELECT COUNT(*) AS c FROM photos WHERE archived=0 AND scanned=0") or {"c": 0})["c"])
         job_manager.update(
@@ -931,23 +997,35 @@ def start_import_folder(req: ImportRequest) -> dict[str, Any]:
     return job.model_dump()
 
 
-@router.post("/export/estimate")
-def estimate_export_photos(req: ExportRequest) -> dict[str, Any]:
+class ExportPhotoRequest(ExportRequest):
+    role_tag: str | None = None
+
+
+def _validate_export_filters(req: ExportPhotoRequest) -> None:
     if req.folder:
-        try:
-            nas_folders.relative_folder(Path(), req.folder)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
-    return estimate_export(runtime.db, req)
+        nas_folders.relative_folder(Path(), req.folder)
+    validate_export_date(req.date_from)
+    validate_export_date(req.date_to)
+    clean_pids = list(dict.fromkeys(s.strip() for s in (req.person_ids or []) if s and s.strip()))
+    if len(clean_pids) > 100:
+        raise ValueError("最多同时筛选 100 位人物")
+
+
+@router.post("/export/estimate")
+def estimate_export_photos(req: ExportPhotoRequest) -> dict[str, Any]:
+    try:
+        _validate_export_filters(req)
+        return estimate_export(runtime.db, req)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.post("/export")
-def start_export(req: ExportRequest) -> dict[str, Any]:
-    if req.folder:
-        try:
-            nas_folders.relative_folder(Path(), req.folder)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
+def start_export(req: ExportPhotoRequest) -> dict[str, Any]:
+    try:
+        _validate_export_filters(req)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     if not req.output_dir.strip():
         raise HTTPException(400, "请指定导出目录")
 

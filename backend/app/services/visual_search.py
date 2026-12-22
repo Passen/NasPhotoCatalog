@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import io
 import os
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import NamedTuple
@@ -116,6 +117,7 @@ def _store(db, batch):
             )
             if started:
                 db._conn.commit()
+                db.invalidate_read_cache()
         except BaseException:
             if started and db._conn.in_transaction:
                 db._conn.rollback()
@@ -165,16 +167,30 @@ def _read(db: Database, thumb: Thumb, reader: bool):
 
 
 def _stat_one(library: Path, rel: str) -> str | None:
-    if not rel or ":" in rel or ".." in Path(rel).parts:
+    if not rel or ":" in rel or "\x00" in rel:
         return None
-    p = library / rel
+    rel_p = Path(rel)
+    if (
+        rel_p.is_absolute()
+        or bool(rel_p.anchor)
+        or ".." in rel_p.parts
+        or rel_p.parent != Path("cache/thumbs")
+        or rel_p.suffix.lower() != ".webp"
+    ):
+        return None
+    p = library / rel_p
     try:
         st = p.stat(follow_symlinks=False)
-        if p.is_file() and not p.is_symlink():
-            return _stamp(rel, st)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        ):
+            return None
+        if p.resolve(strict=True) != library.resolve() / rel_p:
+            return None
+        return _stamp(rel, st)
     except OSError:
         return None
-    return None
 
 
 def _dir_mtime_ns(library: Path) -> int:
@@ -215,26 +231,33 @@ def _candidates(db: Database, reader: bool, folder: str, people: str):
         if full_valid:
             if not folder and not people:
                 return full_entry["pack"]
-            cursor = db._read_conn().cursor()
-            cursor.row_factory = None
-            allowed = {
-                r[0]
-                for r in cursor.execute(
-                    f"SELECT p.id FROM photos p WHERE {' AND '.join(conditions)}", params
-                ).fetchall()
-            }
+            def _load_allowed(conn):
+                cursor = conn.cursor()
+                cursor.row_factory = None
+                return {
+                    r[0]
+                    for r in cursor.execute(
+                        f"SELECT p.id FROM photos p WHERE {' AND '.join(conditions)}", params
+                    ).fetchall()
+                }
+
+            allowed = db.read_query(_load_allowed)
             if not allowed:
                 return None
             return _mask_pack(full_entry["pack"], allowed)
 
     media = "LEFT JOIN catalog_media m ON m.key='thumb-'||p.id"
     stamp_col = "m.rowid"
-    cursor = db._read_conn().cursor()
-    cursor.row_factory = None
-    rows = cursor.execute(
-        f"""SELECT p.id,p.thumb_rel_path,{stamp_col},s.thumb_sig,s.phash,s.dhash,s.vec
-            FROM photos p {media} LEFT JOIN photo_visual_sigs s ON s.photo_id=p.id
-            WHERE {' AND '.join(conditions)}""", params).fetchall()
+
+    def _load_rows(conn):
+        cursor = conn.cursor()
+        cursor.row_factory = None
+        return cursor.execute(
+            f"""SELECT p.id,p.thumb_rel_path,{stamp_col},s.thumb_sig,s.phash,s.dhash,s.vec
+                FROM photos p {media} LEFT JOIN photo_visual_sigs s ON s.photo_id=p.id
+                WHERE {' AND '.join(conditions)}""", params).fetchall()
+
+    rows = db.read_query(_load_rows)
 
     # For scoped queries (folder/people), stat ONLY the matched rows instead of walking 130k thumbs!
     scoped = bool(folder or people)

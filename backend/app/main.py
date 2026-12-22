@@ -16,6 +16,7 @@ from .config import config_manager
 from .routers import people, photos, system
 from .services import catalog, sync
 from .services.jobs import job_manager
+from .services.review_actions import StaleReview
 
 app = FastAPI(title="NasPhotoCatalog", version="3.0.0")
 
@@ -40,15 +41,37 @@ _EXCLUSIVE_JOB_PATHS = frozenset({
     "/api/photos/import",
     "/api/photos/analyze-pending",
     "/api/photos/export",
+    "/api/system/settings",
     "/api/system/issues/audit",
     "/api/system/issues/retry",
     "/api/system/folders/scan",
     "/api/system/folders/add",
     "/api/system/folders/remove",
     "/api/system/sync/run",
+    "/api/system/sync/rollback",
+    "/api/system/sync/cleanup",
+    "/api/system/sync/purge-embeddings",
+    "/api/system/sync/conflicts/resolve-all",
     "/api/system/catalog/publish",
     "/api/system/catalog/sync",
 })
+_EXCLUSIVE_JOB_RE = re.compile(r"^/api/system/sync/conflicts/[^/]+/resolve$")
+_PEOPLE_PATCH_ALLOW_RE = re.compile(r"^/api/people/[^/]+$")
+_PEOPLE_POST_ALLOW_RE = re.compile(
+    r"^/api/people/(?:[^/]+/cover|faces/(?:batch-action|[^/]+/(?:assign|reject|toggle-background|undo))|clusters/(?:[^/]+/name|reject-merge))$"
+)
+
+
+def _is_exclusive_job_path(path: str) -> bool:
+    return path in _EXCLUSIVE_JOB_PATHS or bool(_EXCLUSIVE_JOB_RE.fullmatch(path))
+
+
+def _allows_concurrent_people_edit(method: str, path: str) -> bool:
+    if method == "PATCH":
+        return bool(_PEOPLE_PATCH_ALLOW_RE.fullmatch(path))
+    if method == "POST":
+        return bool(_PEOPLE_POST_ALLOW_RE.fullmatch(path))
+    return False
 
 
 def register_shutdown_hook(fn):
@@ -76,18 +99,20 @@ async def catalog_access(request, call_next):
             return JSONResponse({"detail": "请从本机应用页面发起操作"}, status_code=403)
     path = request.url.path.rstrip("/")
     # Local search may fill its private cache but never modifies shared catalog data.
+    if request.method == "POST" and path == "/api/photos/similar":
+        if sync.get_sync_progress().get("active") or catalog.get_transfer_progress().get("active"):
+            return JSONResponse({"detail": "正在执行 NAS 同步或传输，请稍候再操作"}, status_code=409)
+        return await call_next(request)
     if (
         request.method in ("GET", "HEAD", "OPTIONS")
         or (request.method == "POST" and path in {"/api/system/catalog/cancel", "/api/system/sync/cancel", "/api/system/shutdown"})
         or path.startswith("/api/system/jobs/")
-        or (request.method == "POST" and path in {"/api/system/pick-folder", "/api/photos/similar", "/api/photos/export/estimate"})
+        or (request.method == "POST" and path in {"/api/system/pick-folder", "/api/system/open-folder", "/api/photos/export/estimate"})
         or (request.method == "POST" and re.fullmatch(r"/api/(?:photos|system/issues)/[^/]+/reveal", path))
     ):
         return await call_next(request)
 
-    if path != "/api/system/open-folder" and (
-        sync.get_sync_progress().get("active") or catalog.get_transfer_progress().get("active")
-    ):
+    if sync.get_sync_progress().get("active") or catalog.get_transfer_progress().get("active"):
         return JSONResponse({"detail": "正在执行 NAS 同步或传输，请稍候再操作"}, status_code=409)
 
     async with _write_lock:
@@ -96,20 +121,26 @@ async def catalog_access(request, call_next):
             "/api/photos/export",
             "/api/system/settings",
             "/api/system/catalog/sync",
-            "/api/system/open-folder",
         }:
             return JSONResponse({"detail": "当前工作站为只读模式"}, status_code=403)
-        if path != "/api/system/open-folder":
-            if path in _EXCLUSIVE_JOB_PATHS:
-                if job_manager.busy():
-                    return JSONResponse({"detail": "请等当前任务结束再操作"}, status_code=409)
-            elif job_manager.busy_writing():
+        if _is_exclusive_job_path(path):
+            if job_manager.busy():
                 return JSONResponse({"detail": "请等当前任务结束再操作"}, status_code=409)
+        elif job_manager.busy_writing() and not (
+            _allows_concurrent_people_edit(request.method, path)
+            and job_manager.allows_people_edits()
+        ):
+            return JSONResponse({"detail": "请等当前任务结束再操作"}, status_code=409)
         return await call_next(request)
 
 
 # Reject external Host headers even when the connection reaches loopback.
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"], www_redirect=False)
+
+
+@app.exception_handler(StaleReview)
+async def stale_review(request, exc):
+    return JSONResponse({"detail": str(exc)}, status_code=409)
 
 
 @app.exception_handler(FileNotFoundError)

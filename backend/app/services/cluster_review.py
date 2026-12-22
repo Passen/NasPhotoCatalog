@@ -459,6 +459,8 @@ def dismiss_clusters_as_background(
     clean_ids = sorted({int(c) for c in cluster_ids})
     if not clean_ids:
         return {"dismissed_clusters": 0, "dismissed_faces": 0}
+    if len(clean_ids) > 500:
+        raise ValueError("单次最多批量标为路人 500 个未命名分组")
     visible = _VISIBLE if db.has_archived_photos() else ""
     face_ids: list[str] = []
     matched = set()

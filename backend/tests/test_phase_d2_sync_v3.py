@@ -72,15 +72,29 @@ def test_learning_mutex(client, album, monkeypatch):
 
     monkeypatch.setattr(ActiveFaceLearner, "retrain_and_reclassify", train)
     db = runtime.db
+    # 1) Two concurrent direct runs serialize strictly under the per-library mutex
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(scheduler.run_exclusive, db, config_manager.settings)
+        assert entered.wait(3)
+        second = pool.submit(scheduler.run_exclusive, db, config_manager.settings)
+        release.set()
+        first.result()
+        second.result()
+    assert calls == ["start", "done"] * 2
+
+    # 2) stop_for() returns False while a direct run holds the mutex, cancels queued work, then returns True once idle
+    entered.clear()
+    release.clear()
+    calls.clear()
     with ThreadPoolExecutor(2) as pool:
         tasks = [pool.submit(scheduler.run_exclusive, db, config_manager.settings) for _ in range(2)]
         assert entered.wait(3)
         assert not scheduler.stop_for(db.library_dir, timeout=.05)
         release.set()
-        for task in tasks:
-            task.result()
+        results = [task.result() for task in tasks]
     assert scheduler.stop_for(db.library_dir)
-    assert calls == ["start", "done"] * 2
+    assert calls[:2] == ["start", "done"]
+    assert all(isinstance(r, dict) for r in results)
 
 
 def rename(db, pid, name):
@@ -196,3 +210,232 @@ def test_incremental_batches(peer, monkeypatch):
     peer.execute("UPDATE photos SET tags='changed' WHERE id='42'")
     changed, = _collect_unpushed_photo_ops(peer, "device")
     assert changed["entity_id"] == "42"
+
+
+def test_p0_7_purge_remote_embeddings_behind_caller_does_not_advance_revision(client, album, peer):
+    from app.services.sync.engine import purge_remote_embeddings
+
+    _, a, b, x, y = album
+    db = runtime.db
+    settings = config_manager.settings.model_copy(update={"sync_embeddings": True})
+
+    # Station A pushes R1 with embeddings; peer syncs R1
+    r1 = sync_bidirectional(db, settings, include_embeddings=True)
+    assert r1["revision"] == 1 and r1["uploaded_embeddings"] == 3
+    assert sync_bidirectional(peer, settings, include_embeddings=True)["revision"] == 1
+
+    # Station A pushes R2 (rename x -> "A2") while peer stays behind at R1
+    rename(db, x, "A2")
+    r2 = sync_bidirectional(db, settings, include_embeddings=True)
+    assert r2["revision"] == 2
+    assert peer.sync_base_revision() == 1
+    peer_cid_before = peer.get_state("sync_v3_commit_id", "")
+
+    # Behind peer calls purge_remote_embeddings -> remote advances to R3, but peer MUST stay at R1!
+    purged = purge_remote_embeddings(peer, settings.model_copy(update={"device_id": "peer"}))
+    assert purged["revision"] == 3 and purged["removed_shards"] >= 1
+    assert peer.sync_base_revision() == 1
+    assert peer.get_state("sync_v3_commit_id", "") == peer_cid_before
+
+    # When peer later syncs, it must cleanly pull R2 ("A2") and R3 instead of skipping R2!
+    r_sync = sync_bidirectional(peer, settings, include_embeddings=False)
+    assert r_sync["revision"] == 3 and r_sync["pulled_ops"] == 1
+    assert peer.fetchone("SELECT name FROM persons WHERE id=?", (x,))["name"] == "A2"
+
+
+def test_p1_1_data_token_thread_consistency_and_write_invalidation(tmp_path):
+    db = Database(tmp_path / "tok")
+    try:
+        db.execute("INSERT INTO persons(id,name,created_at) VALUES ('p1','初始','')")
+        tokens: list[tuple[int, int]] = []
+
+        def worker():
+            tokens.append(db.data_token())
+
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        main_tok = db.data_token()
+        assert len(tokens) == 2
+        assert tokens[0] == tokens[1] == main_tok
+
+        # A write invalidates the token across all threads consistently
+        db.execute("UPDATE persons SET name='更新' WHERE id='p1'")
+        after_main = db.data_token()
+        assert after_main != main_tok
+        tokens.clear()
+        t3 = threading.Thread(target=worker)
+        t3.start()
+        t3.join()
+        assert tokens[0] == after_main
+    finally:
+        db.close()
+
+
+def test_p1_8_push_media_uses_local_index_and_pull_media_refreshes_updated_sha(tmp_path, monkeypatch):
+    from app.services.sync import engine as sync_engine
+
+    a = Database(tmp_path / "a")
+    b = Database(tmp_path / "b")
+    settings = config_manager.settings.model_copy(
+        update={"library_dir": str(tmp_path / "lib"), "index_share": str(tmp_path / "share"), "catalog_role": "workspace"}
+    )
+    try:
+        v1 = b"RIFF1234WEBPversion1"
+        v2 = b"RIFF1234WEBPversion2_updated"
+        a.execute("INSERT INTO photos(id,file_name,thumb_rel_path,created_at) VALUES ('p1','p1.jpg','cache/thumbs/p1.webp','')")
+        MediaStore(a).put_local("cache/thumbs/p1.webp", v1)
+        assert sync_bidirectional(a, settings)["revision"] == 1
+        assert sync_bidirectional(b, settings)["downloaded_media"] == 1
+        assert (b.library_dir / "cache/thumbs/p1.webp").read_bytes() == v1
+
+        # Add a second photo on A; load_pack_index must NOT re-read already-indexed R1 packs over SMB!
+        a.execute("INSERT INTO photos(id,file_name,thumb_rel_path,created_at) VALUES ('p2','p2.jpg','cache/thumbs/p2.webp','')")
+        MediaStore(a).put_local("cache/thumbs/p2.webp", b"RIFF1234WEBPphoto2")
+        # Also modify p1's thumbnail bytes + tag so p1 re-uploads with a new SHA!
+        MediaStore(a).put_local("cache/thumbs/p1.webp", v2)
+        a.execute("UPDATE photos SET tags='rethumb' WHERE id='p1'")
+
+        idx_reads: list[list[str]] = []
+        orig_load = sync_engine.load_pack_index
+
+        def traced_load(packs_dir, pack_ids, *, cache=True):
+            idx_reads.append(list(pack_ids))
+            return orig_load(packs_dir, pack_ids, cache=cache)
+
+        monkeypatch.setattr(sync_engine, "load_pack_index", traced_load)
+        res_push = sync_bidirectional(a, settings)
+        assert res_push["revision"] == 2 and res_push["uploaded_media"] == 2
+        # Zero remote .idx.json reads needed on A because R1 pack was already recorded in sync_pushed_media!
+        assert idx_reads == []
+
+        # Incremental pull on B MUST detect SHA mismatch for p1 and refresh its local thumbnail to v2!
+        res_pull = sync_bidirectional(b, settings)
+        assert res_pull["revision"] == 2 and res_pull["downloaded_media"] == 2
+        assert (b.library_dir / "cache/thumbs/p1.webp").read_bytes() == v2
+    finally:
+        b.close()
+        a.close()
+
+
+def test_p0_6_cas_retry_sync_convergence(tmp_path, monkeypatch):
+    from app.services.sync import engine as sync_engine
+
+    a = Database(tmp_path / "a")
+    b = Database(tmp_path / "b")
+    settings_a = config_manager.settings.model_copy(
+        update={"library_dir": str(tmp_path / "lib"), "index_share": str(tmp_path / "share"), "device_id": "A", "catalog_role": "workspace"}
+    )
+    settings_b = settings_a.model_copy(update={"device_id": "B"})
+    try:
+        a.execute("INSERT INTO persons(id,name,created_at) VALUES ('x','X0',''),('y','Y0','')")
+        assert sync_bidirectional(a, settings_a)["revision"] == 1
+        assert sync_bidirectional(b, settings_b)["revision"] == 1
+
+        # Both A and B make disjoint edits offline
+        rename(a, "x", "X_from_A")
+        rename(b, "y", "Y_from_B")
+
+        # Simulate B racing A: right when A finishes uploading its op log (before acquiring commit lock),
+        # B wins CAS and commits R2! A must catch _RetrySync, re-pull R2, merge cleanly, and commit R3!
+        orig_atomic = sync_engine._atomic_file
+        interleaved = {"done": False}
+
+        def race_on_upload(dest: Path, src_path: Path):
+            orig_atomic(dest, src_path)
+            if not interleaved["done"] and dest.parent.name == "operations":
+                interleaved["done"] = True
+                # Run B's sync in-band while A is outside db.transaction()!
+                assert not a._in_tx()
+                # Release sync active flag briefly to allow simulated second-machine process B to commit R2
+                with sync_engine._sync_lock:
+                    saved = sync_engine._sync_progress.copy()
+                    sync_engine._sync_progress["active"] = False
+                try:
+                    assert sync_bidirectional(b, settings_b)["revision"] == 2
+                finally:
+                    with sync_engine._sync_lock:
+                        sync_engine._sync_progress.update(saved)
+
+        monkeypatch.setattr(sync_engine, "_atomic_file", race_on_upload)
+        res_a = sync_bidirectional(a, settings_a)
+        assert interleaved["done"] is True
+        assert res_a["revision"] == 3 and res_a["pulled_ops"] == 1 and res_a["pushed_ops"] == 1
+        assert sync_bidirectional(b, settings_b)["revision"] == 3
+        for db in (a, b):
+            assert db.fetchone("SELECT name FROM persons WHERE id='x'")["name"] == "X_from_A"
+            assert db.fetchone("SELECT name FROM persons WHERE id='y'")["name"] == "Y_from_B"
+    finally:
+        b.close()
+        a.close()
+
+
+def test_p2_4_embedding_shard_dedup_and_alias_import(tmp_path):
+    import numpy as np
+
+    a = Database(tmp_path / "a")
+    b = Database(tmp_path / "b")
+    settings_a = config_manager.settings.model_copy(
+        update={"library_dir": str(tmp_path / "lib"), "index_share": str(tmp_path / "share"), "device_id": "A", "sync_embeddings": True, "catalog_role": "workspace"}
+    )
+    settings_b = settings_a.model_copy(update={"device_id": "B"})
+    try:
+        vec1 = np.ones(512, dtype=np.float32)
+        vec1 /= np.linalg.norm(vec1)
+        a.execute("INSERT INTO photos(id,file_name,created_at) VALUES ('p1','1.jpg','')")
+        a.execute(
+            "INSERT INTO faces(id,photo_id,x,y,w,h,embedding,embedding_dim) VALUES ('f_remote','p1',0.1,0.1,0.2,0.2,?,512)",
+            (vec1.tobytes(),),
+        )
+        # B independently scanned the same photo with a local face ID and NO embedding yet
+        b.execute("INSERT INTO photos(id,file_name,created_at) VALUES ('p1','1.jpg','')")
+        b.execute("INSERT INTO faces(id,photo_id,x,y,w,h,embedding,embedding_dim) VALUES ('f_local','p1',0.105,0.1,0.2,0.2,NULL,0)")
+
+        assert sync_bidirectional(a, settings_a, include_embeddings=True)["uploaded_embeddings"] == 1
+        res_b = sync_bidirectional(b, settings_b, include_embeddings=True)
+        # Alias resolution in _import_embeddings_shards must populate 'f_local' from 'f_remote' shard!
+        assert res_b["imported_embeddings"] == 1
+        assert b.fetchone("SELECT embedding_dim FROM faces WHERE id='f_local'")["embedding_dim"] == 512
+        # And B must NOT re-export the already-seen shard back to NAS!
+        assert res_b["uploaded_embeddings"] == 0
+    finally:
+        b.close()
+        a.close()
+
+
+def test_jobs_audit_issues_not_readonly_and_runtime_path_alias(client, tmp_path):
+    from app.services.jobs import _READONLY_JOB_KINDS, job_manager
+
+    assert "export" in _READONLY_JOB_KINDS
+    assert "audit_issues" not in _READONLY_JOB_KINDS
+
+    started, release = threading.Event(), threading.Event()
+    job = job_manager.start(
+        "audit_issues",
+        lambda j, c: (started.set(), release.wait(5), {})[2],
+        "auditing",
+    )
+    try:
+        assert started.wait(3)
+        assert job_manager.busy_writing() is True
+        # Returned snapshot from start() is an independent deep copy
+        assert job.kind == "audit_issues"
+    finally:
+        release.set()
+        for _ in range(100):
+            cur = job_manager.get(job.id)
+            if cur and cur.status not in ("queued", "running"):
+                break
+            import time
+            time.sleep(0.02)
+
+    # Path alias (e.g. mixed case / extra separator / non-normalized segment) must NOT self-lock LibraryBusy!
+    configure(client, tmp_path)
+    orig_db = runtime.db
+    alias = str(orig_db.library_dir / "." / "")
+    res = client.patch("/api/system/settings", json={"workspace_dir": alias})
+    assert res.status_code == 200, res.text
+    assert runtime.db is orig_db

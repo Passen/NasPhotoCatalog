@@ -33,8 +33,10 @@ NasPhotoCatalog/
 ├── frontend/             # React + Vite + Tailwind 前端源码与预编译 dist/
 ├── scripts/
 │   ├── desktop_backend.py  # 桌面版无头本地后端入口（随机 Token + 优雅关停）
+│   ├── launch.py           # 浏览器模式启动入口（单实例工作库锁 + 优雅关停）
 │   ├── build_desktop.py    # 独立便携桌面版打包脚本（NasPhotoCatalog-Desktop-win64）
 │   ├── download_models.py  # ONNX 人脸模型下载与体检脚本
+│   ├── repack_library.py   # 离线备份 16 KiB SQLite 数据页整理与校验脚本（保留原库）
 │   └── build_reader.py     # 旧版/轻量只读查阅端打包脚本（不含模型与本机数据）
 ├── config.example.json   # 统一工作站配置示例
 ├── reader.example.json   # 只读查阅配置示例
@@ -83,23 +85,23 @@ backend\.venv\Scripts\python.exe scripts\download_models.py --check
   4. 即使断开 NAS，也可离线检索人名、浏览缩略图与 `Ctrl+V` 以图搜图；连回 NAS 后即可查看原图、资源管理器定位或原字节导出 JPG+RAW。
 - **开发 / 浏览器模式（`start.bat` / `start-reader.bat`）**
   - 仅在开发调试或需要纯浏览器访问时使用：`start.bat` 启动统一可编辑工作站（默认 `http://127.0.0.1:8766`，可用 `NAS_CATALOG_PORT` 修改端口）；`start-reader.bat` 启动只读查阅模式（默认 `http://127.0.0.1:8765`，可用 `NAS_CATALOG_READER_PORT` 修改端口，兼容同步 v2 索引与 Sync v3 拉取）。
-  - **重要警告**：**严禁针对同一个 `library_data/` 目录同时运行 `NasPhotoCatalog.exe` 与 `start.bat`（或 `start-reader.bat`）**！桌面应用与批处理脚本各自启动独立的本地 Python 后端进程，同时访问同一本机 SQLite 数据库会导致锁冲突或索引损坏。日常使用请只启动 `NasPhotoCatalog.exe`。
+  - **单进程工作库锁（`.npc-workspace.lock`）**：每个本地工作区目录通过 OS 级文件锁 `.npc-workspace.lock` 保证同时仅有一个后端进程持有。若在同一工作库上同时启动 `NasPhotoCatalog.exe` 与 `start.bat`，后启动的实例会被安全拦截并提示“此图库已在另一个程序中打开”，不会损坏 SQLite 索引；日常使用建议仅运行 `NasPhotoCatalog.exe`（`start-reader.bat` 始终隔离在独立的只读工作区目录中，与工作站目录互不冲突）。
 
 ### 3. 构建独立桌面版与轻量只读查阅端
 
 #### 3.1 构建独立便携桌面版（推荐分发）
 
-在 Windows x64 下先构建 Electron 桌面壳，再用 `scripts\build_desktop.py` 组装便携目录（可选 `--zip` 压缩、可选 `--models-dir` 内置模型；自动排除 `library_data/`、`config.json`、`*.db` 等本机数据）：
+在 Windows x64 下先构建 Electron 桌面壳（`node package-win.cjs` 会自动检测并用 `.NET 4.0 csc.exe` 编译缺失或过期的 `BackendHost.cs`），再用 `scripts\build_desktop.py` 组装便携目录（默认要求通过 `--python-dir` 或根目录 `python/` 提供嵌入式 Python，开发调试可显式加 `--allow-no-python`；可选 `--zip` 压缩、可选 `--models-dir` 校验并内置 `.onnx` 模型；自动打包 `LICENSE`、校验前端资源并排除 `library_data/`、`config*.json`、`.env*`、`*.db*`、`*.sqlite*`、符号链接等）：
 
 ```bat
 cd desktop
 node package-win.cjs
 cd ..
-backend\.venv\Scripts\python.exe scripts\build_desktop.py --dry-run
+backend\.venv\Scripts\python.exe scripts\build_desktop.py --python-dir path\to\python-embed --dry-run
 backend\.venv\Scripts\python.exe scripts\build_desktop.py --python-dir path\to\python-embed --zip
 ```
 
-默认输出至 `dist-desktop\NasPhotoCatalog-Desktop-win64`（含 `NasPhotoCatalog.exe`、`resources\BackendHost.exe`、嵌入式 Python、后端/前端产物与 `使用说明.txt`）。
+默认输出至 `dist-desktop\NasPhotoCatalog-Desktop-win64`（含 `NasPhotoCatalog.exe`、`resources\BackendHost.exe`、`LICENSE`、嵌入式 Python、后端/前端产物与 `使用说明.txt`）。可使用 `NasPhotoCatalog.exe --smoke-test` 进行无侵入冒烟自检：它会自动创建隔离临时目录与临时库（`nas-smoke-*`，不触碰正式 `library_data/` 或 `config.json`），校验页面标题、`#root` 渲染挂载与 `desktop_mode`，并在退出时自动清理临时目录。
 
 #### 3.2 构建旧版/轻量只读查阅端（v2 兼容分发）
 
@@ -117,7 +119,7 @@ backend\.venv\Scripts\python.exe scripts\build_reader.py --embed-zip python-embe
 
 ## 开发与测试
 
-从项目根目录运行。浏览器测试使用临时图库和本机 Chrome，可通过 `CHROME_PATH` 和 `PYTHON_BIN` 指定浏览器及 Python 解释器。万张基准使用合成照片和向量，`--sync` 额外验证发布和同步。
+从项目根目录运行。浏览器测试使用临时图库和本机 Chrome，可通过 `CHROME_PATH` 和 `PYTHON_BIN` 指定浏览器及 Python 解释器。万张基准使用合成照片和向量，`--sync` 额外验证发布和同步。对于已完成备份的大规模离线 SQLite 图库，可使用 `scripts\repack_library.py <源备份.db> <新输出.db>` 在本机磁盘上制作 16 KiB 数据页副本并自动校验表完整性、外键、行数与人脸向量摘要（严格只读源备份，不修改原库与配置）。
 
 ```bat
 backend\.venv\Scripts\python.exe -m pytest -v backend\tests

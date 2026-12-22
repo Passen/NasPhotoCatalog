@@ -2,21 +2,23 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from pathlib import Path
 from typing import Any, Literal
 
 from fastapi.responses import StreamingResponse
-from ..services import issue_tracker
+from ..services import exporter, issue_tracker
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from ..config import AppSettings, config_manager, is_reader_env
-from ..runtime import runtime
+from ..runtime import LibraryBusy, runtime
 from ..services.face_learning import face_learner_scheduler
 from .people import trigger_learning
 from ..services import catalog, sync, folder_picker, nas_folders
 from ..services.jobs import job_manager
 from ..services.library import preview_cache
+from ..services.sync import maintenance
 
 router = APIRouter(prefix="/api/system", tags=["system"])
 
@@ -144,35 +146,30 @@ def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
         for folder in (candidate.photo_root, candidate.index_share):
             if Path(candidate.library_dir).is_relative_to(Path(folder)):
                 raise ValueError("本机工作目录不能位于共享目录下")
-        if candidate.active_dir != runtime.library_dir:
-            if not face_learner_scheduler.stop_for(runtime.library_dir, timeout=10.0):
-                raise HTTPException(409, "人脸学习尚未停止，请稍后切换工作库")
-            candidate.active_dir.mkdir(parents=True, exist_ok=True)
         previous = current
-        if (
-            candidate.active_dir != previous.active_dir
-            and previous.nas_source_folders
-            and not nas_folders.read_scope(runtime.db)
-        ):
+        switching = candidate.active_dir != previous.active_dir
+        if switching and not previous.is_readonly and previous.nas_source_folders and not nas_folders.read_scope(runtime.db):
             old = runtime.db
             with old.transaction() as conn:
                 nas_folders.save_scope(conn, previous.nas_source_folders, [])
-        updated = config_manager.update(patch)
-        db = runtime.db
-        if previous.active_dir != updated.active_dir:
-            job_manager.clear_finished()
-        if not updated.is_readonly:
+
+        def prepare_scope(db, conn, changes):
+            # Validate the candidate scope while the old database and lock still belong to us.
             if setup_scope:
-                with db.transaction() as conn:
-                    nas_folders.save_scope(conn, updated.nas_source_folders or None, [])
-            elif previous.active_dir != updated.active_dir:
+                nas_folders.save_scope(conn, candidate.nas_source_folders or None, [])
+            elif switching:
                 scope = nas_folders.read_scope(db)
                 if scope:
-                    try:
-                        updated = config_manager.update({"nas_source_folders": scope["selected"] or []})
-                    except (ValueError, OSError):
-                        config_manager.update(previous.model_dump())
-                        raise
+                    if not isinstance(scope, dict) or "selected" not in scope:
+                        raise ValueError("工作库目录配置无效")
+                    changes["nas_source_folders"] = scope["selected"] or []
+
+        prepare = prepare_scope if not candidate.is_readonly and (setup_scope or switching) else None
+        updated = runtime.configure(patch, prepare=prepare)
+        if switching:
+            job_manager.clear_finished()
+    except LibraryBusy as exc:
+        raise HTTPException(409, str(exc)) from exc
     except (OSError, ValueError) as exc:
         raise HTTPException(400, str(exc)) from exc
     if previous.models_dir != updated.models_dir:
@@ -277,6 +274,11 @@ def catalog_progress():
 def cancel_catalog():
     return {"cancelled": catalog.cancel_transfer()}
 
+def _stop_learning_or_409() -> None:
+    if not face_learner_scheduler.stop_for(runtime.library_dir, timeout=10.0):
+        raise HTTPException(409, "后台人脸学习尚未停止，请稍后再试")
+
+
 @router.post("/catalog/{action}")
 def transfer_catalog(action: str, plan_id: str | None = None) -> dict[str, Any]:
     settings = config_manager.settings
@@ -284,6 +286,7 @@ def transfer_catalog(action: str, plan_id: str | None = None) -> dict[str, Any]:
         raise HTTPException(404, "未知操作")
     if settings.is_readonly and action == "publish":
         raise HTTPException(403, "当前电脑角色不允许该操作")
+    _stop_learning_or_409()
     try:
         if action == "publish":
             return catalog.publish(runtime.db, settings, expected_plan_id=plan_id)
@@ -321,14 +324,67 @@ class OpenFolderRequest(BaseModel):
     path: str
 
 
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return bool(
+        stat.S_ISLNK(st.st_mode)
+        or getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    )
+
+
+def _matches_allowed_root(p: Path, root: Path) -> bool:
+    if not root.is_absolute():
+        return False
+    try:
+        rel = p.relative_to(root)
+    except ValueError:
+        return False
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if _is_reparse_or_symlink(cur):
+            raise HTTPException(403, "不允许打开链接或跳转目录")
+    if _is_reparse_or_symlink(p):
+        raise HTTPException(403, "不允许打开链接或跳转目录")
+    if p.exists():
+        try:
+            if not p.resolve(strict=True).is_relative_to(root.resolve(strict=True)):
+                raise HTTPException(403, "不允许打开越权目录")
+        except OSError as exc:
+            raise HTTPException(403, "无法验证目标目录") from exc
+    return True
+
+
 @router.post("/open-folder")
 def open_folder(req: OpenFolderRequest) -> dict[str, Any]:
-    p = Path(req.path)
+    raw = (req.path or "").strip()
+    if not raw or "\x00" in raw:
+        raise HTTPException(400, "路径无效")
+    p = Path(raw)
+    if not p.is_absolute() or ".." in p.parts:
+        raise HTTPException(400, "请提供完整的绝对路径")
+    if _is_reparse_or_symlink(p):
+        raise HTTPException(403, "不允许打开链接或跳转目录")
+
+    settings = config_manager.settings
+    allowed = False
+    for cfg_root in (settings.photo_root, settings.index_share):
+        if cfg_root and cfg_root.strip() and _matches_allowed_root(p, Path(cfg_root.strip())):
+            allowed = True
+            break
+    if not allowed and exporter.is_allowed_export_dir(p):
+        allowed = True
+    if not allowed:
+        raise HTTPException(403, "仅允许打开已配置的图库、索引或本次导出目录")
     if not p.is_dir():
         raise HTTPException(404, "路径不存在")
+    resolved = p.resolve(strict=True)
     if os.name == "nt":
-        os.startfile(str(p))  # type: ignore[attr-defined]
-    return {"opened": str(p)}
+        os.startfile(str(resolved))  # type: ignore[attr-defined]
+    return {"opened": str(resolved)}
 
 
 @router.get("/jobs")
@@ -424,16 +480,49 @@ def sync_cancel():
 
 @router.post("/sync/purge-embeddings")
 def purge_sync_embeddings():
-    return _sync_call(sync.purge_remote_embeddings, runtime.db, _writable_settings())
+    settings = _writable_settings()
+    _stop_learning_or_409()
+    return _sync_call(sync.purge_remote_embeddings, runtime.db, settings)
+
+
+class CleanupRequest(BaseModel):
+    plan_id: str
+
+
+def _cleanup_settings():
+    settings = _writable_settings()
+    if settings.catalog_role == "reader":
+        raise HTTPException(403, "查阅端无法清理同步数据")
+    return settings
+
+
+@router.get("/sync/cleanup/preview")
+def preview_sync_cleanup():
+    return _sync_call(maintenance.preview_cleanup, _cleanup_settings())
+
+
+@router.post("/sync/cleanup")
+def cleanup_sync(body: CleanupRequest):
+    return _sync_call(maintenance.cleanup, _cleanup_settings(), body.plan_id)
 
 
 @router.post("/sync/run")
 def run_sync(body: SyncRequest | None = None):
     settings = _writable_settings()
+    _stop_learning_or_409()
     result = _sync_call(sync.sync_bidirectional, runtime.db, settings,
                         include_embeddings=body.include_embeddings if body else None)
     if result.get("pulled_ops") or result.get("bootstrapped_local") or result.get("downloaded_media"):
         preview_cache.clear()
+    if not settings.is_readonly:
+        scope = nas_folders.read_scope(runtime.db)
+        if scope and isinstance(scope, dict) and "selected" in scope:
+            synced_selected = scope.get("selected") or []
+            if synced_selected != config_manager.settings.nas_source_folders:
+                try:
+                    config_manager.update({"nas_source_folders": synced_selected})
+                except (OSError, ValueError):
+                    pass
     return result
 
 
@@ -445,6 +534,7 @@ def sync_conflicts():
 @router.post("/sync/conflicts/resolve-all")
 def resolve_all_sync_conflicts(body: ConflictRequest):
     _writable_settings()
+    _stop_learning_or_409()
     result = _sync_call(sync.resolve_all_conflicts, runtime.db, body.choice)
     preview_cache.clear()
     return result
@@ -453,6 +543,7 @@ def resolve_all_sync_conflicts(body: ConflictRequest):
 @router.post("/sync/conflicts/{conflict_id}/resolve")
 def resolve_sync_conflict(conflict_id: str, body: ConflictRequest):
     _writable_settings()
+    _stop_learning_or_409()
     result = _sync_call(sync.resolve_conflict, runtime.db, conflict_id, body.choice)
     preview_cache.clear()
     return result
@@ -465,7 +556,9 @@ def sync_revisions():
 
 @router.post("/sync/rollback")
 def rollback_sync(body: RollbackRequest):
-    return _sync_call(sync.rollback_revision, runtime.db, _writable_settings(), body.revision)
+    settings = _writable_settings()
+    _stop_learning_or_409()
+    return _sync_call(sync.rollback_revision, runtime.db, settings, body.revision)
 
 
 class IssueStatus(BaseModel):
@@ -510,10 +603,13 @@ def change_issue(issue_id: str, req: IssueStatus):
 
 
 def _issue_path(rel: str) -> Path:
+    from ..services.library import JPG_EXTS, RAW_EXTS
+
     root = Path(config_manager.settings.photo_root)
-    path = root / rel
-    if not rel or Path(rel).anchor or ".." in Path(rel).parts or not root.is_absolute():
+    if not rel or not root.is_absolute():
         raise ValueError("无效原片路径")
+    catalog.check_relative(rel, JPG_EXTS | RAW_EXTS)
+    path = root / rel
     current = root
     for part in Path(rel).parts:
         current /= part
@@ -543,7 +639,11 @@ def retry_issues(req: IssueRetry):
 
     def work(job, cancel):
         db = runtime.db
-        root = Path(config_manager.settings.photo_root)
+        settings = config_manager.settings
+        root = Path(settings.photo_root)
+        share = Path(settings.index_share) if settings.index_share.strip() else None
+        scope = nas_folders.read_scope(db)
+        excluded_roots = [root / f for f in scope.get("excluded", [])]
         ids = list(dict.fromkeys(req.issue_ids)) or [
             row["id"] for row in db.fetchall("SELECT id FROM issue_log WHERE status='open'")]
         resolved = failed = analyzed = 0
@@ -560,8 +660,12 @@ def retry_issues(req: IssueRetry):
             path = None
             try:
                 path = _issue_path(rel)
-                scan = True
-                if not pid or not db.fetchone("SELECT 1 FROM visible_photos WHERE id=?", (pid,)):
+                if any(path.is_relative_to(ex) for ex in excluded_roots) or (
+                    share is not None and share.is_absolute() and path.is_relative_to(share)
+                ):
+                    raise ValueError("该文件夹已移出图库，请先重新添加")
+                existing = db.fetchone("SELECT scanned FROM visible_photos WHERE id=?", (pid,)) if pid else None
+                if existing is None:
                     ext = path.suffix.lower()
                     if ext not in JPG_EXTS | RAW_EXTS:
                         raise ValueError("不支持的原片格式")
@@ -574,6 +678,8 @@ def retry_issues(req: IssueRetry):
                                 break
                     event = path.parent.relative_to(root)
                     pid, _, scan = _index_nas_pair_fast(jpg, raw, event.as_posix() if event.parts else root.name)
+                else:
+                    scan = not bool(existing["scanned"])
                 if scan:
                     _analyze_nas_photo(pid)
                     analyzed += 1

@@ -21,7 +21,7 @@ let logBytes = -1
 let logPending = []
 let logPendingBytes = 0
 let logFlushing = false
-let win, splash, tray, host, exited, origin, closing = false, quitting = false
+let win, splash, tray, host, exited, origin, started = false, shutdownRequested = false, closing = false, quitting = false
 
 function formatLog(message) {
   const text = Buffer.isBuffer(message)
@@ -94,7 +94,21 @@ function log(message) {
   void flushLog()
 }
 
-function fail(error) {
+function cleanupSmokeDir() {
+  if (!smoke) return
+  try {
+    fs.rmSync(home, { recursive: true, force: true })
+    return
+  } catch {}
+  try {
+    for (const entry of fs.readdirSync(home)) {
+      try { fs.rmSync(path.join(home, entry), { recursive: true, force: true }) } catch {}
+    }
+    fs.rmSync(home, { recursive: true, force: true })
+  } catch {}
+}
+
+async function fail(error) {
   if (quitting) return
   quitting = true
   log(error)
@@ -102,6 +116,13 @@ function fail(error) {
   if (!smoke) dialog.showErrorBox('本地引擎启动或运行失败', (error?.message || String(error)) + '\n日志文件 ' + logFile)
   else console.error(error, logFile)
   try { host?.stdin.end() } catch {}
+  if (smoke) {
+    if (exited) await Promise.race([exited, delay(2000, -1)])
+    try { if (host && host.exitCode === null) host.kill() } catch {}
+    try { if (win && !win.isDestroyed()) win.destroy() } catch {}
+    try { if (splash && !splash.isDestroyed()) splash.destroy() } catch {}
+    cleanupSmokeDir()
+  }
   app.exit(1)
 }
 
@@ -133,7 +154,10 @@ function launch() {
   const supervisor = app.isPackaged ? path.join(process.resourcesPath, 'BackendHost.exe')
     : path.join(__dirname, 'supervisor/BackendHost.exe')
   const portable = !smoke && ['config.json', 'library_data', 'portable.flag'].some(p => fs.existsSync(path.join(root, p)))
-  const config = path.join(portable ? root : home, 'config.json')
+  const envConfig = (process.env.NAS_CATALOG_CONFIG || '').trim()
+  const config = envConfig || path.join(portable ? root : home, 'config.json')
+  started = false
+  shutdownRequested = false
   host = spawn(supervisor, ['--parent-pid', String(process.pid), '--cwd', root, '--', python,
     '-B', '-X', 'utf8', 'scripts/desktop_backend.py', '--desktop-token-stdin'], {
     cwd: root, windowsHide: true,
@@ -141,22 +165,36 @@ function launch() {
   })
   host.stderr.on('data', log)
   host.stdin.on('error', log)
-  exited = new Promise(resolve => host.once('exit', code => {
-    resolve(code)
-    if (!quitting && !closing) fail(Error('本地引擎已退出 (' + code + ')'))
-  }))
+  exited = new Promise(resolve => {
+    host.once('error', () => resolve(-1))
+    host.once('exit', code => {
+      resolve(code)
+      if (shutdownRequested && code === 0 && !quitting && !closing) {
+        quitting = true
+        tray?.destroy()
+        flushLogSync()
+        cleanupSmokeDir()
+        app.exit(0)
+        return
+      }
+      if (started && !quitting && !closing) void fail(Error('本地引擎已退出 (' + code + ')'))
+    })
+  })
   return new Promise((resolve, reject) => {
     let settled = false
+    const rl = createInterface({ input: host.stdout })
     const finish = (fn, value) => {
       if (settled) return
       settled = true
       clearTimeout(timeout)
+      rl.close()
+      host.stdout?.resume()
       fn(value)
     }
     const timeout = setTimeout(() => finish(reject, Error('本地引擎启动超时')), 45000)
     host.once('error', err => finish(reject, err))
-    host.once('exit', code => finish(reject, Error('本地引擎提前退出 (' + code + ')')))
-    createInterface({ input: host.stdout }).on('line', line => {
+    host.once('close', code => finish(reject, Error('本地引擎提前退出 (' + code + ')')))
+    rl.on('line', line => {
       let event
       try { event = JSON.parse(line) } catch { return }
       if (event.ready && Number.isInteger(event.port) && event.port > 0 && event.port <= 65535) {
@@ -221,14 +259,33 @@ async function showCloseDialog(options) {
   return parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options)
 }
 
+async function abortStartup() {
+  if (quitting || closing) return
+  quitting = true
+  closing = true
+  try { host?.stdin.end() } catch {}
+  if (exited) await Promise.race([exited, delay(5000, -1)])
+  try { if (host && host.exitCode === null) host.kill() } catch {}
+  try { if (splash && !splash.isDestroyed()) splash.destroy() } catch {}
+  tray?.destroy()
+  flushLogSync()
+  cleanupSmokeDir()
+  app.exit(0)
+}
+
 async function forceQuit() {
   saveWindowState()
   quitting = true
   try { host?.stdin.end() } catch {}
   if (exited) await Promise.race([exited, delay(3000, -1)])
   try { if (host && host.exitCode === null) host.kill() } catch {}
+  if (smoke) {
+    try { if (win && !win.isDestroyed()) win.destroy() } catch {}
+    try { if (splash && !splash.isDestroyed()) splash.destroy() } catch {}
+  }
   tray?.destroy()
   flushLogSync()
+  cleanupSmokeDir()
   app.exit(0)
 }
 
@@ -269,12 +326,19 @@ async function close() {
     }
     saveWindowState()
     await request('shutdown', 'POST', 8000)
+    shutdownRequested = true
     try { host.stdin.end() } catch {}
     const code = await Promise.race([exited, delay(10000, -1)])
+    if (code === -1) throw Error('本地引擎停止超时')
     if (code !== 0 && smoke) throw Error('引擎退出失败 ' + code)
     quitting = true
+    if (smoke) {
+      try { if (win && !win.isDestroyed()) win.destroy() } catch {}
+      try { if (splash && !splash.isDestroyed()) splash.destroy() } catch {}
+    }
     tray?.destroy()
     flushLogSync()
+    cleanupSmokeDir()
     app.exit(0)
   } catch (error) {
     if (smoke || !host || host.exitCode !== null) return fail(error)
@@ -298,8 +362,20 @@ async function close() {
 async function start() {
   Menu.setApplicationMenu(null)
   splash = new BrowserWindow({ width: 420, height: 260, frame: false, resizable: false, icon })
+  splash.on('close', e => {
+    if (!win && !quitting) {
+      e.preventDefault()
+      void abortStartup()
+    }
+  })
   await splash.loadFile(path.join(__dirname, 'splash.html'))
+  if (quitting) return
   origin = await launch()
+  started = true
+  if (quitting) return
+  if (host && host.exitCode !== null && !closing) {
+    throw Error('本地引擎已退出 (' + host.exitCode + ')')
+  }
   session.defaultSession.webRequest.onBeforeSendHeaders({ urls: [origin + '/*'] }, (details, done) => {
     if (new URL(details.url).origin === origin) details.requestHeaders['X-Desktop-Token'] = token
     done({ requestHeaders: details.requestHeaders })
@@ -361,6 +437,28 @@ async function start() {
       e.preventDefault()
     }
   })
+  contents.on('render-process-gone', async (_e, details) => {
+    if (quitting || closing) return
+    const reason = details?.reason || 'unknown'
+    log('Renderer process gone: ' + reason)
+    if (smoke) {
+      await fail(Error('页面渲染进程异常退出: ' + reason))
+      return
+    }
+    const { response } = await showCloseDialog({
+      type: 'error',
+      message: '页面渲染进程意外中断',
+      detail: '原因：' + reason + '\n您可以尝试重新加载页面，或安全退出应用。',
+      buttons: ['重新加载', '退出应用'],
+      defaultId: 0,
+      cancelId: 1,
+    })
+    if (response === 0 && win && !win.isDestroyed()) {
+      win.loadURL(origin).catch(fail)
+    } else {
+      void close()
+    }
+  })
   ipcMain.on('minimize-to-tray', e => { if (e.sender === contents && win && !win.isDestroyed()) win.hide() })
   tray = new Tray(icon)
   tray.setToolTip('人物分类图库')
@@ -368,21 +466,56 @@ async function start() {
   tray.on('click', show)
   win.on('minimize', () => {})
   win.on('close', e => { if (!quitting) { e.preventDefault(); void close() } })
+  let loadFailed = null
+  if (smoke) {
+    contents.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (isMainFrame) {
+        loadFailed = Error(`页面加载失败 (${errorCode}): ${errorDescription} ${validatedURL || ''}`.trim())
+      }
+    })
+  }
   await win.loadURL(origin)
+  if (quitting) return
   if (maximized) win.maximize()
   win.show()
-  splash.destroy()
+  if (splash && !splash.isDestroyed()) splash.destroy()
   if (smoke) {
-    const ok = await contents.executeJavaScript("document.title === '人物分类图库' && fetch('/api/system/info').then(r => r.ok && r.json()).then(info => info.desktop_mode)")
-    if (!ok) throw Error('页面验证失败')
+    if (loadFailed) throw loadFailed
+    const ok = await contents.executeJavaScript(`(async () => {
+      if (document.title !== '人物分类图库') return { ok: false, reason: 'title:' + document.title }
+      const deadline = Date.now() + 5000
+      while (Date.now() < deadline) {
+        const root = document.querySelector('#root')
+        if (root && root.childElementCount > 0) break
+        await new Promise(r => setTimeout(r, 50))
+      }
+      const root = document.querySelector('#root')
+      if (!root || root.childElementCount <= 0) return { ok: false, reason: 'empty-root' }
+      const resp = await fetch('/api/system/info')
+      if (!resp.ok) return { ok: false, reason: 'info-http-' + resp.status }
+      const info = await resp.json()
+      return { ok: Boolean(info && info.desktop_mode), reason: info && info.desktop_mode ? 'ok' : 'not-desktop-mode' }
+    })()`)
+    if (loadFailed) throw loadFailed
+    if (!ok || !ok.ok) throw Error('页面验证失败: ' + (ok?.reason || 'unknown'))
     await close()
   }
 }
 
 app.setAppUserModelId('com.passen.nasphotocatalog')
-if (!app.requestSingleInstanceLock()) app.exit(smoke ? 1 : 0)
-else {
+if (!app.requestSingleInstanceLock()) {
+  cleanupSmokeDir()
+  app.exit(smoke ? 1 : 0)
+} else {
   app.on('second-instance', show)
-  app.on('before-quit', e => { if (win && !quitting) { e.preventDefault(); void close() } })
+  app.on('window-all-closed', () => {
+    if (!quitting) void (win ? close() : abortStartup())
+  })
+  app.on('before-quit', e => {
+    if (!quitting) {
+      e.preventDefault()
+      void (win ? close() : abortStartup())
+    }
+  })
   app.whenReady().then(start).catch(fail)
 }

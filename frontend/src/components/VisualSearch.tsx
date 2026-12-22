@@ -52,6 +52,7 @@ export function useVisualSearch(canPaste: boolean, onResults: () => void) {
   useEffect(() => {
     if (!canPaste && !open) return
     const paste = (e: ClipboardEvent) => {
+      if (!open && document.querySelector('dialog[open]')) return
       if (e.target instanceof Element && e.target.closest('input,textarea,[contenteditable=true]')) return
       const file = Array.from(e.clipboardData?.files ?? []).find(f => f.type.startsWith('image/'))
       if (!file) return

@@ -394,11 +394,19 @@ transfer_progress = dict(active=False, action="", phase="", current=0, total=0,
 
 
 def get_transfer_progress():
+    from .sync import engine
+    progress = engine.get_sync_progress()
+    if progress["action"] == "reader_v3" and progress["active"]:
+        return progress
     with _state_lock:
         return transfer_progress.copy()
 
 
 def cancel_transfer():
+    from .sync import engine
+    progress = engine.get_sync_progress()
+    if progress["action"] == "reader_v3" and progress["active"]:
+        return engine.cancel_sync()
     with _state_lock:
         if not transfer_progress["active"] or transfer_progress["phase"] == "commit":
             return False
@@ -535,6 +543,18 @@ def _prepared(db, settings, folder, expected_plan_id: str | None = None):
         yield stage, _prepare(db, settings, stage)
 
 
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    delays = (0.02, 0.04, 0.06, 0.08, 0.10, 0.12, 0.15)
+    for attempt in range(8):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == 7:
+                raise
+            time.sleep(delays[attempt])
+
+
 def _replace(path: Path, source) -> None:
     with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".npc-", suffix=".tmp", delete=False) as tmp:
         pending = Path(tmp.name)
@@ -544,8 +564,10 @@ def _replace(path: Path, source) -> None:
             else:
                 source.seek(0)
                 shutil.copyfileobj(source, tmp, length=1024 * 1024)
+            tmp.flush()
+            os.fsync(tmp.fileno())
             tmp.close()
-            os.replace(pending, path)
+            _replace_with_retry(pending, path)
         finally:
             tmp.close()
             pending.unlink(missing_ok=True)
@@ -563,6 +585,7 @@ def publish(db: Database, settings: AppSettings, *, expected_plan_id: str | None
             raise ValueError("维护端尚无照片，已保留原有共享索引")
         media = _media_dir(folder)
         media.mkdir(parents=True, exist_ok=True)
+        _check_local_disk_space(db.library_dir, int(estimate.get("delta_upload_bytes") or 0))
         with tempfile.TemporaryDirectory(dir=db.library_dir) as scratch:
             replaced: list[tuple[Path, Path | None]] = []
             replaced_lock = threading.Lock()
@@ -604,16 +627,19 @@ def publish(db: Database, settings: AppSettings, *, expected_plan_id: str | None
             except Exception:
                 try:
                     header = _read_manifest(folder)
-                except FileNotFoundError:
+                except (OSError, ValueError):
                     header = {}
                 if header == info or (header and header["revision"] >= info["revision"]):
                     raise
                 for target, backup in reversed(replaced):
-                    if backup is None:
-                        target.unlink(missing_ok=True)
-                    else:
-                        with backup.open("rb") as src:
-                            _replace(target, src)
+                    try:
+                        if backup is None:
+                            target.unlink(missing_ok=True)
+                        else:
+                            with backup.open("rb") as src:
+                                _replace(target, src)
+                    except (OSError, ValueError):
+                        continue
                 raise
         leftovers = 0
         for path in [*(media / (key + ".webp") for key in orphaned), folder / ARCHIVE]:
@@ -788,8 +814,14 @@ def sync(db: Database, settings: AppSettings) -> dict[str, Any]:
         if has_local_edits:
             raise ValueError("当前工作站包含本机图库或未同步的修改，请使用「双向同步 NAS」以免覆盖本机标注")
     folder = Path(settings.index_share)
+    if settings.is_readonly or settings.catalog_role == "reader":
+        from .sync import engine
+        if db.sync_base_revision() or (folder / engine.V3_DIR / engine.V3_MANIFEST).is_file():
+            return engine.sync_bidirectional(db, settings, pull_only=True)
     if (folder / MANIFEST).is_file():
         return _sync_v2(db, folder)
+    if not (folder / ARCHIVE).is_file():
+        raise ValueError("未找到可用的 NAS 索引，请检查共享目录并确认维护端已完成同步")
     with tempfile.TemporaryFile(dir=db.library_dir) as stage:
         with (folder / ARCHIVE).open("rb") as source:
             shutil.copyfileobj(source, stage, length=1024 * 1024)

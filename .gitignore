@@ -28,6 +28,7 @@ backend/.venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.test-tmp/
 *.egg-info/
 backend/build/
 node_modules/

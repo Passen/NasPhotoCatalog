@@ -110,9 +110,22 @@ def main():
     args = parser.parse_args()
     files = list(app_files(ROOT))
     names = {name for _, name in files}
-    if not {"frontend/dist/index.html", "frontend/dist/fonts/Inter-LICENSE.txt",
-            "backend/app/main.py", "backend/app/services/visual_search.py"} <= names:
-        parser.error("缺少应用、前端入口或字体许可文件")
+    required = {
+        "frontend/dist/index.html",
+        "frontend/dist/fonts/Inter-LICENSE.txt",
+        "backend/app/main.py",
+        "backend/app/services/visual_search.py",
+        "backend/app/services/deferred_faces.py",
+        "backend/app/services/review_actions.py",
+        "backend/app/services/sync/engine.py",
+        "backend/app/services/sync/recovery.py",
+        "backend/app/services/sync/maintenance.py",
+        "scripts/launch.py",
+        "start-reader.bat",
+    }
+    missing = sorted(required - names)
+    if missing:
+        parser.error("缺少关键应用、脚本或前端文件: " + ", ".join(missing))
     for asset in re.findall(r'(?:href|src)="/([^"]+)"', (ROOT / "frontend/dist/index.html").read_text("utf8")):
         if "frontend/dist/" + asset not in names:
             parser.error(f"前端资源缺失 {asset}")

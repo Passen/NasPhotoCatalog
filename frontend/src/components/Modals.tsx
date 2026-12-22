@@ -72,6 +72,7 @@ interface ExportModalProps {
   resultIds?: string[]
   folder?: string
   query?: string
+  roleTag?: string
   selectedPersonIds: string[]
   persons: PersonOut[]
   libraryTotal?: number
@@ -84,6 +85,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   resultIds: visualIds,
   folder = '',
   query = '',
+  roleTag = '',
   selectedPersonIds,
   persons,
   libraryTotal,
@@ -93,7 +95,7 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [useCheckedOnly, setUseCheckedOnly] = useState(Boolean(photoIds?.length))
   const activePhotoIds = useCheckedOnly && photoIds?.length ? photoIds : undefined
   const resultIds = activePhotoIds ?? visualIds
-  const explicit = single || resultIds
+  const explicit = Boolean(single || resultIds)
   const [format,setFormat] = useState<'both'|'jpg'|'raw'>('both')
   const [structure,setStructure] = useState(false)
   const [outputDir, setOutputDir] = useState(()=>{
@@ -109,40 +111,61 @@ export const ExportModal: React.FC<ExportModalProps> = ({
   const [useHardlinks, setUseHardlinks] = useState(false)
   const [est, setEst] = useState<ExportEstimate | null>(null)
   const [err, setErr] = useState('')
+  const [submitting, setSubmitting] = useState(false)
   const picker = useFolderPicker('选择原片导出目录', setOutputDir, setErr)
+  const roleLabel = roleTag === '__uncategorized__' ? '未分类' : roleTag
   const scope = [
     dateFrom && dateFrom+' 起', dateTo && '至 '+dateTo, onlyRaw && '仅 RAW',
     folder && `目录「${folder}」`,
+    roleTag && `分类「${roleLabel}」`,
     selectedPersonIds.length > 0 && `人物：${persons.filter((p) => selectedPersonIds.includes(p.id)).map((p) => p.name).join(personMode==='any'?' 或 ':' + ')}`,
     query && `搜索「${query}」`,
   ].filter(Boolean).join(' · ')
   const isFullLibrary = !explicit && !scope
 
+  const singleId = single?.id ?? ''
+  const hasResultIds = resultIds !== undefined
+  const resultIdsKey = resultIds ? resultIds.join(',') : ''
+  const personIdsKey = selectedPersonIds.join(',')
+  const effectiveHardlinks = groupByPerson && useHardlinks
+
   useEffect(() => {
     const ctrl = new AbortController()
     const timer = window.setTimeout(() => {
+      const isExplicit = Boolean(singleId || hasResultIds)
+      const photoIdList = singleId ? [singleId] : (hasResultIds ? (resultIdsKey ? resultIdsKey.split(',') : []) : [])
+      const personIdList = !isExplicit && personIdsKey ? personIdsKey.split(',') : []
       api.estimateExport({
         output_dir: debouncedOutputDir.trim(),
-        folder: explicit ? '' : folder,
-        q: explicit ? '' : query,
-        photo_ids: single ? [single.id] : resultIds ?? [],
-        person_ids: explicit ? [] : selectedPersonIds,
+        folder: isExplicit ? '' : folder,
+        q: isExplicit ? '' : query,
+        photo_ids: photoIdList,
+        person_ids: personIdList,
+        role_tag: isExplicit ? undefined : (roleTag || undefined),
         group_by_person: groupByPerson,
         preserve_structure: structure,
         file_format: format,
-        use_hardlinks: useHardlinks,
-        ...(!explicit && { date_from: dateFrom, date_to: dateTo, person_mode: personMode, only_raw: onlyRaw }),
-      }, ctrl.signal).then(setEst).catch(() => {})
+        use_hardlinks: effectiveHardlinks,
+        ...(!isExplicit && { date_from: dateFrom, date_to: dateTo, person_mode: personMode, only_raw: onlyRaw }),
+      }, ctrl.signal)
+        .then((res) => { if (!ctrl.signal.aborted) setEst(res) })
+        .catch(() => { if (!ctrl.signal.aborted) setEst(null) })
     }, 150)
     return () => { window.clearTimeout(timer); ctrl.abort() }
-  }, [debouncedOutputDir, explicit, folder, query, single, resultIds, selectedPersonIds, groupByPerson, structure, format, useHardlinks, dateFrom, dateTo, personMode, onlyRaw])
+  }, [
+    debouncedOutputDir, singleId, hasResultIds, resultIdsKey, folder, query,
+    personIdsKey, roleTag, groupByPerson, structure, format, effectiveHardlinks,
+    dateFrom, dateTo, personMode, onlyRaw,
+  ])
 
   const fmtSize = (b: number) => b >= 1073741824 ? (b / 1073741824).toFixed(2) + ' GB' : (b / 1048576).toFixed(1) + ' MB'
 
   const submit = async () => {
+    if (submitting || picker.picking) return
     setErr('')
     if (!single && resultIds?.length === 0) return setErr('没有匹配的照片可以导出')
     if (!outputDir.trim()) return setErr('请输入导出目录路径')
+    setSubmitting(true)
     try {
       const job = await api.startExport({
         output_dir: outputDir.trim(),
@@ -150,8 +173,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({
         q: explicit ? '' : query,
         photo_ids: single ? [single.id] : resultIds ?? [],
         person_ids: explicit ? [] : selectedPersonIds,
+        role_tag: explicit ? undefined : (roleTag || undefined),
         group_by_person: groupByPerson, preserve_structure:structure,file_format:format,
-        use_hardlinks: useHardlinks,
+        use_hardlinks: groupByPerson && useHardlinks,
         ...(!explicit && {date_from:dateFrom,date_to:dateTo,person_mode:personMode,only_raw:onlyRaw}),
       })
       try { localStorage.setItem('npc_last_export_dir',outputDir.trim()) } catch {}
@@ -159,18 +183,20 @@ export const ExportModal: React.FC<ExportModalProps> = ({
       onClose()
     } catch (e: any) {
       setErr(e.message)
+    } finally {
+      setSubmitting(false)
     }
   }
 
   return (
-    <Sheet onClose={onClose}>
+    <Sheet onClose={() => { if (!submitting && !picker.picking) onClose() }}>
       <div className="bg-white border border-gray-200 rounded-xl w-full max-w-lg shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-gray-200">
           <h3 id="sheet-title" className="font-semibold text-base">
             {single ? '导出当前原片' : '批量导出 NAS 原片'}
           </h3>
 
-          <button onClick={onClose} aria-label="关闭" className="icon-control"><X size={18} /></button>
+          <button disabled={submitting || picker.picking} onClick={onClose} aria-label="关闭" className="icon-control"><X size={18} /></button>
         </div>
         <div className="p-5 space-y-4 text-sm">
           {isFullLibrary && (
@@ -236,13 +262,13 @@ export const ExportModal: React.FC<ExportModalProps> = ({
           {err && <div role="alert" className="text-xs text-red-700 bg-red-50 px-3 py-2 rounded-lg">{err}</div>}
         </div>
         <div className="flex justify-end gap-2 px-5 py-3.5 bg-gray-100 border-t border-gray-200">
-          <button onClick={onClose} className="px-4 py-1.5 text-sm text-gray-700">取消</button>
+          <button disabled={submitting || picker.picking} onClick={onClose} className="px-4 py-1.5 text-sm text-gray-700">取消</button>
           <button
-            disabled={picker.picking}
+            disabled={picker.picking || submitting}
             onClick={submit}
             className="px-5 py-1.5 text-sm font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg"
           >
-            开始导出
+            {submitting ? '启动中…' : '开始导出'}
           </button>
         </div>
       </div>
@@ -293,19 +319,21 @@ export function ExportErrorsModal({ errors, onClose }: { errors: string[]; onClo
 interface SettingsModalProps {
   onIssues:()=>void
   canPublish: boolean
+  busy?: boolean
   onPublish: () => void
   sysInfo: SystemInfo
   onClose: () => void
   onSaved: () => void | Promise<void>
 }
 
-export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, onSaved, onPublish, canPublish, onIssues }) => {
+export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, onSaved, onPublish, canPublish, busy = false, onIssues }) => {
   const [history, setHistory] = useState<SyncRevision[]>([])
   const loadHistory = async () => {
     try { setHistory((await api.syncRevisions()).revisions) }
     catch (e: any) { setStatusMsg(''); setErrorMsg(e.message) }
   }
   const rollback = async (revision: number) => {
+    if (busy || saving) return
     if (!window.confirm('将 NAS 切回 R' + revision + '？后续版本将退出当前历史。本机数据不变，已同步较新版本的工作站需要使用新索引目录重新接入。')) return
     setSaving(true)
     setErrorMsg('')
@@ -331,9 +359,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
   const [errorMsg, setErrorMsg] = useState('')
   const [saving, setSaving] = useState(false)
   const [pickerError, setPickerError] = useState('')
-  const photoRootPicker = useFolderPicker('选择 NAS 原片根目录', setPhotoRoot, setPickerError, photoRoot)
-  const indexSharePicker = useFolderPicker('选择 NAS 共享索引目录', setIndexShare, setPickerError, indexShare)
-  const picker = useFolderPicker('选择本机索引与缓存目录', setLibraryDir, setPickerError, libraryDir)
+  const photoRootPicker = useFolderPicker('选择 NAS 原片根目录', setPhotoRoot, setPickerError, sysInfo.reader_only ? '' : photoRoot)
+  const indexSharePicker = useFolderPicker('选择 NAS 共享索引目录', setIndexShare, setPickerError, sysInfo.reader_only ? '' : indexShare)
+  const picker = useFolderPicker('选择本机索引与缓存目录', setLibraryDir, setPickerError, sysInfo.reader_only ? '' : libraryDir)
   const anyPicking = picker.picking || photoRootPicker.picking || indexSharePicker.picking
   const [engines, setEngines] = useState(sysInfo)
   const [engineError, setEngineError] = useState(false)
@@ -351,22 +379,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
   }, [deferred])
 
   const save = async () => {
+    if (busy || saving || anyPicking) return
     setSaving(true)
     setErrorMsg('')
     setStatusMsg('')
+    const trimmedLibraryDir = libraryDir.trim()
+    const trimmedPhotoRoot = photoRoot.trim()
+    const trimmedIndexShare = indexShare.trim()
     try {
       await api.updateSettings({
         device_name: deviceName.trim() || s.device_name,
-        check_updates_on_start: updates,
-        sync_embeddings: embeddings,
-        photo_root: photoRoot.trim(),
-        index_share: indexShare.trim(),
-        library_dir: libraryDir,
-        passerby_min_rel_size: minRelSize,
-        face_auto_threshold: autoThresh,
-        face_cluster_eps: clusterEps,
+        photo_root: trimmedPhotoRoot,
+        index_share: trimmedIndexShare,
+        library_dir: trimmedLibraryDir,
+        ...(sysInfo.reader_only ? {} : {
+          check_updates_on_start: updates,
+          sync_embeddings: embeddings,
+          passerby_min_rel_size: minRelSize,
+          face_auto_threshold: autoThresh,
+          face_cluster_eps: clusterEps,
+        }),
       })
-      if (libraryDir !== s.library_dir || photoRoot.trim() !== s.photo_root || indexShare.trim() !== s.index_share) {
+      if (trimmedLibraryDir !== s.library_dir || trimmedPhotoRoot !== s.photo_root || trimmedIndexShare !== s.index_share) {
         window.location.reload()
         return
       }
@@ -380,14 +414,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
   }
 
   return (
-    <Sheet onClose={onClose}>
+    <Sheet onClose={() => { if (!saving && !anyPicking) onClose() }}>
       <div className="bg-white border border-gray-200 rounded-xl w-full max-w-2xl max-h-[88vh] flex flex-col shadow-2xl overflow-hidden">
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-gray-200">
           <h3 id="sheet-title" className="font-semibold text-base flex items-center gap-2">
             <Sliders size={16} className="text-blue-700" /> 图库设置
           </h3>
-          <button className="control" onClick={onIssues}>资料库健康 · 问题原片</button>
-          <button onClick={onClose} aria-label="关闭" className="icon-control"><X size={18} /></button>
+          <button className="control" disabled={saving || anyPicking} onClick={onIssues}>资料库健康 · 问题原片</button>
+          <button disabled={saving || anyPicking} onClick={onClose} aria-label="关闭" className="icon-control"><X size={18} /></button>
         </div>
         <div className="p-5 overflow-y-auto space-y-5 text-sm">
           <div className="engine-note">
@@ -403,17 +437,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
             <label className="block">本机名称
               <input className="ml-3 border rounded px-3 py-2" value={deviceName} onChange={e => setDeviceName(e.target.value)} />
             </label>
-            <label className="block"><input type="checkbox" checked={updates} onChange={e => setUpdates(e.target.checked)} /> 启动时检查 NAS 更新</label>
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <label className="flex items-center gap-1.5">
-                <input type="checkbox" checked={embeddings} onChange={e => setEmbeddings(e.target.checked)} />
-                同步人脸特征向量用于跨机 AI 分类（默认关闭，仅受信任局域网建议开启）
-              </label>
-              {!sysInfo.reader_only && (
+            {!sysInfo.reader_only && <>
+              <label className="block"><input type="checkbox" checked={updates} onChange={e => setUpdates(e.target.checked)} /> 启动时检查 NAS 更新</label>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <label className="flex items-center gap-1.5">
+                  <input type="checkbox" checked={embeddings} onChange={e => setEmbeddings(e.target.checked)} />
+                  同步人脸特征向量用于跨机 AI 分类（默认关闭，仅受信任局域网建议开启）
+                </label>
                 <button
                   type="button"
                   className="control secondary"
-                  disabled={saving || indexShare !== s.index_share}
+                  disabled={busy || saving || indexShare !== s.index_share}
                   onClick={async () => {
                     if (!window.confirm('确认删除 NAS 共享目录中已上传的历史人脸向量包？本机已识别的人脸向量不受影响。')) return
                     setSaving(true)
@@ -428,19 +462,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
                 >
                   清理 NAS 历史向量包
                 </button>
-              )}
-            </div>
-            {!sysInfo.reader_only && <>
+              </div>
               <details onToggle={e => { if (e.currentTarget.open) void loadHistory() }}>
                 <summary className="cursor-pointer">历史版本与回退</summary>
                 {!history.length && <p>暂无版本记录</p>}
                 {history.map((r, i) => <div key={r.commit_id} className="flex items-center gap-2 py-1">
                   <span>R{r.revision} · {r.device_name} · {r.published_at.replace('T', ' ')}</span>
                   {i === 0 ? '当前版本' : <button type="button" className="control secondary"
-                    disabled={saving || indexShare !== s.index_share} onClick={() => void rollback(r.revision)}>回退</button>}
+                    disabled={busy || saving || indexShare !== s.index_share} onClick={() => void rollback(r.revision)}>回退</button>}
                 </div>)}
               </details>
-              <button type="button" className="control secondary" disabled={!canPublish || saving || indexShare !== s.index_share}
+              <button type="button" className="control secondary" disabled={busy || !canPublish || saving || indexShare !== s.index_share}
                 onClick={onPublish}>高级兼容 · 发布 v2 索引</button>
             </>}
             <div className="space-y-1">
@@ -533,9 +565,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({ sysInfo, onClose, 
           {errorMsg && <div role="alert" className="text-xs text-red-700 bg-red-50 px-3 py-2 rounded-lg">{errorMsg}</div>}
         </div>
         <div className="flex justify-end gap-2 px-5 py-3.5 bg-gray-100 border-t border-gray-200">
-          <button onClick={onClose} className="px-4 py-1.5 text-sm text-gray-700">取消</button>
+          <button disabled={saving || anyPicking} onClick={onClose} className="px-4 py-1.5 text-sm text-gray-700">取消</button>
           <button
-            disabled={saving || anyPicking}
+            disabled={busy || saving || anyPicking}
+            title={busy ? '后台任务运行中，完成后可保存设置' : undefined}
             onClick={save}
             className="px-5 py-1.5 text-sm font-medium bg-blue-600 hover:bg-blue-700 text-white rounded-lg flex items-center gap-1"
           >
@@ -814,7 +847,7 @@ export function SyncConflictsModal({ onClose, onContinue }: { onClose: () => voi
     } catch (e: any) { setError(e.message) }
     finally { setBusy(false) }
   }
-  return <Sheet onClose={onClose}>
+  return <Sheet onClose={() => { if (!busy) onClose() }}>
     <div className="p-5 space-y-4 overflow-y-auto max-h-[75vh]">
       <div className="flex justify-between items-center gap-3 flex-wrap">
         <h2 id="sheet-title" className="font-semibold">
@@ -827,7 +860,7 @@ export function SyncConflictsModal({ onClose, onContinue }: { onClose: () => voi
               <button type="button" disabled={busy} className="control secondary" onClick={() => void resolveAll('keep_remote')}>全部采用 NAS</button>
             </>
           )}
-          <button aria-label="关闭" onClick={onClose}><X size={18} /></button>
+          <button aria-label="关闭" disabled={busy} onClick={onClose}><X size={18} /></button>
         </div>
       </div>
       {error && <p role="alert" className="text-red-700">{error}</p>}
@@ -859,7 +892,7 @@ export function SyncConflictsModal({ onClose, onContinue }: { onClose: () => voi
           </div>
         </section>
       })}
-      {items?.length === 0 && <button className="control primary" onClick={onContinue}>继续同步</button>}
+      {items?.length === 0 && <button disabled={busy} className="control primary" onClick={onContinue}>继续同步</button>}
     </div>
   </Sheet>
 }
@@ -870,8 +903,8 @@ const issueLabels:Record<string,string> = {
 }
 const states = {open:'待处理',ignored:'已忽略',resolved:'已恢复'} as const
 
-export function IssuesModal({root,readonly,job,track,refresh,onClose}:{
-  root:string; readonly:boolean; job:JobState|null; track:(job:JobState)=>void
+export function IssuesModal({root,readonly,busy:externalBusy=false,job,track,refresh,onClose}:{
+  root:string; readonly:boolean; busy?:boolean; job:JobState|null; track:(job:JobState)=>void
   refresh:()=>Promise<unknown>; onClose:()=>void
 }) {
   const [status,setStatus]=useState<IssueStatus>('open')
@@ -880,8 +913,11 @@ export function IssuesModal({root,readonly,job,track,refresh,onClose}:{
   const [offset,setOffset]=useState(0)
   const [data,setData]=useState<IssuePage>()
   const [msg,setMsg]=useState('')
+  const [acting,setActing]=useState(false)
+  const actingRef=useRef(false)
   const [tick,reload]=React.useReducer(n=>n+1,0)
-  const busy=job?.status==='queued'||job?.status==='running'
+  const jobRunning=job?.status==='queued'||job?.status==='running'
+  const writeBusy=externalBusy||jobRunning||acting
   useEffect(()=>{
     const controller=new AbortController()
     const timer=setTimeout(()=>api.issues(status,category,q,offset,controller.signal).then(page=>{
@@ -890,20 +926,27 @@ export function IssuesModal({root,readonly,job,track,refresh,onClose}:{
       else setData(page)
     }).catch(e=>{if (!controller.signal.aborted) setMsg(e.message)}),150)
     return ()=>{clearTimeout(timer);controller.abort()}
-  },[status,category,q,offset,tick,busy])
+  },[status,category,q,offset,tick,jobRunning])
   async function act(fn:()=>Promise<unknown>) {
+    if (actingRef.current) return
+    actingRef.current=true
+    setActing(true)
     setMsg('')
     try { await fn() } catch(e:any) {setMsg(e.message)}
+    finally {
+      actingRef.current=false
+      setActing(false)
+    }
   }
   return <Sheet onClose={onClose}><div className="issue-sheet text-sm">
     <header className="space-y-3">
       <h3 id="sheet-title">资料库健康 · 问题原片清单</h3>
       <div className="flex gap-2 flex-wrap">
         {!readonly && <>
-          <button className="control primary" disabled={busy} onClick={()=>act(()=>api.auditIssues().then(track))}>排查未入库/损坏原片</button>
-          <button className="control" disabled={busy||!data?.summary.open} onClick={()=>act(()=>api.retryIssues().then(track))}>重试待处理原片</button>
+          <button className="control primary" disabled={writeBusy} onClick={()=>act(()=>api.auditIssues().then(track))}>排查未入库/损坏原片</button>
+          <button className="control" disabled={writeBusy||!data?.summary.open} onClick={()=>act(()=>api.retryIssues().then(track))}>重试待处理原片</button>
         </>}
-        <button className="control" title="导出此类别的全部状态" onClick={()=>act(()=>api.exportIssues(category))}>导出 CSV</button>
+        <button className="control" disabled={acting} title="导出此类别的全部状态" onClick={()=>act(()=>api.exportIssues(category))}>导出 CSV</button>
       </div>
       <div className="review-tabs">
         {(Object.keys(states) as IssueStatus[]).map(k=><button key={k} aria-pressed={k===status}
@@ -914,8 +957,8 @@ export function IssuesModal({root,readonly,job,track,refresh,onClose}:{
         </select>
         <input placeholder="搜索文件名、路径或原因" value={q} onChange={e=>{setQ(e.target.value);setOffset(0)}}/>
       </div>
-      <p role="status">{busy ? job.message : job?.kind.endsWith('_issues') ? job.error||job.message : ''} {msg}</p>
-      {busy && <progress className="w-full" max={1} value={job.total?job.progress:undefined}/>}
+      <p role="status">{jobRunning ? job?.message : job?.kind.endsWith('_issues') ? job.error||job.message : ''} {msg}</p>
+      {jobRunning && job && <progress className="w-full" max={1} value={job.total?job.progress:undefined}/>}
     </header>
     <section className="divide-y">
       {data?.total===0 && <p className="py-10 text-center text-gray-500">当前筛选下没有问题原片</p>}
@@ -924,14 +967,14 @@ export function IssuesModal({root,readonly,job,track,refresh,onClose}:{
         <p className="text-gray-500">{row.rel_path} · {row.file_size.toLocaleString()} 字节 · 重试 {row.retry_count} 次</p>
         <p>{row.detail}</p>
         <div className="flex gap-4 text-blue-700">
-          <button onClick={()=>act(async()=>{
+          <button disabled={acting} onClick={()=>act(async()=>{
             await navigator.clipboard.writeText([root,row.rel_path].join('/').split('/').join(String.fromCharCode(92)))
             setMsg('已复制路径')
           })}>复制路径</button>
-          <button onClick={()=>act(()=>api.revealIssue(row.id))}>定位文件</button>
+          <button disabled={acting} onClick={()=>act(()=>api.revealIssue(row.id))}>定位文件</button>
           {!readonly && <>
-            <button disabled={busy} onClick={()=>act(()=>api.retryIssues([row.id]).then(track))}>重试</button>
-            <button disabled={busy} onClick={()=>act(async()=>{
+            <button disabled={writeBusy} onClick={()=>act(()=>api.retryIssues([row.id]).then(track))}>重试</button>
+            <button disabled={writeBusy} onClick={()=>act(async()=>{
               await api.issueStatus(row.id,row.status==='open'?'ignored':'open')
               reload()
               await refresh()

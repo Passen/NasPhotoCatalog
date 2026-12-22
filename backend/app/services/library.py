@@ -6,6 +6,8 @@ import os
 import re
 import stat
 import threading
+import time
+import uuid
 from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
@@ -332,14 +334,29 @@ def scan_folder_pairs(
     return pairs
 
 
+def replace_with_retry(src: Path, dest: Path, *, attempts: int = 6) -> None:
+    """Atomically replace dest with src, retrying briefly on transient Windows Defender/antivirus locks."""
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dest)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.005 * (attempt + 1))
+
+
 def save_webp(img_bgr: np.ndarray, dest: Path, quality: int = 84) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     ok, buf = cv2.imencode(".webp", img_bgr, [int(cv2.IMWRITE_WEBP_QUALITY), quality])
     if not ok:
         raise RuntimeError(f"无法编码 WebP: {dest}")
-    tmp = dest.with_suffix(".tmp")
-    tmp.write_bytes(buf.tobytes())
-    os.replace(tmp, dest)
+    tmp = dest.parent / f".{dest.name}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        tmp.write_bytes(buf.tobytes())
+        replace_with_retry(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 class PreviewImageCache:

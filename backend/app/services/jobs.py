@@ -7,7 +7,7 @@ from typing import Any, Callable
 from ..models import JobState
 
 
-_READONLY_JOB_KINDS = frozenset({"export", "audit_issues"})
+_READONLY_JOB_KINDS = frozenset({"export"})
 
 
 class JobManager:
@@ -58,7 +58,8 @@ class JobManager:
 
         t = threading.Thread(target=runner, daemon=True)
         t.start()
-        return job
+        with self._lock:
+            return job.model_copy(deep=True)
 
     def update(
         self,
@@ -87,6 +88,14 @@ class JobManager:
     def busy(self) -> bool:
         with self._lock:
             return any(j.status in ("running", "queued") for j in self._jobs.values())
+
+    def allows_people_edits(self) -> bool:
+        """Import/analyze only add new faces. Structural changes still require exclusive access."""
+        with self._lock:
+            return all(
+                j.kind in _READONLY_JOB_KINDS or j.kind in {"import", "analyze"}
+                for j in self._jobs.values() if j.status in ("running", "queued")
+            )
 
     def busy_writing(self) -> bool:
         with self._lock:

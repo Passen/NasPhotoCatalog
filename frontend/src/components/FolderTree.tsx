@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { ChevronDown, ChevronRight, Folder, FolderOpen, RefreshCw, X } from 'lucide-react'
 
 type FolderInfo = { path: string; count: number }
@@ -41,7 +41,7 @@ function buildTree(folders: FolderInfo[]) {
   return { roots: roots.sort(compare), nodes }
 }
 
-export function FolderTree({ folders, active, query, publisher, busy, select, scan, remove }: Props) {
+export const FolderTree = React.memo(function FolderTree({ folders, active, query, publisher, busy, select, scan, remove }: Props) {
   const tree = useMemo(() => buildTree(folders), [folders])
   const [manual, setManual] = useState<Set<string>>(new Set())
   const rawTerm = query.trim().toLowerCase()
@@ -132,4 +132,4 @@ export function FolderTree({ folders, active, query, publisher, busy, select, sc
         {truncated && <p className="text-xs">仅展示前 300 个匹配目录，请输入更精确关键词</p>}
       </>
     )
-}
+})

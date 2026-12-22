@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { Calendar, CheckSquare, FolderPlus, Sparkles, X } from 'lucide-react'
+import { Calendar, CheckSquare, FolderPlus, Loader2, Sparkles, X } from 'lucide-react'
 import { api } from '../api'
 import { EmptyAlbum, PhotoGrid } from './PhotoGrid'
 import type { PersonOut, PhotoSummary, TimelineYear } from '../types'
@@ -20,6 +20,8 @@ interface LibraryViewProps {
   reader: boolean
   publisher: boolean
   total: number
+  hasMore: boolean
+  loadingPhotos?: boolean
   loadingMore: boolean
   onMore: () => void
   photos: PhotoSummary[]
@@ -27,9 +29,11 @@ interface LibraryViewProps {
   banner?: React.ReactNode
   activeFolder: string
   selectedPersons?: PersonOut[]
+  selectedRoleTag?: string
   pendingAnalysisCount?: number
   jobBusy?: boolean
   onClearPersons?: () => void
+  onClearRoleTag?: () => void
   onAnalyzePending?: () => void
   onReveal?: (photo: PhotoSummary) => void
   onOpenReview: (index: number) => void
@@ -46,6 +50,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   filters:f,selectionKey,canClear,selectedIds,onSelectionChange,onExportIds,scrollTopRef,reader,
   publisher,
   total,
+  hasMore,
+  loadingPhotos = false,
   loadingMore,
   onMore,
   photos,
@@ -53,9 +59,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   banner,
   activeFolder,
   selectedPersons = [],
+  selectedRoleTag = '',
   pendingAnalysisCount = 0,
   jobBusy = false,
   onClearPersons,
+  onClearRoleTag,
   onAnalyzePending,
   onReveal,
   onOpenReview,
@@ -109,7 +117,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       if (
         el.scrollTop > 20
         && !loadingMore
-        && photos.length < total
+        && !loadingPhotos
+        && hasMore
         && el.scrollHeight - el.scrollTop - el.clientHeight < 500
       ) {
         onMore()
@@ -117,12 +126,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     }
     el.addEventListener('scroll', handleScroll, { passive: true })
     return () => el.removeEventListener('scroll', handleScroll)
-  }, [banner, loadingMore, photos.length, total, onMore, scrollTopRef])
+  }, [banner, loadingMore, loadingPhotos, hasMore, onMore, scrollTopRef])
 
+  const selectedPersonIdsKey = selectedPersons.map(p => p.id).join(',')
   useEffect(() => {
     if (banner || !hasPhotos) { setTimeline([]); return }
     const ctrl = new AbortController()
-    api.getTimeline(activeFolder, selectedPersons.map(p => p.id), f.personMode, ctrl.signal)
+    const personIdList = selectedPersonIdsKey ? selectedPersonIdsKey.split(',') : []
+    api.getTimeline(activeFolder, personIdList, f.personMode, ctrl.signal, selectedRoleTag)
       .then(res => {
         if (ctrl.signal.aborted) return
         setTimeline(res.years)
@@ -134,7 +145,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       })
       .catch(() => {})
     return () => ctrl.abort()
-  }, [banner, hasPhotos, activeFolder, selectedPersons.map(p => p.id).join(','), f.personMode])
+  }, [banner, hasPhotos, activeFolder, selectedPersonIdsKey, selectedRoleTag, f.personMode])
 
   React.useEffect(() => {
     if (!canClear || (!selected.size && !selectMode)) return
@@ -171,7 +182,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     updateSelected(next)
   }
 
-  if (!banner && !hasPhotos && !photos.length) {
+  if (!banner && !hasPhotos && !photos.length && !loadingPhotos) {
     return (
       <EmptyAlbum
         title={reader ? '同步 NAS 人物索引' : '建立 NAS 人物索引'}
@@ -182,7 +193,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         }
       >
         {!reader && (
-          <button className="control primary" onClick={onOpenImport}>
+          <button className="control primary" disabled={jobBusy} onClick={onOpenImport}>
             <FolderPlus size={16} />扫描 NAS 图库
           </button>
         )}
@@ -190,16 +201,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     )
   }
 
-  const heading = selectedPersons.length > 0
-    ? selectedPersons.map((p) => p.name).join(' + ') + (activeFolder ? ` · ${activeFolder}` : '')
-    : (activeFolder || '所有照片')
+  const roleLabel = selectedRoleTag === '__uncategorized__' ? '未分类' : selectedRoleTag
+  const heading = selectedRoleTag
+    ? `分类：${roleLabel}` + (activeFolder ? ` · ${activeFolder}` : '')
+    : selectedPersons.length > 0
+      ? (selectedPersons.length > 4 ? selectedPersons.length + ' 位人物' : selectedPersons.map((p) => p.name).join(f.personMode === 'any' ? ' 或 ' : ' + ')) + (activeFolder ? ` · ${activeFolder}` : '')
+      : (activeFolder || '所有照片')
 
   const hasExtraFilters = Boolean(f.dateFrom || f.dateTo || f.onlyRaw)
   const showTimeline = !banner && timeline.length >= 1 && (timeline.length > 1 || timeline[0].months.length > 1)
   const activeYearObj = timeline.find(y => y.year === expandedYear)
 
   return (
-    <main ref={scrollRef} className="album-scroll" key={banner ? "visual" : JSON.stringify([activeFolder, selectedPersons.map(p => p.id)])}>
+    <main ref={scrollRef} className="album-scroll" key={banner ? "visual" : JSON.stringify([activeFolder, selectedRoleTag, selectedPersonIdsKey])}>
       {banner ?? <div className="page-heading">
         <div className="min-w-0">
           <h1 title={heading}>{heading}</h1>
@@ -212,12 +226,17 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           </div>
         </div>
         <div className="page-actions">
-          {selectedPersons.length > 0 && hasExtraFilters && (
+          {(selectedPersons.length > 0 || selectedRoleTag) && hasExtraFilters && (
             <button
               className="control subtle text-amber-800"
               onClick={() => { f.setDateFrom(''); f.setDateTo(''); f.setOnlyRaw(false); setExpandedYear('') }}
             >
               <X size={14} /> 清除附加日期/RAW筛选
+            </button>
+          )}
+          {selectedRoleTag && onClearRoleTag && (
+            <button className="control subtle" onClick={onClearRoleTag}>
+              <X size={14} /> 清除分类筛选
             </button>
           )}
           {selectedPersons.length > 0 && onClearPersons && (
@@ -234,6 +253,22 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       </div>}
 
       {!banner && <div className="c-tools">
+        {selectedRoleTag && (
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-blue-50 text-blue-700 border border-blue-200 font-medium">
+            分类：{roleLabel}
+            {onClearRoleTag && (
+              <button
+                type="button"
+                aria-label="清除分类筛选"
+                title="清除分类筛选"
+                onClick={onClearRoleTag}
+                className="!p-0 !bg-transparent !text-blue-700 hover:!text-blue-900 inline-flex items-center"
+              >
+                <X size={13} />
+              </button>
+            )}
+          </span>
+        )}
         <button onClick={()=>f.setSortOrder(f.sortOrder==='desc'?'asc':'desc')}>{f.sortOrder==='desc'?'最新拍摄':'最早拍摄'}</button>
         <input aria-label="起始日期" type="date" max={f.dateTo} value={f.dateFrom} onChange={e=>f.setDateFrom(e.target.value)}/>至
         <input aria-label="结束日期" type="date" min={f.dateFrom} value={f.dateTo} onChange={e=>f.setDateTo(e.target.value)}/>
@@ -323,14 +358,18 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       </div>}
       {photos.length === 0 ? banner ? (
         <EmptyAlbum title="没有找到相似的照片" hint="可尝试更完整的参考图，或切换到全部照片。" />
+      ) : loadingPhotos ? (
+        <div className="people-notice" role="status">
+          <Loader2 size={16} className="animate-spin mr-1.5" /> 正在加载照片…
+        </div>
       ) : (
         <EmptyAlbum title="没有符合条件的照片" hint="尝试切换文件夹，或清除人物筛选和搜索词。" />
       ) : (
         <>
           <PhotoGrid selected={selected} pick={pick} selectMode={selectMode} photos={photos} onOpen={onOpenReview} onReveal={onReveal} />
-          {photos.length < total && (
+          {hasMore && (
             <button onClick={onMore} disabled={loadingMore} className="control more">
-              {loadingMore ? '加载中…' : `继续加载 · 已显示 ${photos.length} / ${total} 张`}
+              {loadingMore ? '加载中…' : `继续加载 · 已显示 ${photos.length} / ${Math.max(photos.length, total)} 张`}
             </button>
           )}
         </>

@@ -182,7 +182,7 @@ def test_fast_etag_304_skips_file_and_blob_reads(client, tmp_path, monkeypatch):
 def test_readonly_jobs_allow_people_edits_and_active_sync_fast_409(client, tmp_path):
     configure(client, tmp_path)
 
-    for kind in ("export", "audit_issues"):
+    for kind in ("export",):
         started, release = threading.Event(), threading.Event()
 
         def blocker(job, cancel):
@@ -205,10 +205,11 @@ def test_readonly_jobs_allow_people_edits_and_active_sync_fast_409(client, tmp_p
             patched = client.patch(f"/api/people/{pid}", json={"role_tag": "教师"})
             assert patched.status_code == 200, patched.text
 
-            # Exclusive jobs (import / sync / second export) MUST still be rejected with 409
+            # Exclusive jobs (import / sync / second export / settings switch) MUST still be rejected with 409
             assert client.post("/api/photos/import", json={"folder_path": str(tmp_path)}).status_code == 409
             assert client.post("/api/system/sync/run").status_code == 409
             assert client.post("/api/photos/export", json={"output_dir": str(tmp_path / "out")}).status_code == 409
+            assert client.patch("/api/system/settings", json={}).status_code == 409
         finally:
             release.set()
             for _ in range(100):
@@ -216,6 +217,22 @@ def test_readonly_jobs_allow_people_edits_and_active_sync_fast_409(client, tmp_p
                 if j and j.status not in ("queued", "running"):
                     break
                 time.sleep(0.02)
+
+    # audit_issues mutates issue_log, so it MUST count as busy_writing() and block settings/writes
+    started, release = threading.Event(), threading.Event()
+    job = job_manager.start("audit_issues", lambda j, c: (started.set(), release.wait(5), {})[-1], "testing audit_issues")
+    try:
+        assert started.wait(3)
+        assert job_manager.busy() is True
+        assert job_manager.busy_writing() is True
+        assert client.patch("/api/system/settings", json={}).status_code == 409
+    finally:
+        release.set()
+        for _ in range(100):
+            j = job_manager.get(job.id)
+            if j and j.status not in ("queued", "running"):
+                break
+            time.sleep(0.02)
 
     # Active v3 sync MUST return fast 409 before write lock on mutating endpoints
     with sync_engine._sync_lock:
